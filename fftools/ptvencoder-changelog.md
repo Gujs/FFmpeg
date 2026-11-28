@@ -5,6 +5,24 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.4-pre6 — 2.2.4-pre5 + a starved mosaic slot keeps its sound with its pictures (T-540)
+
+**T-540 — the sound of a starved mosaic slot follows its pictures again.** cow-2 MV_2x2_TruBlue in0 (2.2.4-pre5,
+2026-11-28): after a regulator re-entry the source ran ~-4600 ppm with the slot's buffer empty; each picture came a little
+later than the one before (up to 2 ticks late before the slot re-locks, +100 ms every ~20 s) while the sound stayed: status
+lipsync +33..+48 ms (audio early) for 40 s. cor-2 runs the same mosaic on 2.2.0 and stayed within +-25 ms through the same
+source events. Cause: 2.2.4-pre4 (T-536) placed the sound on the 60 s mean of the pictures' place INSIDE the pick window only;
+pictures shown past it moved nothing. Now the sound follows their lateness past the mean (1/8 a picture, ~0.27 s, up to
+0.5 s late; inside the window nothing changes from pre4/pre5), and a lag step takes that lateness in — 2.2.3 carried it
+across the step and put the sound 50..78 ms behind the pictures at every re-lock. The slot's lipsync= meter re-seeds its
+video side on the realized lag whenever this moves the sound half an audio frame (it read the 30 s picture average trailing
+the ramp: -47..-59 ms with the first candidate, +24..+40 ms on 2.2.3, the ruler ~+1).
+
+Key `mv-t540/starve` (kit cb24587, media-v55 `4e9fd1272c9e`: the production 1x2, every source 1.1 % slow, 190 s; every
+10 s window within +-25 ms, every marker within +-40, the meter on the ruler): 2.2.4-pre5 FAIL (windows +51 ms, markers
++93) -> PASS (windows <= +15 ms, markers <= +36, meter -2.0 ms vs ruler +0.9); 2.2.3 FAIL (markers -75 at every re-lock,
+meter -11.0 vs ruler -1.6 over the run). Also at 1.5 % slow: windows <= +14.5 ms, markers <= +31.
+
 ## 2.2.4-pre5 — 2.2.4-pre4 + a stream whose labels flip bit 32 lands back by its partner (T-537)
 
 **T-537 — a half-wrap step is undone in half wraps.** glo-4 EPIC_MUSIC (2.2.3, 2026-11-27 02:57 and 03:22 GMT): only the
