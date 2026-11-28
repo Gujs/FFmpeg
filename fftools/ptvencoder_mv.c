@@ -111,6 +111,10 @@ typedef struct MvTlSlot {
                                                      * lag), summed per 10 s bin; the newest bin opened at ph_wc */
     int     ph_cnt[6];                              /* ... pictures per bin */
     int     ph_n;                                   /* ... bins so far (0 = none: re-seeded at a re-lock) */
+    int64_t ph_mean;                                /* ... their mean */
+    int64_t late;                                   /* 2.2.4 T-540: how much later than that mean the shown pictures
+                                                     * land past the pick window (a 1/8 average; 0 inside it) */
+    int64_t late_seed;                              /* ... where it stood when the sensor's video side was last seeded */
 } MvTlSlot;
 
 /* TEST-ONLY (PTV_TEST_MVSTEP_AT=K:FILE[:MS], 2.2.3 T-523): slot K's lag steps take their boundary at the first flash of the
@@ -192,7 +196,10 @@ static void mv_tl_step(CompositorCtx *c, int k, MvTlSlot *s, int64_t lag, int64_
     s->nmin      = 0;                               /* the depth history read the old lag: 60 s of fresh evidence
                                                      * before the next drift step (one 0.7 s source hole stepped
                                                      * +40 ms every 10 s to +240 ms: Curiosity replay) */
-    atomic_store_explicit(&c->inputs[k].tl_nlag_us, s->real + (lag - s->lag), memory_order_relaxed);
+    /* 2.2.4 T-540: the step takes in how late the pictures were (a re-lock moves the lag to where they land): the sound
+     * keeps only their place in the window across it. Carried as well, a slot whose pictures were 60 ms late re-locked
+     * +88 ms and the sound went 60 ms past them (2.2.3, -1.5 % slow starved slot: -50..-78 ms at every re-lock) */
+    atomic_store_explicit(&c->inputs[k].tl_nlag_us, s->real - s->late + (lag - s->lag), memory_order_relaxed);
     /* a step down: the picture skips from the old due line (the boundary less the step) to the boundary, the sound too */
     atomic_store_explicit(&c->inputs[k].tl_skip_us, s->skip_from < s->nat && h0 != AV_NOPTS_VALUE ? s->skip_from + h0 : INT64_MAX,
                           memory_order_relaxed);
@@ -202,7 +209,9 @@ static void mv_tl_step(CompositorCtx *c, int k, MvTlSlot *s, int64_t lag, int64_
 /* the first picture at or past the boundary is shown: the step is the slot's lag from now on */
 static void mv_tl_commit(CompositorCtx *c, int k, MvTlSlot *s)
 {
-    s->real    += s->nlag - s->lag;
+    s->real    += s->nlag - s->lag - s->late;       /* the step took the lateness in (T-540, above) */
+    s->late     = 0;
+    s->late_seed = 0;
     s->lag      = s->nlag;
     s->stepping = 0;
     s->gapstep  = 0;
@@ -419,10 +428,20 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
              * The window = the last 60 s (6 bins of 10 s); re-seeded at a re-lock (a new phase), not at a drift step
              * (the walk goes on across it).
              * Only a picture on its place counts (2.2.3 T-518: a backlog's late pictures realize no lag — 3.8 s of them
-             * walked the average +126 ms; two pictures labelled 29 pictures old moved it 30 ms) */
+             * walked the average +126 ms; two pictures labelled 29 pictures old moved it 30 ms).
+             * 2.2.4 T-540: ... but a picture shown PAST the window is late, and its sound with it: a starved slot (its
+             * source slower than the house, the buffer empty) shows each picture a little later than the one before, up
+             * to 2 ticks late before it re-locks (above). Those pictures entered nothing, the sound stayed on the mean
+             * and played up to 48 ms early until the re-lock (cow-2 TruBlue in0, -4600 ppm after a regulator re-entry:
+             * +33..+48 ms for 40 s; 2.2.0 followed them). The sound follows them again — their lateness past the mean,
+             * up to 0.5 s late (beyond that a backlog, T-518) — 1/8 a picture (~0.27 s): 2.2.3's 1/32 (~1 s) trailed
+             * the ramp by its slope x 1 s and the sound sat 15..24 ms early on every 10 s (t540key, -1.1 % slow:
+             * 7.6 ms/s). The late part decays the same way once the pictures are back in the window; a step takes it
+             * in (mv_tl_step) */
             {
-                int64_t dev = smp - s->lag, c2 = FFMIN(half, s->cad / 2);
-                if (dev >= -c2 - 2000 && dev <= s->cad - c2 + 2000) {
+                int64_t dev = smp - s->lag, c2 = FFMIN(half, s->cad / 2), w = FFMAX(c->tick_dur_us, s->cad);
+                int in = dev >= -c2 - 2000 && dev <= s->cad - c2 + 2000;
+                if (in) {
                     int64_t sum = 0;
                     int x, nb, cnt = 0;
                     if (!s->ph_n || now_us - s->ph_wc >= 10000000) {
@@ -438,7 +457,20 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
                         sum += s->ph_sum[x];
                         cnt += s->ph_cnt[x];
                     }
-                    s->real = s->lag + sum / cnt;
+                    s->ph_mean = sum / cnt;
+                }
+                if (in || dev <= 500000) {
+                    if (!s->stepping)               /* the pictures before a step's boundary: the step takes it in */
+                        s->late += av_clip64((in ? 0 : FFMAX(dev - s->ph_mean, 0)) - s->late, -w, w) / 8;
+                    s->real = s->lag + s->ph_mean + s->late;
+                    /* ... and the sensor's video side with it: the sound is re-placed (its side re-seeded) each time
+                     * this moves it half an audio frame, while the video side averaged the pictures over 30 s and
+                     * trailed the ramp — lipsync= -47..-59 ms on the starved slot whose ruler read +5 (t540key; 2.2.3
+                     * read +24..+40 there). Re-seeded on the realized lag at the same steps (T-515's seed) */
+                    if (llabs(s->late - s->late_seed) >= 10000) {
+                        s->late_seed = s->late;
+                        s->reseed    = 1;
+                    }
                 }
             }
         }
