@@ -5,6 +5,19 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.4-pre7 — 2.2.4-pre6 + `-h` lists every option, the legend names every log line (T-541, text only)
+
+**Text only, no behaviour change: the code that runs is 2.2.4-pre6's.** The release docs audit (owner 2026-11-29: "we need
+to take care of these things with every release") compared `-h`, `-log-legend` and the operator guide with the code. `-h`
+named 28 of the 54 options: none of the source-handling options (`-regulate`, `-start_on`, `-slot_wait`, `-wait_input`,
+`-stall_min`, `-lost_after`, `-reopen_backoff`, `-hold`, `-freeze_max`, `-bars_shift`, `-bars_dim_after`,
+`-fallback_rebind`, `-bind_report`), the audio rules, `-init_hw_device`, `-t`, `-ladder` or the compatibility options that
+do nothing. `-log-legend` did not name 7 PTV_DIAG lines seen in the soak logs (`[PTV-ASTEP]`/`[PTV-AFLOW]`,
+`[PTV-DOORDBG]`, `[PTV-RJTRACE]`, `[PTV-BANK]`, `[PTV-GATE]`, `[PTV-H0]`) or the test-only tags. Both are added; the
+start-up legend (the compact one every channel prints) and every log line are unchanged, so sync_check reads the same.
+Checked by the kit's `tools/docaudit.py`: 2.2.4-pre6 FAIL (33 options, 7 tags) -> PASS. The operator guide
+(analysis/ptvencoder-usage.md, Confluence page 349634561 v8) is updated to this release.
+
 ## 2.2.4-pre6 — 2.2.4-pre5 + a starved mosaic slot keeps its sound with its pictures (T-540)
 
 **T-540 — the sound of a starved mosaic slot follows its pictures again.** cow-2 MV_2x2_TruBlue in0 (2.2.4-pre5,
