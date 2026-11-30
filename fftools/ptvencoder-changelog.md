@@ -5,6 +5,33 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.4 — release: 2.2.4-pre7 unchanged, version only
+
+**Same code as 2.2.4-pre7** (adaptive-2.2 f1d5ceb10f), whose running code is 2.2.4-pre6's (pre7 changed only `-h` and the
+legend text); only `PTVENCODER_VERSION` changes. Released by the written criteria (owner 2026-11-20: "release needs to keep
+channels stable and in a/v sync"), not by sign-off. What makes it the release:
+- **Soak of pre6** (2026-11-29 ~05:22 CET -> 2026-11-30 05:42 CET, 24 h incl. the US night) on the soak tier live-transcoder (8) +
+  tmtg-cow-transcoder-1 (64) + tmtg-cow-transcoder-2 (29) = 101 channels, every one on its first start: 0 unexpected exits,
+  0 sync_check restarts, 0 fatal, 0 rung divergence, 0 SELFHEAL, 0 unclean, 0 held-4 s; 1487 sync-check verdicts in sync,
+  0 `[PTV-SYNCCHK] STEPPED`; 0 of 101 channels beyond +-25 ms at the end. Every lip-sync reading beyond +-25 ms explained, each
+  a single 10 s reading with the next one back in sync, except PATRIOT-LVTV_Portugal (-31/-26 for 20 s while the source
+  flapped after a 254 s loss; the 2.2.0 control read +384 -> +5 over 2 min): source events (corrupt pictures on Curiosity_* /
+  Catholic_History, audio label steps on Greater_Love_TV / UPTV / The_F1rst_TV, the TruBLU PCR jump; UPTV -1399 read -865 on
+  the 2.2.0 control in the same second) and 7 one-frame samples (-33 ms) on cow-2 REVn in0 (T-536 class; the 2.2.0 control
+  had 501 readings beyond 25 ms there the same day).
+- **T-540 live:** cow-2 MV_2x2_TruBlue in1, about 34 late-slot re-locks on 11-29, every reading within +-10 ms except two single
+  readings (+45, +78) where the source audio stepped back 43 ms in the same second; the 2.2.0 control on cor-2 read up to
+  +-108 ms for 20-40 s at the same moments.
+- **pre6 gate** (12 lanes, kit cb24587, media-v55): 438 runs, 0 regressions vs pre5; the only FAILs the 2 accepted SCTE-35
+  KNOWN lead-outage keys.
+- **What 2.2.4 brings over 2.2.3:** the sound continues through a video-only outage (T-529) and when it comes back inside a
+  video-only hold (T-535); no output PTS hole at a small label step on film / slower sources (T-504, holes part); a mosaic slot
+  with a sliding phase keeps its sound in place (T-536); a stream whose labels flip bit 32 lands back by its partner (T-537); a
+  starved mosaic slot keeps its sound with its pictures (T-540); `-h` lists every option and the legend names every log line
+  (T-541).
+- Known, not blocking: T-538 (single-input status meter decay after a new-domain hole), T-539 (design question), the T-504
+  damage-era 2:1 part, a film lip-sync judge; T-533 still not exercised live.
+
 ## 2.2.4-pre7 — 2.2.4-pre6 + `-h` lists every option, the legend names every log line (T-541, text only)
 
 **Text only, no behaviour change: the code that runs is 2.2.4-pre6's.** The release docs audit (owner 2026-11-29: "we need
