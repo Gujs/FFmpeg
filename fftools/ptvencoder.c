@@ -105,8 +105,6 @@ int     g_rs_cal = 0;              /* 2.2.1 T-488: the averaged sensor calibrate
                                     * the sound by it; the rc10 door actuator carries T-488 alone). PTV_RSCAL=1 on (A/B only) */
 double  g_rl_relabel_max = 0.3;    /* 2.0.2 T-391: a RELABEL verdict needs the repeat correlation below this (PTV_RL_RELABEL_MAX; 2.0.1: 0.5) */
 int     g_voutlier = 1;            /* 2.0.1 T-383: one-picture timestamp outlier restamped (PTV_NO_VOUTLIER=1 off) */
-_Atomic int64_t g_rj_off_total, g_rj_off_before, g_rj_from_us;   /* 2.0.0-pre6.1 rejoin map */
-_Atomic int     g_rj_epoch;
 _Atomic int64_t g_house_out_us, g_house_tick_us;
 _Atomic int     g_lang_gen;                            /* 2.2.1 T-493 */
 pthread_mutex_t g_lang_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -237,7 +235,6 @@ int ptv_vmap_lookup_res(int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t 
 }
 _Atomic int64_t g_vdisp_skew_us;   /* 2.0.0 T-095: master: (vpts - content index) of the last fresh frame, us */
 _Atomic int64_t g_dup_out_us;   /* 2.0.0-pre9.4 (T-083): output time on ticks whose content did not advance */
-int             g_rejoin_map = 1;
 int             g_rj_prime = 1;          /* 2.2.1 T-472 (ptvencoder.h) */
 int             g_rung_follow = 1;       /* 2.2.2 T-498 (ptvencoder.h): the rungs emit from the master's record */
 RungFollow      g_rf = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
@@ -2836,77 +2833,6 @@ strip:
  * jump (video PCR +1.4 s, a 1.47 s hole on a copied AC-3, +1.5 s aresample hard comp on AAC). Content BEHIND the
  * house (BURST) is left alone: today's dup / latency-retained posture. Decided here, upstream of the split, so every
  * rung gets the same map. Once per hold. */
-#define PTV_RJ_KEY_MARGIN_US 1000000
-
-static void rejoin_map(DecodeCtx *d, const AVFrame *frame)
-{
-    int64_t src_us, h0, pos, next, tick, lead, old;
-    int qn;
-
-    if (!g_rejoin_map || !g_src_hold_act)
-        return;
-    if (ptv_src_holding()) {   /* 2.0.0-pre8.5: arm on ANY frame of the hold — the only one may carry no pts (a frame
-                                * decoded across a mid-GOP cut), and returning before this left the map unarmed:
-                                * the house jumped +2.24 s at the rejoin */
-        int64_t hid = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
-        if (hid != d->rj_hold_id) { d->rj_hold_id = hid; d->rj_done = 0; d->rj_dbg_n = 0; }
-    } else {
-        int64_t rj = atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed);
-        if (!rj || av_gettime_relative() - rj > 2000000)
-            return;
-    }
-    if (d->rj_done || !d->rj_hold_id || frame->best_effort_timestamp == AV_NOPTS_VALUE)
-        return;
-    pthread_mutex_lock(d->h0_lock); h0 = *d->h0; pthread_mutex_unlock(d->h0_lock);
-    tick = atomic_load_explicit(&g_house_tick_us, memory_order_relaxed);
-    if (h0 == AV_NOPTS_VALUE || tick <= 0)
-        return;
-    src_us = av_rescale_q(frame->best_effort_timestamp, d->ist_tb, AV_TIME_BASE_Q);
-    pos  = src_us - h0 - ptv_rj_off(src_us);                 /* where content_index() would put it now */
-    /* 2.0.0 T-317: the house tick THIS frame will be shown on — after the frames already queued for the master. Against
-     * the very next tick, a catch-up burst (decoded faster than real time) looked "ahead" once ~3 s of it were queued
-     * (sync_stop_5: lead −2.88 s on the first returning frame, +0.08 s on the 74th, queued): the map shifted contiguous
-     * content by 80 ms and the sound ran 80 ms late for 5 s ([PTV-ACOMP] −79 ms step). Content genuinely ahead of the
-     * house (T-077's WUCR debt) arrives with an empty queue and is still mapped. */
-    qn   = d->frame_q[0] ? av_thread_message_queue_nb_elems(d->frame_q[0]) : 0;
-    next = atomic_load_explicit(&g_house_out_us, memory_order_relaxed) + tick * (1 + qn);   /* a frame that misses
-                                                                                              * its tick costs one dup */
-    /* 2.2.1 T-472: a LIVE LOSS / NEW DOMAIN return is shown one base cushion from now, not on the next tick — the
-     * output threads wait that long with it while the frame queue fills (rj_prime_park). Only the rest of the lead is
-     * mapped; a lead inside the cushion is not mapped at all and the picture waits for its own slot. */
-    if (ptv_rj_prime_class()) {
-        int64_t pr = atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed);
-        /* 2.2.1 T-472: the first returning picture is shown one prime from now, EACH queued one a tick after it —
-         * out + pr + tick*qn. Was out + max(pr, tick*(1+qn)): the slot stood still while the catch-up decoded, the 5th
-         * picture read +80 ms "ahead" and was mapped (vt-holes: hs -80 ms per hole, -240 ms for good; the T-317 trap) */
-        if (pr > tick)
-            next += pr - tick;
-    }
-    lead = pos - next;
-    if (g_diag && d->rj_dbg_n < 16) {   /* 2.0.0-pre8.2: [PTV-RJTRACE] (canary B: the map cancelled — localize) */
-        d->rj_dbg_n++;
-        av_log(NULL, AV_LOG_INFO, "[PTV-RJTRACE] dec src=%.3f pict=%c key=%d pos=%.3f next=%.3f lead=%+.3f qn=%d "
-               "h0=%.3f holding=%d\n", src_us / 1e6, av_get_picture_type_char(frame->pict_type),
-               !!(frame->flags & AV_FRAME_FLAG_KEY), pos / 1e6, next / 1e6, lead / 1e6, qn, h0 / 1e6,
-               ptv_src_holding());
-    }
-    if (lead <= tick)
-        return;
-    old = atomic_load_explicit(&g_rj_off_total, memory_order_relaxed);
-    atomic_store_explicit(&g_rj_off_before, old, memory_order_relaxed);      /* the two-tier write order (ptvencoder.h) */
-    /* 2.0.0-pre8.3: key the map 1 s BELOW the deciding frame. The clock sees the filter graph's output, not the
-     * decoder's: on the canary (GB_News, 1080i through hwupload + bwdif_cuda) the frame after the deciding one came out
-     * stamped 20 ms below it, missed the offset, landed 2.56 s ahead and the monotonic house jumped +2.32 s onto it —
-     * cancelling the map for everything after ([PTV-RJTRACE], live-transcoder 2026-10-05). Safe: content before the gap
-     * is at least the outage (>= the 3 s stall threshold) below, and frames below the key keep the previous offset. */
-    atomic_store_explicit(&g_rj_from_us, src_us - PTV_RJ_KEY_MARGIN_US, memory_order_relaxed);
-    atomic_store_explicit(&g_rj_off_total, old + lead, memory_order_release);
-    atomic_fetch_add_explicit(&g_rj_epoch, 1, memory_order_relaxed);
-    d->rj_done = 1;
-    av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 rejoin: content %.2f s ahead of the house — mapped onto it, no output "
-           "jump (PTV_NO_REJOIN_MAP=1 reverts)\n", lead / 1e6);
-}
-
 /* 2.0.0 T-324: may this decoded frame end the hold? A hold whose input sent damaged video ends only after the video has
  * played cleanly for g_hold_clean_us: no corrupt packet, frame or decode error, no wall pause over 500 ms, and no frame missing
  * (consecutive frames more than 1.5 source frame spacings apart — after heavy loss the decoder's references stay broken
@@ -3023,7 +2949,6 @@ static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
             av_frame_free(&rp);
         }
     }
-    rejoin_map(d, frame);                /* 2.0.0-pre6.1 (single input: emit_video is the non-mosaic path) */
     {   /* 2.0.0-pre9.4 (T-083): a frame decoded within 5 s of corrupt video is damage-era — the output clock fills a
          * content gap in front of it (frames lost); in front of any other frame a gap is the old leap (a backlog drain,
          * a start-up probe wait: filling there held a full frame queue against the servo — 2 s moving / 10 s frozen).
@@ -7798,7 +7723,6 @@ int main(int argc, char **argv)
     if (getenv("PTV_NO_VO_HOLD")) g_vo_hold = 0;
     if (getenv("PTV_CC_NO_REWRAP")) g_cc_rewrap = 0;   /* 2.0.0 T-023(b) */
     { const char *hc = getenv("PTV_HOLD_CLEAN_MS"); if (hc) g_hold_clean_us = (int64_t)atoi(hc) * 1000; }   /* 2.0.0 T-324 */
-    if (getenv("PTV_NO_REJOIN_MAP")) g_rejoin_map = 0; /* 2.0.0-pre6.1 kill switch: PTS jumps at a rejoin again */
     if (getenv("PTV_NO_RJ_PRIME")) g_rj_prime = 0;
     if (getenv("PTV_NO_RUNG_FOLLOW")) g_rung_follow = 0;   /* 2.2.2 T-498 kill switch: every rung its own clock again */
     if (getenv("PTV_REPRIME_QUIET")) g_reprime_quiet_off = 0;   /* 2.2.1 T-472 kill switch */     /* 2.2.1 T-472 kill switch: a rejoin starts on an empty frame queue */

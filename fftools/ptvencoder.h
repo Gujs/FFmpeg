@@ -797,9 +797,7 @@ typedef struct DecodeCtx {
     pthread_mutex_t *h0_lock;
     int              live;
     VideoHold       *hold;                    /* multiview: stage frames here (NULL = filter inline) */
-    int64_t          rj_hold_id;              /* 2.0.0-pre6.1: the hold the rejoin map last armed for */
     int              bp_off;                  /* 2.2.1 T-482: back-pressure gave up (the master stopped taking pictures) */
-    int              rj_done;                 /* ... and whether it was applied */
     int64_t          hc_hold_id, hc_since, hc_flag_since, hc_last;   /* 2.0.0 T-324: the damaged hold's clean runs: frames
                                               * continuous / no corrupt data (wall us) */
     int              hc_drop, hc_passed;      /* ... frames discarded until it lasted; the run passed */
@@ -819,7 +817,6 @@ typedef struct DecodeCtx {
     int              xo_have;                 /* ... xo_last is set */
     int64_t          vg_in_since_out;         /* T-373: frames into the graph since the last one came out, ... */
     int64_t          vg_out_wc;               /* ... and when the last one came out (wall us) */
-    int              rj_dbg_n;                /* 2.0.0-pre8.2: [PTV-RJTRACE] lines left this hold (PTV_DIAG) */
     /* 2.0.0-pre9 (T-078/T-079): hold pictures rendered through the graph while input 0 holds */
     AVFrame         *hr_last;                 /* ref of the last decoded frame (single input; shape + freeze picture) */
     int64_t          hr_pts, hr_dur;          /* next render pts / one frame, in ist_tb */
@@ -1873,14 +1870,6 @@ extern int     g_rs_cal;      /* 2.2.1 T-488: the averaged sensor calibrated at 
 extern int     g_synchk_step; /* 2.2.1 T-480 step 5: the sync check takes its one bounded step (PTV_NO_B2STEP=1 = observe) */
 extern double  g_rl_relabel_max;   /* 2.0.2 T-391 */
 extern int     g_voutlier;  /* 2.0.1 T-383: one-picture timestamp outlier restamped (PTV_NO_VOUTLIER=1 off) */
-/* 2.0.0-pre6.1 (T-077): rejoin map — content that comes back AHEAD of the house after a hold (the WUCR stretch at the
- * outage onset, measured −30 % for ~4 s = a ~1.4 s PTS debt) is mapped onto the next house tick instead of jumping
- * the output PTS forward. Src-keyed two-tier publish, so every rung agrees: ptv_rj_off() returns off_total for
- * src >= from and off_before for src < from (frames of earlier epochs still in flight through frame_q); write order
- * off_before=old_total -> from=new -> off_total=new_total (release). house_skew is published
- * against RAW content (it becomes −D), so audio and copies follow through the door / demux_pass. */
-extern _Atomic int64_t g_rj_off_total, g_rj_off_before, g_rj_from_us;
-extern _Atomic int     g_rj_epoch;
 extern _Atomic int64_t g_house_out_us, g_house_tick_us;   /* master: last emitted vpts on the output axis, tick */
 /* 2.2.1 T-493: a copied track's language / descriptor data follows the source's PMT. The demux thread of the track's input
  * writes PassStream.lang_* under g_lang_lock and bumps g_lang_gen; each rung's mux thread applies them to its own output
@@ -1901,15 +1890,7 @@ int  ptv_vmap_newest(int64_t since_wc, int64_t *src_us, int64_t *out_us);
 void ptv_copy_vwait(struct DemuxArgs *d);   /* master output thread: release the copies the video has shown */
 extern _Atomic int64_t g_vdisp_skew_us;  /* 2.0.0 T-095: where the master put the last fresh frame vs its content index */
 extern _Atomic int64_t g_dup_out_us;     /* master: output time on ticks whose content did not advance (hold fills' clock) */
-extern int             g_rejoin_map;       /* PTV_NO_REJOIN_MAP=1 off */
 extern int             g_vo_hold;          /* 2.0.0-pre9.8 (T-076), PTV_NO_VO_HOLD=1 off */
-static inline int64_t ptv_rj_off(int64_t src_us)
-{
-    int64_t off = atomic_load_explicit(&g_rj_off_total, memory_order_acquire);
-    if (off && src_us < atomic_load_explicit(&g_rj_from_us, memory_order_relaxed))
-        off = atomic_load_explicit(&g_rj_off_before, memory_order_relaxed);
-    return off;
-}
 extern int64_t g_rscorr_slew_fast;       /* pre29 adaptive corrector slew above 150ms |R|, µs/s
                                           * (PTV_RSCORR_SLEW_FAST, 5000; 0 = always the base clamp;
                                           * 0.5%% rate < pitch JND) */

@@ -175,7 +175,6 @@ static int64_t content_index(VideoCtx *v, int64_t src_pts)
     int64_t house_us;
     if (src_pts == AV_NOPTS_VALUE || *v->h0 == AV_NOPTS_VALUE) return -1;
     house_us = av_rescale_q(src_pts, v->out_tb, AV_TIME_BASE_Q) - *v->h0;
-    house_us -= ptv_rj_off(av_rescale_q(src_pts, v->out_tb, AV_TIME_BASE_Q));   /* 2.0.0-pre6.1 rejoin map */
     if (house_us < 0) house_us = 0;
     /* 2.1 T-413: a source faster than the house — the decision line half a SOURCE picture past the tick, between two
      * pictures, never on one. On the nearest-tick line a 2:1 pair puts every second picture ON the half tick, and the first
@@ -356,11 +355,13 @@ static int sp_cap(const VideoCtx *v, int sp)
 }
 
 /* 2.2.1 T-472: does this picture, just taken from the frame queue, wait for its slot? The first picture of a LIVE LOSS /
- * NEW DOMAIN return whose content index lies ahead of the next tick by no more than the base cushion: where rejoin_map
- * left it. During the hold or within 3 s of its end (a pre-gap PES tail can end the hold first; rejoin_map decides up
- * to 2 s after it, and its picture must still find this door open). Once per classified rejoin (*seq_done). Decided
- * from the content index and published state only, so every rung shows the picture on the same output tick. A picture
- * further ahead (PTV_NO_REJOIN_MAP=1) is the old leap. */
+ * NEW DOMAIN return whose content index lies ahead of the next tick. During the hold or within 3 s of its end (a pre-gap
+ * PES tail can end the hold first). Once per classified rejoin (*seq_done). Decided from the content index and published
+ * state only, so every rung shows the picture on the same output tick.
+ * 2.2.5 re-acquire: it waits however far ahead it is (up to the max delay): the program timeline already placed it, for
+ * every stream at once, so the picture keeps its place and the house repeats until its tick — the sound and the copies
+ * follow through house_skew as they do through any repeat. The rejoin map that moved the picture alone onto the next tick
+ * (pre6.1) is gone. Beyond the max delay the timeline is wrong: said once, then the output leaps (no wait of minutes). */
 static int rj_prime_park(VideoCtx *v, const AVFrame *f, int64_t last_vpts, int base_sp, int *seq_done)
 {
     int seq = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
@@ -374,8 +375,19 @@ static int rj_prime_park(VideoCtx *v, const AVFrame *f, int64_t last_vpts, int b
             return 0;
     }
     nc = content_index(v, f->pts);
-    if (nc <= last_vpts + 1 || nc - last_vpts - 1 > sp_cap(v, base_sp) + 2)
+    if (nc <= last_vpts + 1)
         return 0;
+    {
+        int64_t maxd = g_max_delay_us > 0 ? g_max_delay_us : (int64_t)g_cushion_max_ms * 1000;
+        if ((nc - last_vpts - 1) * v->tick_dur_us > maxd) {
+            *seq_done = seq;
+            if (v->is_master)
+                av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 rejoin: the returning picture is %.2f s ahead of its slot, "
+                       "beyond the max delay %.1f s — not waited for (a timeline error)\n",
+                       (nc - last_vpts - 1) * v->tick_dur_us / 1e6, maxd / 1e6);
+            return 0;
+        }
+    }
     *seq_done = seq;
     if (v->is_master)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 rejoin: the returning picture waits %.2f s for its slot while the "
@@ -2093,9 +2105,7 @@ void *output_thread(void *arg)
                     int64_t su = av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q);
                     rjt_n++;
                     av_log(NULL, AV_LOG_INFO, "[PTV-RJTRACE] out src=%.3f fresh=%d content=%"PRId64" last=%"PRId64
-                           " vpts=%"PRId64" rj_off=%.3f from=%.3f h0=%.3f\n", su / 1e6, fresh, content_vpts,
-                           last_vpts, vpts, ptv_rj_off(su) / 1e6,
-                           atomic_load_explicit(&g_rj_from_us, memory_order_relaxed) / 1e6, *v->h0 / 1e6);
+                           " vpts=%"PRId64" h0=%.3f\n", su / 1e6, fresh, content_vpts, last_vpts, vpts, *v->h0 / 1e6);
                 }
             }
             held->pts = vpts; held->pkt_dts = AV_NOPTS_VALUE; held->duration = 0;
@@ -2160,9 +2170,8 @@ void *output_thread(void *arg)
             }
             if (fresh && content_vpts >= 0)
                 vo_prev_c = content_vpts;
-            if (v->is_master && v->house_skew && content_vpts >= 0) { /* against RAW content: −rejoin map (pre6.1) */
-                int64_t hsn = (vpts - content_vpts - held_extra - vo_extra) * v->tick_dur_us -
-                              (src_ts != AV_NOPTS_VALUE ? ptv_rj_off(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q)) : 0);
+            if (v->is_master && v->house_skew && content_vpts >= 0) { /* against RAW content */
+                int64_t hsn = (vpts - content_vpts - held_extra - vo_extra) * v->tick_dur_us;
                 /* 2.2.2 T-499: this fresh picture's r = its tick's time - its label's house time (what content_index()
                  * rounded away), a sample of the phase estimator; hold / gap-fill / rejoin-wait / video-only repeats and
                  * damaged input are not sampled. P = the rounding period (T-413: the source's, when it is the faster) */
@@ -2176,7 +2185,7 @@ void *output_thread(void *arg)
                         vphase_reset(&vp, P, md);   /* the period changed: the circle is another one */
                     if (ok) {
                         int64_t su = av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q);
-                        int64_t hu = su - *v->h0 - ptv_rj_off(su);
+                        int64_t hu = su - *v->h0;
                         /* the tick's time on content_index()'s own axis (PTV_NO_EXACTTICK: the integer tick) */
                         int64_t r  = (g_exacttick && v->out_fps.num > 0
                                       ? av_rescale(content_vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
@@ -2259,7 +2268,7 @@ void *output_thread(void *arg)
                                       ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                                       : vpts * v->tick_dur_us, memory_order_relaxed);
                 atomic_store_explicit(&g_house_tick_us, v->tick_dur_us, memory_order_relaxed);
-                /* 2.2.1 T-472: the base cushion in house time (what rejoin_map leaves unmapped), and whether the
+                /* 2.2.1 T-472: the base cushion in house time , and whether the
                  * master is waiting for a rejoin's slot (before the tick that ends the hold publishes the rejoin) */
                 atomic_store_explicit(&g_rj_prime_us, (int64_t)sp_cap(v, base_sp) * v->tick_dur_us, memory_order_relaxed);
                 atomic_store_explicit(&g_rj_parking, rj_park, memory_order_release);

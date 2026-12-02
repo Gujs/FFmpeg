@@ -701,7 +701,7 @@ void ptv_print_log_legend(int full)
         "                 (a run of in-pts steps of +33/+66 ms = the source's audio labels jitter); [PTV-AFLOW] =\n"
         "                 the per-track content-flow ledger\n"
         "  [PTV-DOORDBG]  the record door's state per picture around a hold (door / active / fresh / hold, depth)\n"
-        "  [PTV-RJTRACE]  the rejoin's output trace (src / content / vpts / rj_off / h0) after a source returns\n"
+        "  [PTV-RJTRACE]  the rejoin's output trace (src / content / vpts / h0) after a source returns\n"
         "  [PTV-BANK]     AUTO-BANK state · [PTV-GATE] delivery-gate internals · [PTV-H0] a mosaic slot's h0\n"
         "test-only lines ([PTV-TEST], [PTV-CCTEST], [PTV-MUXTEST], [PTV-MUXDIAG]) appear only with their\n"
         "  PTV_TEST_* / PTV_CCTEST_* / PTV_MUXTEST_* / PTV_MUXDIAG variables, never on fleet channels\n"
