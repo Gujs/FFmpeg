@@ -551,21 +551,13 @@ static int64_t evidence_from(const DemuxArgs *d, const PtvTimeline *t)
  * Classified alone ("single-stream step, labels as sent") it played on its own path through the hold, the picture then
  * rejoined as another single-stream step and only the picture was mapped onto the house (glo-1 TV+M 2026-12-02: the
  * sound came back 12 s before the picture on a +42 700 s timeline, lipsync +27 553 065 ms, sync_check restart). The
- * hold shows the held picture and plays silence meanwhile, so nothing held here is missed. PTV_NO_TL_REACQ=1 reverts */
-static int tl_reacq_on(void)
-{
-    static int on = -1;
-    if (on < 0)
-        on = !getenv("PTV_NO_TL_REACQ");
-    return on;
-}
-
+ * hold shows the held picture and plays silence meanwhile, so nothing held here is missed. */
 static int has_held(const PtvTimeline *t, int si);
 
 static int tl_await_picture(const DemuxArgs *d, const PtvTimeline *t)
 {
     const TlStream *v;
-    if (!tl_reacq_on() || !d->single || d->vstream < 0 || d->vstream >= t->nst || t->trig == d->vstream ||
+    if (!d->single || d->vstream < 0 || d->vstream >= t->nst || t->trig == d->vstream ||
         !ptv_src_holding())
         return 0;
     v = &t->st[d->vstream];
@@ -732,7 +724,11 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
              * silence) shows only the rest of the step here — the same outage, one program event: its kept hole counts
              * (vt-t479v: video +6.04 s, the audio +2.84 s kept then +3.02 s — a 4.6 s video PTS hole as two events) */
             int64_t hk = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
-            if (llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
+            /* 2.2.5 re-acquire: after a loss the return is ONE program event — every audio that crossed joins the
+             * picture's offset whatever its own step (its labels carry the source's A/V; the sound before the first new
+             * picture is dropped below). Across a loss the two steps differ by when each stream came back, not by a
+             * relabel: TV+M 2026-12-02, the sound 12 s before the picture */
+            if (after_outage(t) || llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
                 (hk && llabs(ja + hk - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)))
                 n_aud_cross++;
         } else if (s->res == 1)

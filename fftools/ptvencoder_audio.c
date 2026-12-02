@@ -3963,6 +3963,7 @@ static void nbs_fill_quantum(AudioState *a)
     if (!a->nbs_fill_active) {
         a->nbs_fill_active = 1;
         a->nbs_last_wall_us = 0;
+        a->nbs_last_house_us = 0;
         a->nbs_carry_us     = 0;
         a->nbs_engage_wc    = av_gettime_relative();
         a->nbs_lo_us        = a->glue_raw_last_us + a->glue_raw_dur_us;
@@ -3984,8 +3985,19 @@ static void nbs_fill_quantum(AudioState *a)
      * Clamped so a sentinel drought can never dump a burst. */
     now     = av_gettime_relative();
     a->dmg_wc = now;                 /* 2.0.0-pre9.3 (T-080 A2): a silence-fill phase is damaged audio */
-    want_us = (a->nbs_last_wall_us ? now - a->nbs_last_wall_us : g_nbs_quantum_us)
-            + a->nbs_carry_us;
+    /* 2.2.5 T-542: on a single input the fill covers the OUTPUT clock's progress (the house, which shows the pictures),
+     * not the wall's: the sound follows the picture whatever the clock does. On the wall, a source the house follows at
+     * +6715 ppm (glo-4 RA_TIM_BUM 2026-11-30, its audio PID gone) got 0.4 s/min too little sound, the early-video hold
+     * grew to 12 s and sync_check read the wire 3.9 s apart -> restart. A mosaic slot keeps the wall (its compositor
+     * runs on the house, its slots on their own clocks). */
+    {
+        int64_t ho = atomic_load_explicit(&g_house_out_us, memory_order_relaxed);
+        if (!a->multiview && ho > 0 && a->nbs_last_house_us > 0 && ho >= a->nbs_last_house_us)
+            want_us = ho - a->nbs_last_house_us + a->nbs_carry_us;
+        else
+            want_us = (a->nbs_last_wall_us ? now - a->nbs_last_wall_us : g_nbs_quantum_us) + a->nbs_carry_us;
+        a->nbs_last_house_us = ho;
+    }
     a->nbs_last_wall_us = now;
     if (want_us > 2000000)
         want_us = 2000000;
