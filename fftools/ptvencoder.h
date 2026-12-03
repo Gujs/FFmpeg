@@ -1346,6 +1346,7 @@ typedef struct AudioState {
     int64_t          rj_hold_wc;                      /* T-489: the hold (g_src_hold_start) the buffer was armed for */
     int64_t          nbs_last_wall_us;                /* rr15 F9: wall of the previous quantum (elapsed base) */
     int64_t          nbs_carry_us;                    /* rr15 F9: sub-frame remainder carried between quanta */
+    int64_t          nbs_last_house_us;               /* 2.2.5 T-542: the output clock at the previous quantum */
     /* 2.2.3 T-519: a mosaic slot's returning sound still inside the span its fill has played (a backlog catching up) */
     int64_t          nbs_lo_us;                       /* raw label the fill began at */
     int64_t          nbs_cu_ref, nbs_cu_wc;           /* the smallest distance to the fill's front so far (us), since when */

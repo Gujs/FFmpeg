@@ -98,6 +98,8 @@ struct PtvTimeline {
     int64_t   ev_pub;                   /* T-480: ev_n as last published to the sync check (g_rsx.tl_ev) */
     int       active, trig, nst, cap;   /* nst = streams followed; cap = st[] room (2.2: adoption) */
     int       win_big;                  /* T-451: the trigger stepped more than TL_BIG_US */
+    int       reacq_pend;               /* T-547: this window waited for the picture of a return */
+    int64_t   reacq_wc;                 /* T-547: ... which arrived then: the window's time runs from here */
     int64_t   open_wc, open_s_us;
     int64_t   open_pos, open_vn;                 /* T-332: the opening packet's mux position, video packets unwrapped */
     int64_t   last_any_wc, gap_us, gap_end_wc;   /* the input's last silence >= g_gap_min_us */
@@ -194,7 +196,7 @@ static int64_t tol_us(const TlStream *s)
  * offset and the video's erase a moment later left it 16.8 s off its pictures (sync_storm 430 s) */
 static int64_t win_from(const PtvTimeline *t)
 {
-    return FFMAX(t->open_wc, t->gap_end_wc);
+    return FFMAX(FFMAX(t->open_wc, t->gap_end_wc), t->reacq_wc);
 }
 
 /* a packet off its stream's path by this opens a window: forward the open threshold (smaller forward steps are the
@@ -543,6 +545,25 @@ static int64_t evidence_from(const DemuxArgs *d, const PtvTimeline *t)
     return from;
 }
 
+/* 2.2.5 T-547: a return after a loss is ONE program event, decided by the picture (the professional re-acquire: the
+ * first picture back is the anchor, the sound joins it by the source's own A/V labels). While the source is held, a
+ * window a sound stream opened waits for the picture however long it stays away; its sound is never classified alone.
+ * Classified alone ("single-stream step, labels as sent") it played on its own path through the hold, the picture then
+ * rejoined as another single-stream step and only the picture was mapped onto the house (glo-1 TV+M 2026-12-02: the
+ * sound came back 12 s before the picture on a +42 700 s timeline, lipsync +27 553 065 ms, sync_check restart). The
+ * hold shows the held picture and plays silence meanwhile, so nothing held here is missed. */
+static int has_held(const PtvTimeline *t, int si);
+
+static int tl_await_picture(const DemuxArgs *d, const PtvTimeline *t)
+{
+    const TlStream *v;
+    if (!d->single || d->vstream < 0 || d->vstream >= t->nst || t->trig == d->vstream ||
+        !ptv_src_holding())
+        return 0;
+    v = &t->st[d->vstream];
+    return v->dense && !v->win_passed && !has_held(t, d->vstream);
+}
+
 static int window_over(const DemuxArgs *d, const PtvTimeline *t, int64_t nw)
 {
     int64_t ev = evidence_from(d, t);
@@ -683,6 +704,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
     int ret;
 
     window_resolved(d, t, 1);
+    t->reacq_pend = 0;
     for (si = 0; si < t->nst; si++)
         t->st[si].mute_old = t->st[si].mute;
     for (si = 0; si < t->nst; si++) {
@@ -1293,12 +1315,28 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             }
             return ptv_demux_dispatch(d, pkt);
         }
+        if (t->nheld >= TL_HELD_MAX && tl_await_picture(d, t)) {
+            /* T-547: waiting for the picture of a return — the oldest held packet goes (sound from before the picture is
+             * back, which the re-acquire never plays: the hold covers it with silence) */
+            av_packet_free(&t->held[0].pkt);
+            memmove(&t->held[0], &t->held[1], (t->nheld - 1) * sizeof(*t->held));
+            t->nheld--;
+            t->drop_n++;
+        }
         if (t->nheld < TL_HELD_MAX) {
             TlPkt *h = &t->held[t->nheld++];
             h->pkt = pkt; h->s_us = s_us; h->k_at = t->k_us; h->wc = nw; h->si = si; h->path = 0;
         } else {
             av_packet_free(&pkt);              /* cannot happen in a 1 s window; never block the demux */
             t->drop_n++;
+        }
+        if (tl_await_picture(d, t)) {         /* T-547: nothing decides a return before its picture */
+            t->reacq_pend = 1;
+            return 0;
+        }
+        if (t->reacq_pend) {                  /* its picture is here: the window runs from now, as if it had opened it */
+            t->reacq_pend = 0;
+            t->reacq_wc   = nw;
         }
         if (window_over(d, t, nw) || t->nheld >= TL_HELD_MAX || window_resolved(d, t, 0))
             return close_window(d, t);

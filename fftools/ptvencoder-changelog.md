@@ -5,6 +5,25 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.5-pre1 — a return after a loss is ONE program event (re-acquire, phase 1); the fill follows the output clock (T-542)
+
+First step of the re-acquire redesign (owner 2026-12-02: one universal rule for source loss and return, as professional
+encoders do — no case rules, no new switches; plan in the shared Claude Doc "ptvencoder — re-acquire redesign").
+- **T-547 (glo-1 AFC-ANG-ONEPA-TV+M, 2026-12-02):** the source came back after a 90 s loss on a timeline +42 700 s ahead,
+  the sound 12 s before the picture. The sound opened a timeline window alone, it closed without the picture ("single-stream
+  step, labels as sent"), the T-535 path played it through the hold, the picture came back as a second single-stream step and
+  only the picture was mapped onto the house: lipsync +27 553 065 ms, the sound dead, sync_check restart after 8 min. Now,
+  while the source is held, a window a sound opened waits for the picture (no cap; the oldest held sound is dropped when the
+  window is full — the hold covers it with silence) and runs its 1-3 s from the picture's arrival. One program event, one offset for every stream. Key: kit
+  `sync_jump_return_80` on rich2997b with the return rebased +42 700 s and the picture 25 s after the sound (dev media k547):
+  2.2.4 FAIL (45 flashes without their beep, lipsync +26 103 126 ms, the corrector disarmed, the sync check undecided for
+  good) -> PASS (one program event, lip sync +1 ms after the return). The gate's 67 return keys PASS.
+- **T-542 (glo-4 ENT-JHONATHAN-RA_TIM_BUM, 2026-11-30):** with the audio PID gone and the house following a source +6715 ppm
+  fast, the silence fill synthesized the WALL time — 0.4 s/min too little sound; the early-video hold grew to 12 s and
+  sync_check read the wire 3.9 s apart -> restart. The fill now covers the output clock's progress (single input; a mosaic slot
+  keeps the wall). Key: `sync_audio_gap_600` on rich2997long, sender +6715 ppm: 2.2.4 hold 0 -> 1954 ms in 10 min and
+  sync_check D -2.43 s when the sound returns -> hold flat ~730 ms, D within +0.25 s.
+
 ## 2.2.4 — release: 2.2.4-pre7 unchanged, version only
 
 **Same code as 2.2.4-pre7** (adaptive-2.2 f1d5ceb10f), whose running code is 2.2.4-pre6's (pre7 changed only `-h` and the
