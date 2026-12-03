@@ -692,6 +692,40 @@ static int release(DemuxArgs *d, PtvTimeline *t, int64_t k_old, int64_t k_new, i
     return ret;
 }
 
+/* 2.3 v2: a program event decides the program delay D for its new content, from the house position (the output tick on
+ * air now F, the base cushion P). The first new picture S keeps the delay it has if its slot S - h0 + D lies on the
+ * house's future within the cushion it may legitimately run ahead (0 .. max(P, bank) + 2 ticks). Late content (a pause,
+ * a late return) moves D by its lateness only (the picture on the next tick, its pause kept as delay); content further
+ * ahead (a lead the source banked) gives the lead back down to P after the next tick. Every stream reads the same D by its own label (ptv_pmap_us) */
+static void tl_pmap_decide(DemuxArgs *d, PtvTimeline *t, int64_t s_new, int64_t held_us, const char *cls)
+{
+    int64_t tk = atomic_load_explicit(&g_house_tick_us, memory_order_relaxed);
+    /* the house where it stood when the first new picture ARRIVED: the window held it since (a lone picture held through
+     * the next silence read that silence as its lateness — sync_storm: D +23.5 s, then back at the next event) */
+    int64_t F  = atomic_load_explicit(&g_house_out_us, memory_order_relaxed) - FFMAX(held_us, 0);
+    int64_t P  = atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed);
+    int64_t bk = atomic_load_explicit(&g_bank_us, memory_order_relaxed);
+    int64_t c, dold, L, x, dn;
+    char why[160];
+
+    if (tk <= 0 || !d->h0 || *d->h0 == AV_NOPTS_VALUE || s_new == AV_NOPTS_VALUE)
+        return;                                 /* the clock has not started: D = 0 from the first picture */
+    c    = s_new - *d->h0;
+    dold = ptv_pmap_ticks(AV_NOPTS_VALUE);      /* the delay on air now (a label stepped back finds an older segment) */
+    L    = c + ptv_pmap_t2us(dold) - (F + tk);
+    if (L >= 0 && L <= FFMAX(P, bk) + 2 * tk)
+        return;
+    if (L < 0)                                  /* late: the delay grows by its lateness, the picture on the next tick */
+        dn = dold + ptv_pmap_us2t(-L + tk - 1);
+    else {                                      /* far ahead: the lead given back down to the base cushion */
+        x  = F + tk + P - c;
+        dn = x >= 0 ? ptv_pmap_us2t(x + tk / 2) : -ptv_pmap_us2t(-x + tk / 2);
+    }
+    snprintf(why, sizeof(why), "in%d event #%"PRId64" %s: new content %s the house by %.3f s", d->rsync_slot,
+             t->ev_n, cls, L < 0 ? "behind" : "ahead of", (L < 0 ? -L : L) / 1e6);
+    ptv_pmap_set(s_new, dn, why);
+}
+
 static int close_window(DemuxArgs *d, PtvTimeline *t)
 {
     int si, vs = d->vstream, n_aud_cross = 0, n_aud_flow = 0, prog_event = 0, dmg = 0;
@@ -1089,10 +1123,15 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         av_bprint_finalize(&bp, NULL);
     }
 
+    if (prog_event && d->single && vs >= 0 && vs < t->nst && t->st[vs].res == 1 && vb != AV_NOPTS_VALUE) {
+        int64_t wa = nw;                        /* when the first new picture arrived */
+        for (si = 0; si < t->nheld; si++)
+            if (t->held[si].si == vs && t->held[si].path == 1 && t->held[si].wc < wa)
+                wa = t->held[si].wc;
+        tl_pmap_decide(d, t, vb + (k_new - k_old), nw - wa, cls);   /* the label the new content goes out with */
+    }
     if (prog_event) {
         atomic_store_explicit(&t->prog_wc, nw, memory_order_relaxed);
-        if (d->single)
-            atomic_store_explicit(&g_tl_prog_wc, nw, memory_order_relaxed);
         k_move(d, t, k_new - k_old);
         if (k_new != k_old) {
             ptv_vwait_rebase(d, vb, va, t->open_wc, t->open_pos, t->open_vn, av_rescale_q(k_new - k_old, AV_TIME_BASE_Q, (AVRational){ 1, 90000 }));

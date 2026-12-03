@@ -199,7 +199,16 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
          * a step (the skew grows in ~40ms tick increments) -> a small periodic A/V hop
          * on dense audio; sparse subs/data ride it invisibly. (Smooth would need rate-
          * discipline so dups -> 0; see option 2.) */
-        if (g_avlock && d->house_skew) { /* WUCR-corrected: AVLOCK kept (copied streams ride house_skew so they stay matched to the dup-lagged video); ρ bounds house_skew so the dup-hop stays small */
+        if (d->single && !d->mv_vring) {
+            /* 2.3 v2: one program map — out = (S - h0) + D(S), D read at the packet's own label (never the value at
+             * the call: a parked packet takes the same stamp it would have taken at the read). A packet without a time
+             * takes the newest D. A SCTE-35 cue labelled before the anchor was never on the output: dropped */
+            int64_t ts  = out->dts != AV_NOPTS_VALUE ? out->dts : out->pts;
+            int64_t lbl = ts != AV_NOPTS_VALUE ? av_rescale_q(ts, d->pass[pi].in_tb, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
+            if (d->pass[pi].is_scte && lbl != AV_NOPTS_VALUE && lbl < h0) { av_packet_free(&out); return 0; }
+            hs_used = ptv_pmap_us(lbl);
+            h0_tb -= av_rescale_q(hs_used, AV_TIME_BASE_Q, d->pass[pi].in_tb);
+        } else if (d->house_skew) { /* the mosaic: WUCR-corrected: AVLOCK kept (copied streams ride house_skew so they stay matched to the dup-lagged video); ρ bounds house_skew so the dup-hop stays small */
             hs_used = *d->house_skew;
             h0_tb -= av_rescale_q(hs_used, AV_TIME_BASE_Q, d->pass[pi].in_tb);
         }
@@ -354,39 +363,18 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
     return 0;
 }
 
-/* 2.0.0-pre6: stamp the parked runs whose wait is over, or 4 s, or force. A copy that was filled through a hold waits
- * until house_skew has its post-rejoin value (2.0.0-pre8.5, ptv_rj_settled — the transcoded rule); a plain pause with
- * video flowing still releases at the next fresh frame. */
+/* 2.3 v2: stamp the parked runs (single input only). The stamp is a function of the label alone (the program map), so
+ * a park only waits for the anchor: released as soon as h0 exists, in arrival order; force = the park is full */
 static void park_drain(DemuxArgs *d, int force)
 {
-    int64_t fw = atomic_load_explicit(&g_src_fresh_wc, memory_order_acquire), now = av_gettime_relative();
     int pi, j;
     for (pi = 0; pi < d->n_pass; pi++) {
         PassStream *ps = &d->pass[pi];
-        int ready;
+        int64_t h0;
         if (!ps->npark)
             continue;
-        pthread_mutex_lock(&d->pass_lock);
-        if (ps->fill_end == AV_NOPTS_VALUE ||                                      /* plain pause, no fill */
-            (!ptv_src_holding() &&                                                 /* filled, but no rejoin since */
-             atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed) <= ps->fill_wc0))
-            ready = fw > ps->park_since;
-        else {
-            ready = ptv_rj_settled(ps->fill_cls_seq0, now);                        /* 2.0.0-pre8.5 */
-            /* 2.0.0 T-324: ... and the video has put this run's content on air. Under heavy loss the rejoin is
-             * classified by fragments mid-hold, so "settled" was already true at the return, 200 ms before the
-             * master wrote the post-rejoin house_skew (it does so on the frame it records here): the first AC-3
-             * packets rode the hold's skew, 21 s ahead of the video, and the real track sat behind them (Cinestar
-             * 50 % loss: AC-3 holes of 9-22 s, 3 of 9 seeds) */
-            if (ready && g_vmap) {
-                AVPacket *p0 = ps->park[0];
-                int64_t ts = p0->dts != AV_NOPTS_VALUE ? p0->dts : p0->pts, o, gap;
-                ready = ts == AV_NOPTS_VALUE ||
-                        ptv_vmap_lookup(av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q), &o, &gap) != 0;
-            }
-        }
-        pthread_mutex_unlock(&d->pass_lock);
-        if (!(force || ready || now - ps->park_since > 4000000))
+        pthread_mutex_lock(d->h0_lock); h0 = *d->h0; pthread_mutex_unlock(d->h0_lock);
+        if (!force && h0 == AV_NOPTS_VALUE)
             continue;
         for (j = 0; j < ps->npark; j++)
             demux_pass_one(d, ps->park[j], AV_NOPTS_VALUE);
@@ -394,19 +382,18 @@ static void park_drain(DemuxArgs *d, int force)
     }
 }
 
-/* Copy fan-out. 2.0.0-pre6: a dense copied audio stream that resumes after >=300 ms of silence waits (parked,
- * the demux thread keeps reading — it carries the video that ends the hold) until the master has emitted a
- * fresh frame after that resume; in steady flow that is the next tick. Single input. */
+/* Copy fan-out. */
 /* 2.0.0 T-100: release the sparse copies the video has shown, in arrival order per stream, stamped where the video
  * put their content. Called under pass_lock, by the demux thread on every packet and by the master output thread on
  * every fresh frame (the demux thread sleeps in the read during an outage). A subtitle / data packet whose content was
  * never shown (skipped, erased, lost in the outage) or whose moment on the output passed more than 1 s ago is dropped:
  * shown now it would sit off its picture. SCTE-35 is always sent (its splice point lies ahead). force = the queue is
  * full: what the video has not reached yet takes the old stamp. */
-/* where the video showed content c_us: the single-input record, or (2.0.0 T-342) this multiview slot's own ring */
+/* where the video showed content c_us: (2.0.0 T-342) this multiview slot's own ring. 2.3 v2: only a mosaic slot's
+ * copies wait here; single-input copies are stamped at the read through the program map (demux_pass) */
 static int copy_shown(DemuxArgs *d, int64_t c_us, int64_t *out_us, int64_t *gap_us)
 {
-    return d->mv_vring ? vring_shown(d->mv_vring, c_us, out_us, gap_us) : ptv_vmap_lookup(c_us, out_us, gap_us);
+    return vring_shown(d->mv_vring, c_us, out_us, gap_us);
 }
 
 static void vwait_drain(DemuxArgs *d, int force)
@@ -422,25 +409,6 @@ static void vwait_drain(DemuxArgs *d, int force)
             AVPacket *p = ps->vwait[k];
             int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts, o = AV_NOPTS_VALUE, gap = 0;
             int r = ts == AV_NOPTS_VALUE ? -1 : copy_shown(d, av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q), &o, &gap);
-            if (r == 0 && !force && !scte && !d->mv_vring && !ps->gated) {   /* (dense audio runs on through a video outage) */
-                /* 2.0.0 T-378: a copy stamped far past the newest video the demux has READ is a corrupt timestamp — one
-                 * bit-flipped DVB sub PTS (+1491 s, rich50b bitflip) waited for content that never came, and every
-                 * subtitle behind it waited too (54 subs + 17 clears lost to the end of the run). A real copy is muxed
-                 * with its video (a few seconds either way); the picture ON AIR is no reference: a 20 s burst puts real
-                 * subtitles 29 s ahead of it (the first T-378 bound dropped 8 of them). Dropped; the stream flows on */
-                if (d->vread_set && av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q) > d->vread_us + 10000000) {
-                    if (now - d->vm_far_wc >= 60000000) {
-                        d->vm_far_wc = now;
-                        av_log(NULL, AV_LOG_WARNING, "[PTV-VMAP] a copied packet stamped %.1f s past the newest video "
-                               "read — a corrupt timestamp, dropped (it would hold the stream's later packets)\n",
-                               (av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q) - d->vread_us) / 1e6);
-                    }
-                    av_packet_free(&p);
-                    d->vm_late++;
-                    k++;
-                    continue;
-                }
-            }
             if (r == 0 && scte && !force && d->vread_set &&
                 av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q) > d->vread_us + 10000000) {
                 /* 2.2.0-rc5 T-453: a cue labelled far past the newest video read waits for content that will never be
@@ -485,15 +453,6 @@ static void vwait_drain(DemuxArgs *d, int force)
                  * video is gone, or a stale one) took the read-time stamp, +8.96 s off its splice picture at a
                  * video-only outage's return. Its splice point lies ahead: it goes out with the offset the video runs
                  * on once it is back, up to 12 s (the output delay pin), then the old way */
-                int64_t ns, no;
-                if (!d->mv_vring && ptv_vmap_newest(ps->vwait_wc[k], &ns, &no)) {
-                    p->pts = p->dts = av_rescale_q(ns, AV_TIME_BASE_Q, ps->in_tb);
-                    d->vm_po = d->prog_off;     /* the video's content is unwrapped with the current prog_off */
-                    demux_pass_one(d, p, no);
-                    d->vm_ok++;
-                    k++;
-                    continue;
-                }
                 if (now - ps->vwait_wc[k] < 12000000)
                     break;
             }
@@ -546,9 +505,48 @@ void ptv_copy_vwait(DemuxArgs *d)
 static int demux_pass(DemuxArgs *d, AVPacket *out)
 {
     int pi;
+    int pm = d->single && !d->mv_vring;   /* 2.3 v2: stamped at the read through the program map, no wait */
     park_drain(d, 0);
-    if ((d->single || d->mv_vring) && g_vmap) {   /* 2.0.0 T-100: sparse copies wait for the video to show their content
-                                                   * (T-342: on a multiview slot, its own cell) */
+    if (pm) {
+        for (pi = 0; pi < d->n_pass; pi++) {
+            PassStream *ps = &d->pass[pi];
+            int64_t ts = out->dts != AV_NOPTS_VALUE ? out->dts : out->pts, lbl, h0;
+            if (ps->gated || out->stream_index != ps->in_index)
+                continue;
+            lbl = ts != AV_NOPTS_VALUE ? av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
+            if (lbl != AV_NOPTS_VALUE && d->vread_set && lbl > d->vread_us + 10000000) {
+                int64_t now = av_gettime_relative();
+                if (ps->is_scte) {
+                    /* 2.2.0-rc5 T-453: a cue's own time is the PCR it was read at, never ahead of the video read */
+                    av_log(NULL, AV_LOG_WARNING, "[PTV-VMAP] a SCTE-35 cue labelled %.1f s past the newest video read — "
+                           "relabelled to the video read\n", (lbl - d->vread_us) / 1e6);
+                    out->pts = out->dts = av_rescale_q(d->vread_us, AV_TIME_BASE_Q, ps->in_tb);
+                } else {
+                    /* 2.0.0 T-378: a corrupt timestamp (a real copy is muxed with its video, a few seconds either way) */
+                    if (now - d->vm_far_wc >= 60000000) {
+                        d->vm_far_wc = now;
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-VMAP] a copied packet stamped %.1f s past the newest video "
+                               "read — a corrupt timestamp, dropped\n", (lbl - d->vread_us) / 1e6);
+                    }
+                    av_packet_free(&out);
+                    return 0;
+                }
+            }
+            /* 2.0.0 T-316: a start-up burst arrives before the first frame is decoded (h0) — kept until the anchor
+             * exists (park_drain), then stamped through the map; content before the start is dropped there */
+            pthread_mutex_lock(d->h0_lock); h0 = *d->h0; pthread_mutex_unlock(d->h0_lock);
+            if (ps->npark || h0 == AV_NOPTS_VALUE) {
+                if (ps->npark < PTV_PARK_MAX) {
+                    ps->park[ps->npark++] = out;
+                    return 0;
+                }
+                park_drain(d, 1);
+            }
+            break;
+        }
+    }
+    if (d->mv_vring && g_vmap) {   /* 2.0.0 T-100 / T-342: a multiview slot's sparse copies wait for its own cell to show
+                                    * their content */
         pthread_mutex_lock(&d->pass_lock);
         vwait_drain(d, 0);
         for (pi = 0; pi < d->n_pass; pi++) {
@@ -589,11 +587,9 @@ static int demux_pass(DemuxArgs *d, AVPacket *out)
     if (d->single && g_src_watch) {
         for (pi = 0; pi < d->n_pass; pi++) {
             PassStream *ps = &d->pass[pi];
-            int64_t now, prev;
             int unanchored, holding;
             if (!ps->gated || out->stream_index != ps->in_index)
                 continue;
-            now = av_gettime_relative();
             /* 2.0.0-pre9.4 (T-083): also park while the video is not anchored yet — demux_pass_one drops a copy
              * that arrives before h0 exists, and h0 is set at the first DECODED frame, ~1 s of input later: the
              * copied AC-3 started 0.92 s after the video (the transcoded track has its ring). The drain releases
@@ -614,15 +610,12 @@ static int demux_pass(DemuxArgs *d, AVPacket *out)
                           !ptv_rj_burst_since(ps->fill_cls_seq0);
                 pthread_mutex_unlock(&d->pass_lock);
             }
-            if (holding && !ps->npark) {   /* before in_wc: the copy's return must still read as a resume and park */
+            if (holding && !ps->npark) {
                 av_packet_free(&out);
                 return 0;
             }
-            prev = ps->in_wc;
-            ps->in_wc = now;
-            if (ps->npark || (prev && now - prev >= 300000) || unanchored) {
-                if (!ps->npark)
-                    ps->park_since = now;
+            /* 2.3 v2: under the program map only the pre-anchor park is left (a resume is stamped at the read) */
+            if (ps->npark || unanchored) {
                 if (ps->npark < PTV_PARK_MAX) {
                     ps->park[ps->npark++] = out;
                     return 0;
@@ -665,7 +658,6 @@ void ptv_copy_fill(DemuxArgs *d, int64_t now)
         if (n) {
             if (!ps->fill_n) {   /* 2.0.0-pre8.5: the rejoin that ends this fill is the next classification */
                 ps->fill_cls_seq0 = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
-                ps->fill_wc0      = now;
             }
             if (ps->fill_n * ps->sil_dur < av_rescale_q(3000000, AV_TIME_BASE_Q, ps->in_tb) &&
                 (ps->fill_n + n) * ps->sil_dur >= av_rescale_q(3000000, AV_TIME_BASE_Q, ps->in_tb))
@@ -751,7 +743,6 @@ static void copy_gap_watch(DemuxArgs *d, int64_t now)
             continue;
         if (!ps->fill_n) {
             ps->fill_cls_seq0 = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
-            ps->fill_wc0      = now;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] copy #%d (%s) gap fill: no usable packets for %.1f s while video "
                    "flows — silent frames (PTV_NO_COPY_GAPFILL=1 disables)\n", ps->in_index,
                    ps->cname, (now - FFMAX(ps->arr_wc, d->v_flow_since_us)) / 1e6);
@@ -1223,8 +1214,6 @@ void ptv_acq_heartbeat(void)
 }
 
 /* 2.0.1 T-360: the single input's demux thread, for the copy release below */
-static DemuxArgs *icb_da;
-static pthread_t  icb_tid;
 
 /* 2.2.3 T-529: the single input's audio keeps arriving (a transcoded-audio packet read in the last second) */
 int ptv_src_audio_flowing(void)
@@ -1238,13 +1227,6 @@ int ptv_src_interrupt(void *opaque)
     int64_t vr;
     (void)opaque;
     ptv_acq_heartbeat();
-    /* 2.0.1 T-360: while the output holds (no fresh frame for 100 ms) the demux thread sits in the read and lavf calls
-     * this every <= 100 ms: release the sparse copies on the last picture before the hold here (ptv_vmap_lookup's held
-     * rule), on the demux thread itself. The master output thread did it on held ticks in c32558cbca and crashed every
-     * LOST reopen (304c6227e5); here the reopen runs on the same thread and the drain never reads d->ifmt */
-    if (icb_da && pthread_equal(pthread_self(), icb_tid) &&
-        av_gettime_relative() - atomic_load_explicit(&g_src_fresh_wc, memory_order_relaxed) >= 100000)
-        ptv_copy_vwait(icb_da);
     if (!atomic_load_explicit(&g_src_icb_armed, memory_order_relaxed))
         return 0;
     vr = atomic_load_explicit(&g_src_vread_wc, memory_order_relaxed);
@@ -1865,10 +1847,6 @@ void *demux_thread(void *arg)
 
     if (d->reopen && d->single)     /* 2.0.0-pre5: the no-video read interrupt goes live with the thread */
         atomic_store_explicit(&g_src_icb_armed, 1, memory_order_relaxed);
-    if (d->single && g_vmap) {      /* 2.0.1 T-360: the read interrupt releases held copies on this thread */
-        icb_tid = pthread_self();
-        icb_da  = d;
-    }
 
     if (!pkt)
         goto end;
@@ -2663,8 +2641,6 @@ end:
             av_thread_message_queue_send(d->mux_q[i], &eof, 0);
         }
     }
-    if (icb_da == d)
-        icb_da = NULL;
     av_packet_free(&pkt);
     return NULL;
 }

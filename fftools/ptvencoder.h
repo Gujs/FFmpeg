@@ -797,9 +797,7 @@ typedef struct DecodeCtx {
     pthread_mutex_t *h0_lock;
     int              live;
     VideoHold       *hold;                    /* multiview: stage frames here (NULL = filter inline) */
-    int64_t          rj_hold_id;              /* 2.0.0-pre6.1: the hold the rejoin map last armed for */
     int              bp_off;                  /* 2.2.1 T-482: back-pressure gave up (the master stopped taking pictures) */
-    int              rj_done;                 /* ... and whether it was applied */
     int64_t          hc_hold_id, hc_since, hc_flag_since, hc_last;   /* 2.0.0 T-324: the damaged hold's clean runs: frames
                                               * continuous / no corrupt data (wall us) */
     int              hc_drop, hc_passed;      /* ... frames discarded until it lasted; the run passed */
@@ -819,7 +817,6 @@ typedef struct DecodeCtx {
     int              xo_have;                 /* ... xo_last is set */
     int64_t          vg_in_since_out;         /* T-373: frames into the graph since the last one came out, ... */
     int64_t          vg_out_wc;               /* ... and when the last one came out (wall us) */
-    int              rj_dbg_n;                /* 2.0.0-pre8.2: [PTV-RJTRACE] lines left this hold (PTV_DIAG) */
     /* 2.0.0-pre9 (T-078/T-079): hold pictures rendered through the graph while input 0 holds */
     AVFrame         *hr_last;                 /* ref of the last decoded frame (single input; shape + freeze picture) */
     int64_t          hr_pts, hr_dur;          /* next render pts / one frame, in ist_tb */
@@ -951,6 +948,7 @@ typedef struct VideoCtx {
     const int64_t   *framedrop_src;  /* 2.0.0-pre9.6: single input — the decode thread's drop-oldest count for this rung
                                       * (push_frame_q counts there; VideoCtx->framedrop was never written: drop= read 0) */
     int64_t          decim;          /* v0.9.15.2: surplus frames decimated by content mapping (>house-rate source) */
+    int64_t          late_drop;      /* 2.3 v2: pictures dropped because their slot had passed (frame sync) */
     int64_t          src_per_us;     /* 2.1 T-413: the source's picture period (median step of a 2 s content window, every
                                       * picture popped — 2.2.2 T-512, the shortest before; 0 = not learned) —
                                       * content_index()'s decision line for a faster source */
@@ -1179,12 +1177,12 @@ typedef struct AudioState {
     int64_t          glue_wall_last_us;               /* monotonic wall time of the previous fed frame */
     /* 2.2.1 T-478: the arrival bookkeeping before this frame — restored when the door drops the frame whole (it never
      * reaches the output: the silence fill must go on, not stop for a frame that is not played) */
-    int64_t          gs_raw, gs_dur, gs_wall, gs_hs, gs_dup;
+    int64_t          gs_raw, gs_dur, gs_wall;
     int64_t          hfe_wc;                          /* T-478: wall time the last hold fill ended */
     int              gs_ok;
-    int64_t          hf_hs_real, hf_dup_real;         /* 2.0.0-pre9.4 (T-083): house_skew + g_dup_out_us at that frame */
     int64_t          hsg_src, hsg_dur, hsg_hs, hsg_wc;  /* T-321: previous door frame's source pts / span / applied
-                                                         * house_skew / wall time */
+                                                         * house_skew / wall time (2.3 v2, single input: hsg_hs =
+                                                         * D of the last frame through the door) */
     int64_t          hsg_val, hsg_t0;                 /* T-321: house_skew kept for a short gap's return, since (wall) */
     int              hsg_seen, hsg_on, hsg_n;         /* T-321: a previous frame / keeping / events (log limit) */
     int              glue_events;                     /* RELABEL verdicts this run */
@@ -1313,37 +1311,18 @@ typedef struct AudioState {
     int              nbs_fill_active;                 /* fill phase open */
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
-    /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that ride house_skew
-     * (raw labels untouched), so audio's output position follows the held video */
+    /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that follow where the video is
+     * on air (raw labels untouched) */
     int              hold_feeding;                    /* inside hold_fill_quantum's feed loop */
     int64_t          hold_fill_us;                    /* door time this hold's fill covered (us) */
     int64_t          hold_fill_wc0;                   /* wall us this fill began */
     int64_t          hold_fresh_wc;                   /* wall us a fresh video frame was first seen after it */
     int64_t          nbs_engage_wc;                   /* 2.0.0-pre8: wall us the NBS fill engaged (afill=) */
-    /* 2.0.0-pre8.1: real frames after a filled hold are BUFFERED (not blocked) until video shows the post-gap
-     * content, so they meet the post-rejoin house_skew; the fill keeps running meanwhile. Sized for a BURST rejoin's
-     * catch-up (sync_stop_10: 10 s of audio decoded in 10 ms; 256 overflowed and released early, one tick off) */
-#define PTV_RJ_BUF 1024
-    AVFrame         *rj_buf[PTV_RJ_BUF];
-#define PTV_VMQ 2048                         /* a 20 s burst backlog at 21 ms AAC frames: ~940 */
-    AVFrame         *vm_q[PTV_VMQ];          /* 2.1 T-409: real frames waiting for the video to show their content */
-    int64_t          vm_wc[PTV_VMQ];
-    int              vm_n, vm_feeding;
-    int64_t          vm_out_us;              /* this frame's placement from the video's record (output us), or NOPTS */
     int64_t          sstep_us;               /* 2.2.1 T-488: the post-event sync check's steps, a door actuator beside corr */
     int64_t          vph_us;                 /* 2.2.2 T-499: this track's realised picture-phase term at the door (us) */
     int64_t          vph_wc, vph_mv_wc;      /* T-499: wall time of the last door frame / of the last frame still moving */
-    int64_t          vph_jseen, vph_jwc;     /* T-499: netted house_skew steps taken / when an untaken one was first seen */
     int              vph_afmt, vph_reop;     /* T-499: afmt_rebuilds / dec_reopens at the last door frame */
-    int64_t          vph_sk_last;            /* T-499: the house_skew the door applied to the previous frame */
-    int              vm_on;                  /* T-488: the record door is placing (for its on/off DIAG line) */
-    int64_t          vm_last_lab, vm_last_out;   /* the previous record-door frame: label, placement (or NOPTS) */
-    int64_t          hold_drop_n;                     /* 2.0.0-pre9.4: real frames dropped while the source held */
     int64_t          vo_run_wc0, vo_last_wc;          /* 2.2.4 T-535: start / last arrival of the current run of real frames */
-    int64_t          vo_hs0;                          /* T-535: house_skew when this hold began */
-    int              rj_n, rj_released, rj_releasing, rj_cls_seq0;
-    int64_t          rj_t0;                           /* wall us the first frame was buffered */
-    int64_t          rj_hold_wc;                      /* T-489: the hold (g_src_hold_start) the buffer was armed for */
     int64_t          nbs_last_wall_us;                /* rr15 F9: wall of the previous quantum (elapsed base) */
     int64_t          nbs_carry_us;                    /* rr15 F9: sub-frame remainder carried between quanta */
     int64_t          nbs_last_house_us;               /* 2.2.5 T-542: the output clock at the previous quantum */
@@ -1467,10 +1446,7 @@ typedef struct PassStream {
 #define PTV_PARK_MAX 128
     AVPacket  *park[PTV_PARK_MAX];
     int        npark;
-    int64_t    park_since;            /* wall us the parked run began */
     int        fill_cls_seq0;         /* 2.0.0-pre8.5: g_rj_cls_seq when this copy's hold fill began */
-    int64_t    fill_wc0;              /* 2.0.0-pre8.5: wall us it began */
-    int64_t    in_wc;                 /* wall us of the last packet's arrival here */
     /* 2.0.0-pre9.4 (T-083): damage while video flows — silent frames put into gaps, overlapping frames dropped */
     int        gap_n, ovl_n;          /* since the last [PTV-SRC] copy damage line */
     int64_t    dmg_log_wc;            /* wall us of that line */
@@ -1844,7 +1820,6 @@ typedef struct CompositorCtx {
 
 /* ==== cross-file globals (defined in ptvencoder.c unless noted) ==== */
 extern int     g_diag;
-extern int     g_avlock;
 extern int     g_reanchor;
 extern int     g_mv_residence;
 extern int     g_aglue_ceil;
@@ -1873,14 +1848,6 @@ extern int     g_rs_cal;      /* 2.2.1 T-488: the averaged sensor calibrated at 
 extern int     g_synchk_step; /* 2.2.1 T-480 step 5: the sync check takes its one bounded step (PTV_NO_B2STEP=1 = observe) */
 extern double  g_rl_relabel_max;   /* 2.0.2 T-391 */
 extern int     g_voutlier;  /* 2.0.1 T-383: one-picture timestamp outlier restamped (PTV_NO_VOUTLIER=1 off) */
-/* 2.0.0-pre6.1 (T-077): rejoin map — content that comes back AHEAD of the house after a hold (the WUCR stretch at the
- * outage onset, measured −30 % for ~4 s = a ~1.4 s PTS debt) is mapped onto the next house tick instead of jumping
- * the output PTS forward. Src-keyed two-tier publish, so every rung agrees: ptv_rj_off() returns off_total for
- * src >= from and off_before for src < from (frames of earlier epochs still in flight through frame_q); write order
- * off_before=old_total -> from=new -> off_total=new_total (release). house_skew is published
- * against RAW content (it becomes −D), so audio and copies follow through the door / demux_pass. */
-extern _Atomic int64_t g_rj_off_total, g_rj_off_before, g_rj_from_us;
-extern _Atomic int     g_rj_epoch;
 extern _Atomic int64_t g_house_out_us, g_house_tick_us;   /* master: last emitted vpts on the output axis, tick */
 /* 2.2.1 T-493: a copied track's language / descriptor data follows the source's PMT. The demux thread of the track's input
  * writes PassStream.lang_* under g_lang_lock and bumps g_lang_gen; each rung's mux thread applies them to its own output
@@ -1897,19 +1864,19 @@ extern int64_t g_max_delay_us;   /* 2.0.0 T-103: pinned output delay (us; 0 = of
 void ptv_vmap_push(int64_t src_us, int64_t out_us, int64_t res_us);
 int  ptv_vmap_lookup(int64_t c_us, int64_t *out_us, int64_t *gap_us);
 int  ptv_vmap_lookup_res(int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t *res_us);   /* 2.2.3 T-517 */
-int  ptv_vmap_newest(int64_t since_wc, int64_t *src_us, int64_t *out_us);
-void ptv_copy_vwait(struct DemuxArgs *d);   /* master output thread: release the copies the video has shown */
+/* 2.3 v2: the program map (ptvencoder.c) — D(S), the program delay, whole house ticks, by content label (us, the
+ * frame-pts domain). out(S) = (S - h0) + D(S) for every stream of input 0 (single input). */
+#define PTV_PMAP_N 64
+extern _Atomic int64_t g_pmap_d_us, g_pmap_seq;
+void    ptv_pmap_rate(AVRational fps);
+int64_t ptv_pmap_ticks(int64_t label_us);      /* D at this label, ticks (AV_NOPTS_VALUE = the newest segment) */
+int64_t ptv_pmap_us(int64_t label_us);         /* ... in us on the exact-rational tick axis */
+void    ptv_pmap_set(int64_t from_us, int64_t d_ticks, const char *why);
+int64_t ptv_pmap_t2us(int64_t ticks);
+int64_t ptv_pmap_us2t(int64_t us);             /* rounded toward zero */
+void ptv_copy_vwait(struct DemuxArgs *d);   /* the mosaic compositor: release the copies the slot's cell has shown */
 extern _Atomic int64_t g_vdisp_skew_us;  /* 2.0.0 T-095: where the master put the last fresh frame vs its content index */
 extern _Atomic int64_t g_dup_out_us;     /* master: output time on ticks whose content did not advance (hold fills' clock) */
-extern int             g_rejoin_map;       /* PTV_NO_REJOIN_MAP=1 off */
-extern int             g_vo_hold;          /* 2.0.0-pre9.8 (T-076), PTV_NO_VO_HOLD=1 off */
-static inline int64_t ptv_rj_off(int64_t src_us)
-{
-    int64_t off = atomic_load_explicit(&g_rj_off_total, memory_order_acquire);
-    if (off && src_us < atomic_load_explicit(&g_rj_from_us, memory_order_relaxed))
-        off = atomic_load_explicit(&g_rj_off_before, memory_order_relaxed);
-    return off;
-}
 extern int64_t g_rscorr_slew_fast;       /* pre29 adaptive corrector slew above 150ms |R|, µs/s
                                           * (PTV_RSCORR_SLEW_FAST, 5000; 0 = always the base clamp;
                                           * 0.5%% rate < pitch JND) */
@@ -1971,9 +1938,6 @@ extern _Atomic int     g_vq_elems;
 extern _Atomic int     g_fq_hw;
 extern int     g_exacttick;
 extern int     g_mv_exacttick;
-extern int     g_decimate;
-extern int     g_vgapfill;               /* 2.0.0-pre9.4 (T-083): fill a content gap at the tick rate (PTV_NO_VGAPFILL=1 off) */
-extern int     g_vgap_src;               /* 2.2.2 T-501: fill a small source-timing gap in front of a clean frame too (PTV_NO_VGAP_SRC=1 off) */
 /* 2.2.2 T-499: the sound follows the shown picture's sub-frame phase. The house stamps a picture on the nearest tick, so
  * it is on air r = tick time - label time away from its label (r on a circle of one rounding period P); the sound was
  * placed on the label exactly, so a sub-frame step of the source's picture labels (a splice) or a slow walk of them
@@ -1985,7 +1949,6 @@ extern int     g_vphase;
 extern int64_t g_vph_bias_us;            /* test hook PTV_TEST_VPH_BIAS (us): added to the target after the estimator */
 extern _Atomic int64_t g_vph_tgt_us;     /* the target g = F(phase) (+ bias), us; 0 = not followed */
 extern _Atomic int     g_vph_seam;       /* the followed phase is in the band next to +-P/2: the door may move at the far rate */
-extern _Atomic int64_t g_vph_jcum_us;    /* cumulative house_skew steps that came with an equal and opposite phase wrap */
 #define PTV_VPH_BAND_US   2000           /* F falls linearly to 0 in this band next to +-P/2 (wider than label wobble) */
 #define PTV_VPH_SLEW      2              /* us per ms of audio (2 ms/s = 0.2 %) ... */
 #define PTV_VPH_SLEW_FAR  4              /* ... 4 ms/s while more than PTV_VPH_FAR_US away, or in the band (g_vph_seam) */
@@ -2062,8 +2025,6 @@ extern _Atomic int64_t g_src_aread_wc;   /* 2.0.0-pre9.8 (T-076): last transcode
 extern int             g_src_hold_act;   /* 2.0.0-pre4: act on STALLED (engine freeze, accounting); 0 = observe
                                           * only (PTV_HOLD_OBSERVE=1, the pre3 behaviour) */
 extern _Atomic int64_t g_src_rejoin_wall; /* 2.0.0-pre4: wall us of the last STALLED -> LIVE (0 = never) */
-extern _Atomic int64_t g_tl_prog_wc;      /* 2.1 T-409: wall us of the timeline's last program event (single input) */
-extern _Atomic int     g_vm_waiting;      /* 2.1 T-409: tracks with frames waiting at the record door (fill sentinels) */
 extern _Atomic int64_t g_src_fresh_wc;    /* 2.0.0-pre6: wall us of the master's last fresh (non-dup) frame,
                                            * stored after that tick's house_skew write */
 extern _Atomic int     g_src_icb_armed;   /* 2.0.0-pre5: the no-video read interrupt is live (single input) */
@@ -2075,7 +2036,6 @@ extern _Atomic int64_t g_acq_since;      /* 2.0.0-pre7: wall us a single input b
 /* 2.0.0-pre8 (T-056 §5.1): the stats line's afill= — current silence-fill run per transcoded track (hold or NBS fill)
  * and per copied AC-3/E-AC-3 stream (us; 0 = not filling) */
 extern _Atomic int64_t g_afill_us[PTV_MAX_AUDIO];
-extern _Atomic int     g_rj_buffering;           /* 2.0.0-pre8.1: tracks buffering real frames for the post-rejoin mapping */
 extern _Atomic int     g_rj_cls_seq, g_rj_cls;   /* 2.0.0-pre8.1: rejoin classified (seq++), class 1 BURST 2 LIVE LOSS 3 NEW DOMAIN */
 extern _Atomic int64_t g_src_jump_wc;            /* 2.0.0-pre8.1: wall us the master last showed a fresh frame whose content
                                                   * jumped > 0.5 s from the previous fresh one (stored after house_skew) */
@@ -2137,47 +2097,8 @@ static inline int ptv_src_holding(void)
 {
     return g_src_hold_act && atomic_load_explicit(&g_src_state, memory_order_relaxed);
 }
-/* 2.2.1 T-472: the cushion is primed again at a LIVE LOSS / NEW DOMAIN rejoin. The output played its frame queue out
- * into the hole, and the rejoin map put the first returning picture on the very next house tick: an empty queue for
- * good (sync_holes: content age 1.74 s -> 0.97 s, refilled at ~1 % by the servo; house_skew -2.24 s). Now the map leaves
- * the base cushion's worth of the lead unmapped (g_rj_prime_us, the master's sp_cap(base_sp) in house time) and each
- * rung's output thread keeps repeating until the returning picture's own slot comes up (g_rj_parking: the master is
- * doing so), while the queue fills behind it. Never more than the lead, so no latency is added; a BURST rejoin and a
- * STOP/CONT catch-up (content behind the house) are not touched. PTV_NO_RJ_PRIME=1 = off. */
-extern int             g_rj_prime;
 extern int             g_reprime_quiet_off;     /* T-472: no RE-PRIME while no video arrives (ptvencoder_clock.c) */
-extern _Atomic int     g_rj_hold_seq0;           /* master: g_rj_cls_seq when the current / last hold began */
-extern _Atomic int     g_rj_parking;
-extern _Atomic int64_t g_rj_prime_us;
-static inline int ptv_rj_prime_class(void)      /* this hold's rejoin is classified, and not as BURST */
-{
-    int cls;
-    if (!g_rj_prime || !g_src_hold_act ||
-        atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire) ==
-        atomic_load_explicit(&g_rj_hold_seq0, memory_order_relaxed))
-        return 0;
-    cls = atomic_load_explicit(&g_rj_cls, memory_order_relaxed);
-    return cls == 2 || cls == 3;
-}
-/* 2.0.0-pre8.5: has house_skew taken its post-rejoin value? (cls_seq0 = g_rj_cls_seq when the fill began.) BURST at
- * once; LIVE LOSS when the master showed the content jump; NEW DOMAIN at the jump or 200 ms after the rejoin (LAYERA
- * re-bases it). Shared by the transcoded rejoin buffer and the copied-audio park, so the two cannot drift apart again
- * (pre6's "a fresh frame since" let copies meet the stale house_skew after a mid-GOP cut: a 10 s AC-3 hole). */
-static inline int ptv_rj_settled(int cls_seq0, int64_t now)
-{
-    int64_t rj = atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed);
-    if (ptv_src_holding())
-        return 0;
-    if (atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire) == cls_seq0)
-        return 0;
-    switch (atomic_load_explicit(&g_rj_cls, memory_order_relaxed)) {
-    case 1:  return 1;
-    case 2:  return atomic_load_explicit(&g_src_jump_wc, memory_order_relaxed) >= rj;
-    default: return atomic_load_explicit(&g_src_jump_wc, memory_order_relaxed) >= rj ||
-                    (now - rj > 200000 &&                 /* 2.2.1 T-472: not while the returning picture still waits */
-                     !atomic_load_explicit(&g_rj_parking, memory_order_acquire));
-    }
-}
+extern _Atomic int64_t g_rj_prime_us;            /* master: the base cushion in house time (sp_cap(base_sp)) */
 /* 2.0.0 T-315: has the input come back as a BURST (a sender catching up a pause) since cls_seq0? Only then are frames
  * that arrive while the hold is still on air the returning content. Any other class during a hold is damaged
  * fragments trickling in (Cinestar 50 % loss: NEW DOMAIN classified 107 s before the picture came back) — the fill
