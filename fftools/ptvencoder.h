@@ -2049,6 +2049,8 @@ extern int             g_src_hold_act;   /* 2.0.0-pre4: act on STALLED (engine f
                                           * only (PTV_HOLD_OBSERVE=1, the pre3 behaviour) */
 extern _Atomic int64_t g_src_rejoin_wall; /* 2.0.0-pre4: wall us of the last STALLED -> LIVE (0 = never) */
 extern _Atomic int64_t g_tl_prog_wc;      /* 2.1 T-409: wall us of the timeline's last program event (single input) */
+extern _Atomic int64_t g_tl_vss_wc;       /* 2.2.5 re-acquire phase 4: wall us the picture last moved its labels alone (a
+                                           * single-stream step on the video): its lateness for 30 s after is its own */
 extern _Atomic int     g_vm_waiting;      /* 2.1 T-409: tracks with frames waiting at the record door (fill sentinels) */
 extern _Atomic int64_t g_src_fresh_wc;    /* 2.0.0-pre6: wall us of the master's last fresh (non-dup) frame,
                                            * stored after that tick's house_skew write */

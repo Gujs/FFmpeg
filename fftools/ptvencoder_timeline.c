@@ -113,6 +113,7 @@ struct PtvTimeline {
 };
 
 int64_t g_tl_open_us = 500000;
+_Atomic int64_t g_tl_vss_wc;   /* 2.2.5 re-acquire phase 4 (ptvencoder.h) */
 
 PtvTimeline *ptv_tl_alloc(int nb_streams, int cap)
 {
@@ -935,6 +936,10 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
             if (s->res != 1)
                 continue;
             cls = "single-stream step, labels as sent";
+            if (d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && d->single)
+                /* 2.2.5 re-acquire phase 4: the picture moved its labels alone — what it is late by from here is its own,
+                 * not the program's (the clock keeps it out of house_skew) */
+                atomic_store_explicit(&g_tl_vss_wc, av_gettime_relative(), memory_order_relaxed);
             if (d->ifmt->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
                 continue;
             js  = s->new_first_us - (s->old_end_us + step);

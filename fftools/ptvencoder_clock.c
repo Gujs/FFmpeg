@@ -2265,7 +2265,13 @@ void *output_thread(void *arg)
                      * PES tail of a short gap, the frozen picture shown late before the content leaps (sync_flapping: +1 s
                      * for one picture); the next picture says whether the content went on late (a catch-up: it publishes
                      * the delay) or leapt */
-                    if (fresh && !dup_tick && !rep_prev && !ptv_src_holding() &&
+                    /* Nor a delay the picture took from moving its own labels (a single-stream step on the video in the
+                     * last 30 s: the sound's labels did not move, so the program is not late — the picture alone is,
+                     * vt-t537 hwflip: the video stepped -0.96 s against the sound's +3.2 s and went on 3.16 s late) */
+                    int64_t vss = atomic_load_explicit(&g_tl_vss_wc, memory_order_relaxed);
+                    int own_late = hsn > *v->house_skew + 2 * v->tick_dur_us && vss &&
+                                   av_gettime_relative() - vss < 30000000;
+                    if (fresh && !dup_tick && !rep_prev && !own_late && !ptv_src_holding() &&
                         !av_dict_get(held->metadata, "ptv_tail", NULL, 0))
                         *v->house_skew = hsn;
                 }
