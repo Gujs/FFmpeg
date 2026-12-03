@@ -235,6 +235,30 @@ int ptv_vmap_lookup_res(int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t 
 }
 _Atomic int64_t g_vdisp_skew_us;   /* 2.0.0 T-095: master: (vpts - content index) of the last fresh frame, us */
 _Atomic int64_t g_dup_out_us;   /* 2.0.0-pre9.4 (T-083): output time on ticks whose content did not advance */
+_Atomic int64_t g_hs_grown_us;  /* 2.2.5 re-acquire phase 4 (ptvencoder.h) */
+
+/* 2.2.5 re-acquire phase 4 (single input): the house_skew content c_us (label, us) is on air with — the one placement
+ * every stream reads (the sound at its door, the copies), so no stream keeps an offset of its own. Once the picture
+ * that shows c_us is on air: that picture's record (the whole-tick house_skew it went on air with — its own sub-tick
+ * rounding is the door's phase term, T-517). Before: the house_skew of the last picture on air (hs), or, when later,
+ * how far c_us lies behind the output front (content that returns behind the house after a stall goes on air there:
+ * the pictures of a catch-up are shown late by that much). A repeat moves neither, so a hold moves no stream: the
+ * sound through a video-only outage, a short gap's return and the copies parked through a hold all keep their place
+ * with no rule of their own. The front is used only when it is more than 2 ticks later (a picture one tick late shows
+ * it itself, as before) */
+int64_t ptv_hs_place(int64_t hs, int64_t c_us, int64_t h0)
+{
+    int64_t o, gap, res = 0, tick, late;
+    if (c_us == AV_NOPTS_VALUE || h0 == AV_NOPTS_VALUE)
+        return hs;
+    if (g_vmap && ptv_vmap_lookup_res(c_us, &o, &gap, &res) == 1)
+        return o - res - (c_us - h0);
+    tick = atomic_load_explicit(&g_house_tick_us, memory_order_relaxed);
+    if (tick <= 0)
+        return hs;
+    late = atomic_load_explicit(&g_house_out_us, memory_order_relaxed) + tick - (c_us - h0);
+    return late > hs + 2 * tick ? late : hs;
+}
 int             g_rj_prime = 1;          /* 2.2.1 T-472 (ptvencoder.h) */
 int             g_rung_follow = 1;       /* 2.2.2 T-498 (ptvencoder.h): the rungs emit from the master's record */
 RungFollow      g_rf = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
@@ -2943,6 +2967,8 @@ static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
                            "the last one shown) carry the hold picture\n", av_q2d(d->ist_tb) * dt * 1000.0);
                 av_frame_side_data_free(&rp->side_data, &rp->nb_side_data);
                 rp->opaque = NULL;
+                av_dict_set(&rp->metadata, "ptv_tail", "1", 0);   /* 2.2.5 re-acquire phase 4: a pre-gap tail picture —
+                                                                   * not on air as itself: it places no stream */
                 av_frame_unref(frame);
                 av_frame_move_ref(frame, rp);
             }

@@ -200,7 +200,11 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
          * on dense audio; sparse subs/data ride it invisibly. (Smooth would need rate-
          * discipline so dups -> 0; see option 2.) */
         if (g_avlock && d->house_skew) { /* WUCR-corrected: AVLOCK kept (copied streams ride house_skew so they stay matched to the dup-lagged video); ρ bounds house_skew so the dup-hop stays small */
-            hs_used = *d->house_skew;
+            int64_t ts0 = out->dts != AV_NOPTS_VALUE ? out->dts : out->pts;
+            /* 2.2.5 re-acquire phase 4: where the video has this content on air (single input: the one placement) */
+            hs_used = d->single && ts0 != AV_NOPTS_VALUE
+                    ? ptv_hs_place(*d->house_skew, av_rescale_q(ts0, d->pass[pi].in_tb, AV_TIME_BASE_Q), h0)
+                    : *d->house_skew;
             h0_tb -= av_rescale_q(hs_used, AV_TIME_BASE_Q, d->pass[pi].in_tb);
         }
         if (vm_out_us != AV_NOPTS_VALUE) {
@@ -2338,7 +2342,7 @@ void *demux_thread(void *arg)
                             A = av_rescale_q(delta, vst->time_base, AV_TIME_BASE_Q);
                             int burst = A >= 0 && A < 500000;
                             /* 2.0.0 T-103: the delay this pause would keep (house_skew has grown through the hold) */
-                            int64_t kept = (d->house_skew ? *d->house_skew : 0) - d->rj_hs_base;
+                            int64_t kept = atomic_load_explicit(&g_hs_grown_us, memory_order_relaxed) - d->rj_hs_base;
                             int64_t maxd = g_max_delay_us >= 0 ? g_max_delay_us : g_cushion_max_ms * 1000;
                             /* 2.0.0 T-316 (bursts longer than the ceiling): the delay this return would carry is at least
                              * W — the hold came after the queues ran dry, so the first returning content is W behind the
@@ -2418,8 +2422,9 @@ void *demux_thread(void *arg)
                     d->door_v0      = 0;          /* T-316: the held output resumes here — the door measures from it */
                     d->door_v0_arm  = 1;
                     d->door_vs_hold = atomic_load_explicit(&g_ch_vsrc, memory_order_relaxed);
-                    if (at_live && d->house_skew)
-                        d->rj_hs_base = *d->house_skew;   /* the hold's repeats are not delay any more */
+                    if (at_live)
+                        d->rj_hs_base = atomic_load_explicit(&g_hs_grown_us, memory_order_relaxed);   /* the hold's
+                                                                                * repeats are not delay any more */
                     /* settle when the hold ends (BURST's rule): the content lands on the house position — nothing for
                      * the rejoin map to move, no jump for LIVE LOSS's settle to wait for (t103a: audio held 4.1 s, dark) */
                     atomic_store_explicit(&g_rj_cls, 1, memory_order_relaxed);

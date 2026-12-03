@@ -1890,6 +1890,11 @@ int  ptv_vmap_newest(int64_t since_wc, int64_t *src_us, int64_t *out_us);
 void ptv_copy_vwait(struct DemuxArgs *d);   /* master output thread: release the copies the video has shown */
 extern _Atomic int64_t g_vdisp_skew_us;  /* 2.0.0 T-095: where the master put the last fresh frame vs its content index */
 extern _Atomic int64_t g_dup_out_us;     /* master: output time on ticks whose content did not advance (hold fills' clock) */
+/* 2.2.5 re-acquire phase 4: house_skew is what the last picture went on air with (written on fresh pictures only — a
+ * repeat moves no content, so it moves no stream). g_hs_grown_us = the old running value (output front − last shown
+ * content, grown by every repeat): the delay a contiguous return would keep, for the catch-up cut's ceiling */
+extern _Atomic int64_t g_hs_grown_us;
+int64_t ptv_hs_place(int64_t hs, int64_t c_us, int64_t h0);   /* where content c_us is on air: see ptvencoder.c */
 extern int             g_vo_hold;          /* 2.0.0-pre9.8 (T-076), PTV_NO_VO_HOLD=1 off */
 extern int64_t g_rscorr_slew_fast;       /* pre29 adaptive corrector slew above 150ms |R|, µs/s
                                           * (PTV_RSCORR_SLEW_FAST, 5000; 0 = always the base clamp;

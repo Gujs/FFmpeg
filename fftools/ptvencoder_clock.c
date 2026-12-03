@@ -362,6 +362,16 @@ static int sp_cap(const VideoCtx *v, int sp)
  * every stream at once, so the picture keeps its place and the house repeats until its tick — the sound and the copies
  * follow through house_skew as they do through any repeat. The rejoin map that moved the picture alone onto the next tick
  * (pre6.1) is gone. Beyond the max delay the timeline is wrong: said once, then the output leaps (no wait of minutes). */
+/* 2.2.5 re-acquire phase 4: the delay the output keeps, in ticks — the house_skew the last picture went on air with. A
+ * returning picture's slot is its content index plus this (the map it was shown on before the loss), so it goes on air
+ * with the same house_skew and no stream moves: the sound and the copies of the returning program read the same value
+ * before and after the picture is shown */
+static int64_t rj_keep_ticks(const VideoCtx *v)
+{
+    int64_t hs = v->house_skew ? *v->house_skew : 0;
+    return hs > 0 && v->tick_dur_us > 0 ? (hs + v->tick_dur_us / 2) / v->tick_dur_us : 0;
+}
+
 static int rj_prime_park(VideoCtx *v, const AVFrame *f, int64_t last_vpts, int base_sp, int *seq_done)
 {
     int seq = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
@@ -375,6 +385,9 @@ static int rj_prime_park(VideoCtx *v, const AVFrame *f, int64_t last_vpts, int b
             return 0;
     }
     nc = content_index(v, f->pts);
+    if (nc < 0)
+        return 0;
+    nc += rj_keep_ticks(v);
     if (nc <= last_vpts + 1)
         return 0;
     {
@@ -393,6 +406,14 @@ static int rj_prime_park(VideoCtx *v, const AVFrame *f, int64_t last_vpts, int b
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 rejoin: the returning picture waits %.2f s for its slot while the "
                "frame queue fills (PTV_NO_RJ_PRIME=1 reverts)\n", (nc - last_vpts - 1) * v->tick_dur_us / 1e6);
     return 1;
+}
+
+/* 2.2.5 re-acquire phase 3: how many ticks a returning picture may wait for its slot — the max delay (the program timeline
+ * placed it; beyond that rj_prime_park already declined the wait) */
+static int64_t rj_park_max(const VideoCtx *v)
+{
+    int64_t maxd = g_max_delay_us > 0 ? g_max_delay_us : (int64_t)g_cushion_max_ms * 1000;
+    return maxd / FFMAX(v->tick_dur_us, 1) + 2;
 }
 
 /* ---- -cc_extract: EIA-608 -> DVB-teletext emitter (see the CcTap header in ptvencoder.h) ----
@@ -1493,6 +1514,7 @@ void *output_thread(void *arg)
                                                      * (the delay kept after a hold, or a dup) while one follows the other;
                                                      * 0 after a tick that had no picture of its own to show */
         int64_t vgap_lag = 0;                       /* T-508: ... as it was when nextf was parked behind its gap */
+        int rep_prev = 0;                           /* 2.2.5 re-acquire phase 4: the previous tick repeated (no new content) */
         int rj_park = 0, rj_park_n = 0, rj_park_seq = 0;   /* 2.2.1 T-472: nextf is a rejoin's first picture waiting for
                                                      * its slot; ticks waited; the g_rj_cls_seq that had its wait */
         int64_t blk_wc = 0;                         /* T-472: when this rung last showed its own black picture */
@@ -1514,8 +1536,8 @@ void *output_thread(void *arg)
          * cadence residence, so the audio fill runs up to the tick the picture is shown on (2.2.3 T-503: not after a
          * video-only hold — the sound kept flowing, the wait is a video-only repeat). Bounded by the base cushion
          * (+2 ticks: h0 or the map moving under it must not hold the picture back) */
-        if (rj_park && (!next_have || content_index(v, nextf->pts) <= last_vpts + 1 ||
-                        ++rj_park_n > sp_cap(v, base_sp) + 2))
+        if (rj_park && (!next_have || content_index(v, nextf->pts) + rj_keep_ticks(v) <= last_vpts + 1 ||
+                        ++rj_park_n > rj_park_max(v)))
             rj_park = 0;
         if (rj_park) {
             ;                                       /* repeat; nextf is promoted below once it is due */
@@ -2121,6 +2143,7 @@ void *output_thread(void *arg)
             else if (!cadence_hold)                 /* a tick with nothing of its own to show: the content index decides */
                 vg_lag = 0;
             int64_t vp_prev_c = last_content_vpts;  /* T-499 */
+            int rep_this = (!fresh || dup_tick) && !cadence_hold;   /* re-acquire phase 4: this tick repeats */
             if (content_vpts >= 0)
                 last_content_vpts = content_vpts;   /* v0.9.15.3 decimation cursor: real content played
                                                      * (held_src_pts survives dups -> idempotent on dup/hold) */
@@ -2231,9 +2254,23 @@ void *output_thread(void *arg)
                  * popped behind it looks like a gap and is filled, and vpts - content (0) less the residence (1) read
                  * -1 tick for that one tick: an audio frame at the door in it stepped back 40 ms and forward again
                  * ([PTV-ATRIM] + [PTV-ACOMP], LVTV_Portugal 16 times in 2.2.2-pre2). The next shown picture publishes */
-                if (!cadence_hold)
-                    *v->house_skew = hsn;
+                if (!cadence_hold) {
+                    atomic_store_explicit(&g_hs_grown_us, hsn, memory_order_relaxed);
+                    /* 2.2.5 re-acquire phase 4: written when a picture goes on air, never on a repeat (a hold, a dup on
+                     * an empty queue): a repeat moves no content, so it moves no stream. Content shown late (a catch-up
+                     * after a stall) publishes its delay with its own picture; the streams read ahead of it take it from
+                     * the output front (ptv_hs_place) */
+                    /* Not by a picture shown while the source is held, nor the pre-gap tail shown under the hold picture
+                     * after it (T-074 / T-474), nor the first picture after a run of repeats: that one may be the pre-gap
+                     * PES tail of a short gap, the frozen picture shown late before the content leaps (sync_flapping: +1 s
+                     * for one picture); the next picture says whether the content went on late (a catch-up: it publishes
+                     * the delay) or leapt */
+                    if (fresh && !dup_tick && !rep_prev && !ptv_src_holding() &&
+                        !av_dict_get(held->metadata, "ptv_tail", NULL, 0))
+                        *v->house_skew = hsn;
+                }
             }
+            rep_prev = rep_this;
             /* 2.0.0 T-095: how far the master shows content past its content index (dups / a BURST rejoin keep this;
              * 0 in steady state). Captions are stamped from the content index, so they need the same offset or they
              * fall behind the video (Racer_Select 2026-10-09: +53 s after two BURST rejoins, every caption dropped by

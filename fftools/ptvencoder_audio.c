@@ -2024,17 +2024,9 @@ static void ptv_rebuild_reanchor(AudioState *a, const AVFrame *frame)
 /* 2.0.0-pre8.1: may the real frames buffered after a filled hold go to the door now? */
 static int rj_release_ok(AudioState *a)
 {
-    int64_t now = av_gettime_relative();
-    int64_t rj  = atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed);
-    if (a->rj_t0 && now - a->rj_t0 > 4000000)
-        return 1;                                            /* bounded: never hold audio longer */
-    if (!ptv_src_holding() && rj <= a->hold_fill_wc0)       /* a short repeat run, no hold */
-        /* 2.1 T-409: the timeline's labels carry a kept hole and house_skew keeps its pre-gap value (T-321): nothing
-         * to wait for. Waiting for a fresh frame raced the video's own freeze — a fill begun late, as the last pre-gap
-         * picture was still showing, held the return to the post-gap picture (sync_flapping: audio dark 1.77 s) */
-        return 1;
-    return ptv_rj_settled(a->rj_cls_seq0, now);   /* hold over, rejoin classified, its house_skew shown (NEW DOMAIN:
-                                                   * 200 ms — 1 s of holding cost a 0.9 s dark wire for nothing) */
+    (void)a;
+    return 1;          /* 2.2.5 re-acquire phase 4: nothing to wait for — the door places every frame where the video has
+                        * its content on air (ptv_hs_place), before or after the picture is shown */
 }
 
 static void rj_flush(AudioState *a);
@@ -2107,69 +2099,6 @@ static int64_t vph_door(AudioState *a, const AVFrame *frame, int64_t sk)
     return a->vph_us;
 }
 
-/* 2.0.0 T-321: the house_skew a real frame meets at the graph door. A short source gap (no hold) ends at the door
- * before it ends on air: the returning audio arrives while the video still repeats frames through the gap, so
- * house_skew carries that dup run (2 s flaps: +600 ms); ~1.6 s later the video shows the post-gap content, house_skew
- * falls back and aresample drops what it padded — the sound played late, then lost its first ~0.6 s (measured: every
- * return of sync_flapping, the ruler's +600 ms shrinking one frame per cycle). The returning frames keep the pre-gap
- * house_skew until the video is back on it (bounded 4 s; then the current value, as before). A hold (STALLED →
- * rejoin) is not touched: its return has its own buffer and mapping. PTV_NO_HS_GAPKEEP=1 = off. */
-static int vonly_outage(int64_t now);
-
-static int64_t hs_door(AudioState *a, const AVFrame *frame, int64_t hs)
-{
-    static int off = -1;
-    int64_t now = av_gettime_relative(), src = AV_NOPTS_VALUE, out = hs;
-    int64_t tol = a->tick_dur_us > 0 ? a->tick_dur_us + a->tick_dur_us / 4 : 50000;
-    int gap, hold;
-    if (off < 0)
-        off = !!getenv("PTV_NO_HS_GAPKEEP");
-    if (off)
-        return hs;
-    /* 2.2.4 T-535: inside a video-only hold the sound keeps the house_skew of the hold's start. The master grows
-     * house_skew while the source's sound is missing (an audio gap inside the hole: +4.2 s in 5 s); the returning
-     * sound placed with it lands ahead of the fill and 5 of the hole's seconds were lost again (sync_vnull_40 + a 5 s
-     * audio gap, A/B without this clause). The hold's own rejoin re-places it as before */
-    if (a->rj_hold_wc && ptv_src_holding() && vonly_outage(now))
-        return a->vo_hs0;
-    if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-        src = av_rescale_q(frame->best_effort_timestamp, a->ist_tb, AV_TIME_BASE_Q);
-    gap = a->hsg_seen && src != AV_NOPTS_VALUE && a->hsg_src != AV_NOPTS_VALUE &&
-          src - a->hsg_src - a->hsg_dur > 500000;
-    hold = ptv_src_holding() || atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed) > a->hsg_wc;
-    if (hold)
-        a->hsg_on = 0;      /* a hold took over: its return has its own buffer and mapping */
-    /* flapping: the video often returns while the audio is already in its NEXT gap, so no frame sees house_skew back
-     * on the kept value; the next gap's return then still keeps it — the bound counts from the latest gap */
-    if (a->hsg_on && gap)
-        a->hsg_t0 = now;
-    if (a->hsg_on) {
-        if (llabs(hs - a->hsg_val) <= tol || now - a->hsg_t0 > 4000000) {
-            if (a->hsg_n <= 3)
-                av_log(NULL, AV_LOG_INFO, "[PTV-AVLOCK] a%d(in%d) short gap: house_skew %+"PRId64" ms again after "
-                       "%.2f s (%s)\n", a->dbg_k, a->dbg_in, hs / 1000, (now - a->hsg_t0) / 1e6,
-                       llabs(hs - a->hsg_val) <= tol ? "the video is back" : "bounded");
-            a->hsg_on = 0;
-        } else
-            out = a->hsg_val;
-    } else if (gap && hs - a->hsg_hs > tol && !hold) {
-        a->hsg_on  = 1;
-        a->hsg_val = out = a->hsg_hs;
-        a->hsg_t0  = now;
-        if (++a->hsg_n <= 3)
-            av_log(NULL, AV_LOG_INFO, "[PTV-AVLOCK] a%d(in%d) short gap (%+"PRId64" ms, no hold): the returning audio "
-                   "keeps house_skew %+"PRId64" ms (now %+"PRId64" ms) until the video shows it%s\n", a->dbg_k,
-                   a->dbg_in, (src - a->hsg_src - a->hsg_dur) / 1000, out / 1000, hs / 1000,
-                   a->hsg_n == 3 ? " (further gaps not logged)" : "");
-    }
-    a->hsg_seen = 1;
-    a->hsg_src  = src;
-    a->hsg_dur  = frame->sample_rate > 0 ? av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0;
-    a->hsg_hs   = out;
-    a->hsg_wc   = now;
-    return out;
-}
-
 /* 2.0.0-pre9.6: frames that confirm a source format change are held for the rebuilt path (were dropped) */
 static void afmt_q_reset(AudioState *a)
 {
@@ -2237,17 +2166,9 @@ static void nbs_fill_quantum(AudioState *a);
  * within 1 s. The silence fill follows where the video is on air. PTV_TL_NO_VMDOOR=1 = the house_skew placement. */
 static int vm_mode(const AudioState *a)
 {
-    static int on = -1;
-    int64_t pw;
-    if (on < 0)
-        on = !getenv("PTV_TL_NO_VMDOOR");  /* the default under the timeline (sync_storm, bursty, flapping);
-                                            * PTV_TL_NO_VMDOOR=1 = the house_skew placement */
-    if (!on || !g_vmap || a->multiview || !g_avlock || !a->house_skew)
-        return 0;
-    if (a->vm_n)
-        return 1;                                   /* drain in order */
-    pw = atomic_load_explicit(&g_tl_prog_wc, memory_order_relaxed);
-    return ptv_src_holding() || (pw && av_gettime_relative() - pw < 30000000);
+    (void)a;
+    return 0;          /* 2.2.5 re-acquire phase 4: no waiting door — the house_skew door reads the placement, which is
+                        * the record once the picture is on air (ptv_hs_place) */
 }
 
 /* 2.2.3 T-529: a video-only outage (video packets gone >= 0.5 s while the source's audio keeps arriving, the clock's
@@ -2360,30 +2281,6 @@ static int audio_feed(AudioState *a, AVFrame *frame)
     if (!a->vm_feeding && !a->hold_feeding && !a->rj_releasing && frame->best_effort_timestamp != AV_NOPTS_VALUE &&
         vm_mode(a)) {
         AVFrame *c;
-        int64_t now = av_gettime_relative();
-        /* 2.2.4 T-535: the current run of real frames (a pause > 0.5 s starts a new one) */
-        if (!a->vo_last_wc || now - a->vo_last_wc > 500000)
-            a->vo_run_wc0 = now;
-        a->vo_last_wc = now;
-        /* T-535: in a video-only outage the sound that comes back after its own gap is the program's, not a fragment:
-         * once it has arrived steadily for 1 s it continues through the record door (T-529) and the fill gives way to
-         * it. Dropped until the video returned, it left the rest of the hold silent (sync_vnull_40 + a 5 s audio gap at
-         * 45 s: 18 s of silence after the sound was back). A sporadic fragment of a whole-source outage (Cinestar loss:
-         * one frame 88 s after the last) is no 1 s run: still dropped, as before. */
-        if (a->hold_fill_us && ptv_src_holding() && !ptv_rj_burst_since(a->rj_cls_seq0)) {
-            if (!(vonly_outage(now) && now - a->vo_run_wc0 >= 1000000))
-                return 0;                           /* a fragment during the hold: the fill covers it (T-083) */
-            /* T-535: the fill ends here, as at a hold's end — the track is again where a video-only hold without an audio
-             * gap keeps it (T-529): real frames at the door, placed with the house_skew of the hold's start (hs_door) */
-            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] a%d(in%d) the sound is back in a video-only hold — the fill ends "
-                   "after %.1f s, real frames continue (house_skew %+"PRId64" ms kept from the hold's start)\n",
-                   a->dbg_k, a->dbg_in, a->hold_fill_us / 1e6, a->vo_hs0 / 1000);
-            a->hold_fill_us  = 0;
-            a->hold_fresh_wc = 0;
-            a->hfe_wc        = now;
-            if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
-                atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
-        }
         if (a->vm_n == PTV_VMQ && (ret = vm_drain(a, 1)) < 0)
             return ret;
         if (!(c = av_frame_clone(frame)))
@@ -2416,7 +2313,26 @@ static int audio_feed(AudioState *a, AVFrame *frame)
          * has ended the hold — and dropping them put the pictures on air with no sound (sync_stop_20: 21 flashes over
          * silence, also stop_5: 5). They go to the rejoin buffer below like any return. Other classes: see
          * ptv_rj_burst_since(). */
-        if (ptv_src_holding() && !ptv_rj_burst_since(a->rj_cls_seq0)) {
+        int64_t now = av_gettime_relative();
+        /* 2.2.4 T-535: the current run of real frames (a pause > 0.5 s starts a new one) */
+        if (!a->vo_last_wc || now - a->vo_last_wc > 500000)
+            a->vo_run_wc0 = now;
+        a->vo_last_wc = now;
+        /* T-535: in a video-only outage the sound that comes back after its own gap is the program's, not a fragment:
+         * once it has arrived steadily for 1 s the fill gives way to it (2.2.5 re-acquire phase 4: it reads the same
+         * placement as every frame — the house_skew of the last picture, which no repeat moves). A sporadic fragment of
+         * a whole-source outage (Cinestar loss: one frame 88 s after the last) is no 1 s run: dropped, as before */
+        if (ptv_src_holding() && !ptv_rj_burst_since(a->rj_cls_seq0) && vonly_outage(now) &&
+            now - a->vo_run_wc0 >= 1000000) {
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] a%d(in%d) the sound is back in a video-only hold — the fill ends "
+                   "after %.1f s, real frames continue\n", a->dbg_k, a->dbg_in, a->hold_fill_us / 1e6);
+            a->hold_fill_us  = 0;
+            a->hold_fresh_wc = 0;
+            a->hfe_wc        = now;
+            if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
+                atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
+            rj_flush(a);
+        } else if (ptv_src_holding() && !ptv_rj_burst_since(a->rj_cls_seq0)) {
             if (!a->hold_drop_n++)
                 av_log(NULL, AV_LOG_INFO, "[PTV-SRC] a%d(in%d) real frames during the hold are dropped — the fill "
                        "covers the track until the rejoin\n", a->dbg_k, a->dbg_in);
@@ -2981,7 +2897,14 @@ graph_in:
             }
         } else if (g_avlock && a->house_skew && !(a->multiview && g_audio_follow) && frame->pts != AV_NOPTS_VALUE &&
             !a->hold_feeding) {
-            int64_t sk = hs_door(a, frame, *a->house_skew);
+            /* 2.2.5 re-acquire phase 4: placed where the video has this content on air (ptv_hs_place: the record of
+             * its picture, else the house_skew of the last picture or the output front) — the copies read the same */
+            int64_t h0, sk;
+            pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
+            sk = a->multiview ? *a->house_skew
+                              : ptv_hs_place(*a->house_skew, av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q), h0);
+            if (!a->multiview && !a->nbs_feeding)
+                a->hf_hs_real = sk;                 /* the fill continues from where this frame went (T-083) */
             if (g_vphase && !a->multiview)          /* 2.2.2 T-499: + the shown picture's sub-frame phase */
                 sk += vph_door(a, frame, sk);
             if (sk) frame->pts += av_rescale_q(sk, AV_TIME_BASE_Q, a->ist_tb);

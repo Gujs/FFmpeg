@@ -724,11 +724,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
              * silence) shows only the rest of the step here — the same outage, one program event: its kept hole counts
              * (vt-t479v: video +6.04 s, the audio +2.84 s kept then +3.02 s — a 4.6 s video PTS hole as two events) */
             int64_t hk = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
-            /* 2.2.5 re-acquire: after a loss the return is ONE program event — every audio that crossed joins the
-             * picture's offset whatever its own step (its labels carry the source's A/V; the sound before the first new
-             * picture is dropped below). Across a loss the two steps differ by when each stream came back, not by a
-             * relabel: TV+M 2026-12-02, the sound 12 s before the picture */
-            if (after_outage(t) || llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
+            if (llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
                 (hk && llabs(ja + hk - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)))
                 n_aud_cross++;
         } else if (s->res == 1)
@@ -1494,6 +1490,8 @@ int ptv_tl_settling(DemuxArgs *d)
     int64_t pw;
     if (!d->tl)
         return 0;
+    if (d->single)
+        return 0;      /* 2.2.5 re-acquire phase 4: a dense copy reads the placement (ptv_hs_place), it never waits */
     pw = atomic_load_explicit(&d->tl->prog_wc, memory_order_relaxed);
     return ptv_src_holding() || (pw && av_gettime_relative() - pw < 30000000);
 }
