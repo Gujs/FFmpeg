@@ -877,6 +877,11 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         }
         k_new = k_old - erase;
         prog_event = 1;
+        if (d->single)
+            /* 2.2.5: a program event moves every stream: lateness from here is the program's again, not a single-stream
+             * step's (rich25b sync_flapping: an older video step kept 5 erased relabels' +8.7 s out of house_skew for 30 s,
+             * lipsync= read +6.8 s with the output in sync) */
+            atomic_store_explicit(&g_tl_vss_wc, 0, memory_order_relaxed);
         cls = J > 0 && keep == J ? "hole kept" : keep && J > 0 ? "hole, flowing part erased" : J > 0 ? "relabel erased" :
               keep ? "new domain, gap kept" : "step back erased";
         /* 2.2.1 T-476 (owner 2026-11-15: follow the content, as an encoder re-stamping each stream across a timestamp break):

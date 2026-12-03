@@ -1894,7 +1894,7 @@ extern _Atomic int64_t g_dup_out_us;     /* master: output time on ticks whose c
  * repeat moves no content, so it moves no stream). g_hs_grown_us = the old running value (output front − last shown
  * content, grown by every repeat): the delay a contiguous return would keep, for the catch-up cut's ceiling */
 extern _Atomic int64_t g_hs_grown_us;
-extern _Atomic int64_t g_hs_pub_wc;     /* 2.2.5: wall us house_skew was last written (a picture on air with its delay) */
+extern _Atomic int64_t g_hs_pub_wc;     /* 2.2.5: wall us a returning picture on air last decided house_skew (written, or kept) */
 int64_t ptv_hs_place(int64_t hs, int64_t c_us, int64_t h0);   /* where content c_us is on air: see ptvencoder.c */
 extern int             g_vo_hold;          /* 2.0.0-pre9.8 (T-076), PTV_NO_VO_HOLD=1 off */
 extern int64_t g_rscorr_slew_fast;       /* pre29 adaptive corrector slew above 150ms |R|, µs/s

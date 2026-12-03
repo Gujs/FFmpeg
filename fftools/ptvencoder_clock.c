@@ -1515,6 +1515,9 @@ void *output_thread(void *arg)
                                                      * 0 after a tick that had no picture of its own to show */
         int64_t vgap_lag = 0;                       /* T-508: ... as it was when nextf was parked behind its gap */
         int rep_prev = 0;                           /* 2.2.5 re-acquire phase 4: the previous tick repeated (no new content) */
+        int rep_held = 0;                           /* 2.2.5: the source was held during the current / last repeat run */
+        int tail_n = 0;                             /* 2.2.5: pictures left before a run continuing the pre-repeat content
+                                                     * counts as late content (else it is the pre-gap tail) */
         int rj_park = 0, rj_park_n = 0, rj_park_seq = 0;   /* 2.2.1 T-472: nextf is a rejoin's first picture waiting for
                                                      * its slot; ticks waited; the g_rj_cls_seq that had its wait */
         int64_t blk_wc = 0;                         /* T-472: when this rung last showed its own black picture */
@@ -2144,6 +2147,21 @@ void *output_thread(void *arg)
                 vg_lag = 0;
             int64_t vp_prev_c = last_content_vpts;  /* T-499 */
             int rep_this = (!fresh || dup_tick) && !cadence_hold;   /* re-acquire phase 4: this tick repeats */
+            int tail_pic = 0;                       /* 2.2.5: this picture may be the pre-gap tail of a short gap */
+            if (rep_this)
+                rep_held = (rep_prev && rep_held) || ptv_src_holding();
+            else if (fresh && !dup_tick && !cadence_hold) {
+                /* After a repeat run without a hold (a short gap) the pictures that continue the content shown before it
+                 * may be the pre-gap PES tail lavf hands out with the first post-gap packet (B-frame reorder: one to a few
+                 * pictures), shown late before the content leaps. The leap's picture is the new content: its delay is the
+                 * program's. A run that goes on for 10 pictures without a leap is content shown late (a catch-up) */
+                int leap = vp_prev_c >= 0 && content_vpts - vp_prev_c > 2;
+                if (rep_prev && !rep_held)
+                    tail_n = leap ? 0 : 10;
+                else if (tail_n)
+                    tail_n = leap ? 0 : tail_n - 1;
+                tail_pic = tail_n > 0;
+            }
             if (content_vpts >= 0)
                 last_content_vpts = content_vpts;   /* v0.9.15.3 decimation cursor: real content played
                                                      * (held_src_pts survives dups -> idempotent on dup/hold) */
@@ -2261,19 +2279,24 @@ void *output_thread(void *arg)
                      * after a stall) publishes its delay with its own picture; the streams read ahead of it take it from
                      * the output front (ptv_hs_place) */
                     /* Not by a picture shown while the source is held, nor the pre-gap tail shown under the hold picture
-                     * after it (T-074 / T-474), nor the first picture after a run of repeats: that one may be the pre-gap
-                     * PES tail of a short gap, the frozen picture shown late before the content leaps (sync_flapping: +1 s
-                     * for one picture); the next picture says whether the content went on late (a catch-up: it publishes
-                     * the delay) or leapt */
+                     * after it (T-074 / T-474), nor the first picture after a held run of repeats, nor a short gap's
+                     * pre-gap PES tail (tail_pic: the pictures continuing the content shown before the repeats, until the
+                     * content leaps or goes on for 10 pictures). Shown late before the content leapt, the tail published
+                     * +1 s and the returning sound went there, then stepped back 1 s at the next picture (rich50b
+                     * sync_flapping: 680 ms of sound dropped at the door, its beep lost) */
                     /* Nor a delay the picture took from moving its own labels (a single-stream step on the video in the
                      * last 30 s: the sound's labels did not move, so the program is not late — the picture alone is,
                      * vt-t537 hwflip: the video stepped -0.96 s against the sound's +3.2 s and went on 3.16 s late) */
                     int64_t vss = atomic_load_explicit(&g_tl_vss_wc, memory_order_relaxed);
                     int own_late = hsn > *v->house_skew + 2 * v->tick_dur_us && vss &&
                                    av_gettime_relative() - vss < 30000000;
-                    if (fresh && !dup_tick && !rep_prev && !own_late && !ptv_src_holding() &&
+                    /* The picture's delay is decided either way (published, or kept as its own): the sound waiting
+                     * after a hold (rj_release_ok) goes on with it — a kept delay holding the sound to its 4 s cap
+                     * darkened it 4 s after every hold (vt-cin50-s2 loss_500, rich50b sync_flapping) */
+                    if (fresh && !dup_tick && !(rep_prev && rep_held) && !tail_pic && !ptv_src_holding() &&
                         !av_dict_get(held->metadata, "ptv_tail", NULL, 0)) {
-                        *v->house_skew = hsn;
+                        if (!own_late)
+                            *v->house_skew = hsn;
                         atomic_store_explicit(&g_hs_pub_wc, av_gettime_relative(), memory_order_release);
                     }
                 }
