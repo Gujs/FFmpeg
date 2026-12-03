@@ -2272,8 +2272,10 @@ void *output_thread(void *arg)
                     int own_late = hsn > *v->house_skew + 2 * v->tick_dur_us && vss &&
                                    av_gettime_relative() - vss < 30000000;
                     if (fresh && !dup_tick && !rep_prev && !own_late && !ptv_src_holding() &&
-                        !av_dict_get(held->metadata, "ptv_tail", NULL, 0))
+                        !av_dict_get(held->metadata, "ptv_tail", NULL, 0)) {
                         *v->house_skew = hsn;
+                        atomic_store_explicit(&g_hs_pub_wc, av_gettime_relative(), memory_order_release);
+                    }
                 }
             }
             rep_prev = rep_this;

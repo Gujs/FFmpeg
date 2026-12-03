@@ -36,6 +36,7 @@
 #define TL_STRAG_US   2000000       /* after an event, packets on a stream's old path are stragglers for this long */
 #define TL_BIG_US     2000000       /* 2.2 T-451: a step beyond this is no relabel (the repair bound): a program-wide step */
 #define TL_SAME_US    1000000       /* 2.2 T-451: the audio of a program event crossed by the video's J within this */
+#define TL_NET_US     300000        /* 2.2.5: two streams' steps net of their own wall gaps agree within this (arrival jitter) */
 #define TL_AWAIT_US   5000000       /* 2.2.1 T-463: an audio the video's big step left behind is awaited on its new path */
 #define TL_CLK_US     1000000       /* 2.2.1 T-480: an audio is on the program clock within this of its own A/V label offset */
 #define TL_MUTE_US    10000000      /* 2.2.1 T-480: an audio off the program clock is silent this long at most, then adopted */
@@ -59,6 +60,7 @@ typedef struct TlStream {
     /* classification scratch */
     int     res;        /* 0 unresolved/old, 1 crossed, 2 came back (outlier) */
     int64_t old_end_us, new_first_us, new_last_us;
+    int64_t new_gap_us;                       /* 2.2.5 re-acquire: wall time between its last old-path packet and its new run */
     int     new_n;
     int     win_passed;                       /* the video went on on its old path during this window (dispatched) */
     int64_t pass_wc;                          /* T-433: its last wall time before a stale old-path picture that ended a
@@ -390,9 +392,10 @@ static int classify_stream(PtvTimeline *t, int si, int final, int64_t cross_s_us
     TlStream *s = &t->st[si];
     int64_t old_last = s->last_us, step = s->step_us ? s->step_us : 20000, tol = tol_us(s);
     int64_t run_first = AV_NOPTS_VALUE, run_last = AV_NOPTS_VALUE, run_base = AV_NOPTS_VALUE;
+    int64_t old_wc = s->last_wc, run_gap = 0;
     int run_n = 0, i, back_n = 0, seen = 0, ended_old = 0;
 
-    s->res = 0; s->new_n = 0; s->old_end_us = old_last;
+    s->res = 0; s->new_n = 0; s->old_end_us = old_last; s->new_gap_us = 0;
     for (i = 0; i < t->nheld; i++) {
         TlPkt *h = &t->held[i];
         if (h->si != si || h->s_us == AV_NOPTS_VALUE)
@@ -411,6 +414,7 @@ static int classify_stream(PtvTimeline *t, int si, int final, int64_t cross_s_us
         if (!s->ok || llabs(h->s_us - (old_last + step)) <= tol) {
             h->path = 0;
             old_last = h->s_us;
+            old_wc   = h->wc;
             ended_old = 1;
             if (run_n)
                 back_n++;
@@ -427,6 +431,7 @@ static int classify_stream(PtvTimeline *t, int si, int final, int64_t cross_s_us
         h->path   = 1;
         run_first = run_last = h->s_us;
         run_base  = old_last;
+        run_gap   = old_wc ? h->wc - old_wc : 0;
         run_n     = 1;
         back_n    = 0;
     }
@@ -439,6 +444,7 @@ static int classify_stream(PtvTimeline *t, int si, int final, int64_t cross_s_us
         s->old_end_us   = run_base;
         s->new_first_us = run_first;
         s->new_last_us  = run_last;
+        s->new_gap_us   = run_gap;
         s->new_n        = 1;
         return 1;
     }
@@ -456,6 +462,7 @@ static int classify_stream(PtvTimeline *t, int si, int final, int64_t cross_s_us
         s->old_end_us   = run_base;
         s->new_first_us = run_first;
         s->new_last_us  = run_last;
+        s->new_gap_us   = run_gap;
         s->new_n        = run_n;
         return 1;
     }
@@ -725,8 +732,15 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
              * silence) shows only the rest of the step here — the same outage, one program event: its kept hole counts
              * (vt-t479v: video +6.04 s, the audio +2.84 s kept then +3.02 s — a 4.6 s video PTS hole as two events) */
             int64_t hk = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
+            /* 2.2.5 re-acquire: after a gap each stream's step is measured from its own last packet, so two streams
+             * that came back at different times show different steps for one source change — net of each one's own
+             * wall gap the labels moved alike (vt-vfgap vfirst_18: the picture -11.92 s after 6.1 s, the sound -5.96 s
+             * after ~12 s = both -18 s: one program event). A label fault of one stream stays apart (hwflip: the picture
+             * -0.96 s after 3.2 s vs the sound +3.2 s after 3.5 s = -4.2 vs -0.3 s) */
+            int gapped = v->new_gap_us >= g_gap_min_us || s->new_gap_us >= g_gap_min_us;
             if (llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
-                (hk && llabs(ja + hk - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)))
+                (hk && llabs(ja + hk - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)) ||
+                (gapped && llabs((ja - s->new_gap_us) - (jv - v->new_gap_us)) <= TL_NET_US))
                 n_aud_cross++;
         } else if (s->res == 1)
             n_aud_cross++;

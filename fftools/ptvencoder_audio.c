@@ -2024,9 +2024,19 @@ static void ptv_rebuild_reanchor(AudioState *a, const AVFrame *frame)
 /* 2.0.0-pre8.1: may the real frames buffered after a filled hold go to the door now? */
 static int rj_release_ok(AudioState *a)
 {
-    (void)a;
-    return 1;          /* 2.2.5 re-acquire phase 4: nothing to wait for — the door places every frame where the video has
-                        * its content on air (ptv_hs_place), before or after the picture is shown */
+    int64_t now = av_gettime_relative();
+    int64_t rj  = atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed);
+    if (a->rj_t0 && now - a->rj_t0 > 4000000)
+        return 1;                                            /* bounded: never hold audio longer */
+    if (!ptv_src_holding() && rj <= a->hold_fill_wc0)       /* a short repeat run, no hold: nothing to wait for */
+        return 1;
+    /* 2.2.5 re-acquire phase 4: after a hold the sound waits for the first returning picture on air — its delay is then
+     * known (house_skew published, its record kept) and every frame is placed from it. Placed before, a catch-up's
+     * whole backlog took the predicted delay, one picture short when the first picture came a tick late
+     * (std sync_stop_10: -40 ms for the whole catch-up) */
+    if (ptv_src_holding())
+        return 0;
+    return atomic_load_explicit(&g_hs_pub_wc, memory_order_relaxed) > FFMAX(rj, a->hold_fill_wc0);
 }
 
 static void rj_flush(AudioState *a);

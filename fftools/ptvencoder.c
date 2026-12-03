@@ -236,6 +236,7 @@ int ptv_vmap_lookup_res(int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t 
 _Atomic int64_t g_vdisp_skew_us;   /* 2.0.0 T-095: master: (vpts - content index) of the last fresh frame, us */
 _Atomic int64_t g_dup_out_us;   /* 2.0.0-pre9.4 (T-083): output time on ticks whose content did not advance */
 _Atomic int64_t g_hs_grown_us;  /* 2.2.5 re-acquire phase 4 (ptvencoder.h) */
+_Atomic int64_t g_hs_pub_wc;
 
 /* 2.2.5 re-acquire phase 4 (single input): the house_skew content c_us (label, us) is on air with — the one placement
  * every stream reads (the sound at its door, the copies), so no stream keeps an offset of its own. Once the picture
@@ -257,7 +258,16 @@ int64_t ptv_hs_place(int64_t hs, int64_t c_us, int64_t h0)
     if (tick <= 0)
         return hs;
     late = atomic_load_explicit(&g_house_out_us, memory_order_relaxed) + tick - (c_us - h0);
-    return late > hs + 2 * tick ? late : hs;
+    /* Content behind the output front goes on air late: a catch-up is shown one picture a tick in order, so every content
+     * of it has the lateness of the picture on air now — the running value g_hs_grown_us (before the first returning
+     * picture: the hold's repeats since the last one shown, the same number for contiguous content). Its own front
+     * lateness would fall frame by frame as the backlog reaches the door faster than the output moves: the frames
+     * stacked onto each other and were trimmed as overlap (sync_stop_10: 8.7 s of sound dropped) */
+    if (late > hs + 2 * tick) {
+        int64_t g = atomic_load_explicit(&g_hs_grown_us, memory_order_relaxed);
+        return g > hs ? g : hs;
+    }
+    return hs;
 }
 int             g_rj_prime = 1;          /* 2.2.1 T-472 (ptvencoder.h) */
 int             g_rung_follow = 1;       /* 2.2.2 T-498 (ptvencoder.h): the rungs emit from the master's record */
