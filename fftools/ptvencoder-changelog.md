@@ -14,8 +14,7 @@ encoders do — no case rules, no new switches; plan in the shared Claude Doc "p
   step, labels as sent"), the T-535 path played it through the hold, the picture came back as a second single-stream step and
   only the picture was mapped onto the house: lipsync +27 553 065 ms, the sound dead, sync_check restart after 8 min. Now,
   while the source is held, a window a sound opened waits for the picture (no cap; the oldest held sound is dropped when the
-  window is full — the hold covers it with silence) and runs its 1-3 s from the picture's arrival; after a loss every audio
-  that crossed joins the picture's offset whatever its own step. One program event, one offset for every stream. Key: kit
+  window is full — the hold covers it with silence) and runs its 1-3 s from the picture's arrival. One program event, one offset for every stream. Key: kit
   `sync_jump_return_80` on rich2997b with the return rebased +42 700 s and the picture 25 s after the sound (dev media k547):
   2.2.4 FAIL (45 flashes without their beep, lipsync +26 103 126 ms, the corrector disarmed, the sync check undecided for
   good) -> PASS (one program event, lip sync +1 ms after the return). The gate's 67 return keys PASS.
