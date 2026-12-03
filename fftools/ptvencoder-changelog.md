@@ -5,6 +5,35 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre1 — one program map, frame-sync video (T-551, re-acquire redesign v2)
+
+Opens 2.3 (owner 2026-12-03 "go with all P0 to P6"; plan = the shared Claude Doc "ptvencoder — re-acquire redesign v2:
+one program map, frame-sync video"). Replaces the redesign's phases 3-4 candidates (2.2.5-pre2cand1/cand2, not released).
+Single input only; the mosaic was a frame synchronizer already and is unchanged.
+- **One program map D(S)** (`ptv_pmap_*`): the program delay of content label S in whole house ticks; output time =
+  (S - h0) + D(S). Written only by a program decision, each logged as `[PTV-TL] D a -> b s from content X s (why)`:
+  a timeline program event (new content late: D grows by its lateness, measured where the house stood when the first new
+  picture ARRIVED; far ahead: the lead is given back down to the cushion), a slip (a picture 1-2 ticks late), and two
+  resync guards (every picture late for max(0.5 s, 4 ticks); a picture beyond cushion + 2 s ahead). A kept hole or a hold
+  does not move D. `hs=` on the status line prints D of the picture on air.
+- **Frame-sync video clock:** a picture's slot = content index + D; a slot already passed = dropped (late) or surplus
+  (decimated); a slot ahead = the held picture repeats until it is due. The output pts runs on by one tick (never
+  recomputed after D changes). Gone: the leap / max() placement, the rejoin map (T-077), the rejoin wait (T-472),
+  VO_HOLD (T-076/T-345/T-503), the film/slower-source pop branch (the detector stays).
+- **Every stream reads the map at its own label:** transcoded sound at the graph door (label + D), the silence fill
+  (house output + h0, only while the track is silent), copied AC-3/MP2 and sparse copies stamped at read time (no
+  vwait, no resume park; the pre-anchor park and the T-378 corrupt-label drop stay), captions and SCTE-35 the same.
+  Gone: the record door (T-409), the post-rejoin buffer, the T-535 hold-start value. In a fill, ANY step back of the
+  sound is trimmed at the door (was capped at 15 s: one stale frame 24.6 s behind passed, the fill replayed the span and
+  the PID went dark 1.9 s — vt-cin50-s1/loss_500).
+- **Switches removed:** PTV_TL_NO_VMDOOR, PTV_NO_VO_HOLD, PTV_NO_REJOIN_MAP, PTV_NO_RJ_PRIME, PTV_NO_AVLOCK (gone with
+  their code); PTV_NO_HS_GAPKEEP, PTV_NO_VGAPFILL, PTV_NO_VGAP_SRC, PTV_NO_DECIMATE (the feature stays always on). There
+  is no switch back to the old clock: the rollback is 2.2.5-pre1 / 2.2.4.
+- **Keys:** the redesign's regression set (vt-t533/back, sync_storm, std/rich/rich50b sync_flapping, vt-cin50-s2/loss_500,
+  vt-t537/sync_hwflip, std/sync_stop_10) and the option-A set (loss_100 family, sync_ac3_*, sync_vnull_*, sync_bursty_6,
+  sync_clean) + T-547 / T-548 PASS; the one non-PASS = the KNOWN SCTE-35 lead line (rich25b/sync_flapping, as on
+  2.2.5-pre1).
+
 ## 2.2.5-pre1 — a return after a loss is ONE program event (re-acquire, phase 1); the fill follows the output clock (T-542)
 
 First step of the re-acquire redesign (owner 2026-12-02: one universal rule for source loss and return, as professional

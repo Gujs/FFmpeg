@@ -170,12 +170,14 @@ static int encode_push(AVThreadMessageQueue *mux_q, AVCodecContext *enc,
  * (EXACTTICK exact-rational, integer-tick fallback). The v0.9.11 pulldown lookahead uses the SAME
  * function for its hold decision so lookahead and stamp can never disagree (a diverging second
  * copy would reintroduce the monotonic-guard ratchet). Returns -1 when not computable. */
+/* 2.3 v2: a picture late by at most this many ticks moves D (a slip) instead of being dropped */
+#define PTV_SLIP_T 2
+
 static int64_t content_index(VideoCtx *v, int64_t src_pts)
 {
     int64_t house_us;
     if (src_pts == AV_NOPTS_VALUE || *v->h0 == AV_NOPTS_VALUE) return -1;
     house_us = av_rescale_q(src_pts, v->out_tb, AV_TIME_BASE_Q) - *v->h0;
-    house_us -= ptv_rj_off(av_rescale_q(src_pts, v->out_tb, AV_TIME_BASE_Q));   /* 2.0.0-pre6.1 rejoin map */
     if (house_us < 0) house_us = 0;
     /* 2.1 T-413: a source faster than the house — the decision line half a SOURCE picture past the tick, between two
      * pictures, never on one. On the nearest-tick line a 2:1 pair puts every second picture ON the half tick, and the first
@@ -353,34 +355,6 @@ static int sp_cap(const VideoCtx *v, int sp)
     int cap = occ_ticks(v, g_cp.frameq_cap) != g_cp.frameq_cap ? occ_ticks(v, g_cp.frameq_cap * 3 / 4)
                                                                : g_cp.frameq_cap - 8;
     return sp < cap ? sp : cap;
-}
-
-/* 2.2.1 T-472: does this picture, just taken from the frame queue, wait for its slot? The first picture of a LIVE LOSS /
- * NEW DOMAIN return whose content index lies ahead of the next tick by no more than the base cushion: where rejoin_map
- * left it. During the hold or within 3 s of its end (a pre-gap PES tail can end the hold first; rejoin_map decides up
- * to 2 s after it, and its picture must still find this door open). Once per classified rejoin (*seq_done). Decided
- * from the content index and published state only, so every rung shows the picture on the same output tick. A picture
- * further ahead (PTV_NO_REJOIN_MAP=1) is the old leap. */
-static int rj_prime_park(VideoCtx *v, const AVFrame *f, int64_t last_vpts, int base_sp, int *seq_done)
-{
-    int seq = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
-    int64_t nc;
-
-    if (!ptv_rj_prime_class() || seq == *seq_done || f->opaque == &ptv_hold_tag)
-        return 0;
-    if (!ptv_src_holding()) {
-        int64_t rj = atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed);
-        if (!rj || av_gettime_relative() - rj > 3000000)
-            return 0;
-    }
-    nc = content_index(v, f->pts);
-    if (nc <= last_vpts + 1 || nc - last_vpts - 1 > sp_cap(v, base_sp) + 2)
-        return 0;
-    *seq_done = seq;
-    if (v->is_master)
-        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 rejoin: the returning picture waits %.2f s for its slot while the "
-               "frame queue fills (PTV_NO_RJ_PRIME=1 reverts)\n", (nc - last_vpts - 1) * v->tick_dur_us / 1e6);
-    return 1;
 }
 
 /* ---- -cc_extract: EIA-608 -> DVB-teletext emitter (see the CcTap header in ptvencoder.h) ----
@@ -1461,7 +1435,7 @@ void *output_thread(void *arg)
         if (rs_mv_div < 8) rs_mv_div = 8;
         /* v0.9.11 pulldown state: 1-frame lookahead + film-mode detector (see g_pulldown comment) */
         AVFrame *nextf = NULL;
-        int next_have = 0, film_arm = 0, held_extra = 0;
+        int next_have = 0, film_arm = 0;
         int slow_arm = 0;                           /* 2.1 T-011: a source slower than the house (>= 1.5 ticks a picture) */
         int64_t pp_prev = AV_NOPTS_VALUE, pp_t0 = AV_NOPTS_VALUE, pp_min = 0;   /* 2.1 T-413: the period over every */
         int     pp_n = 0;                           /* picture popped (the learner above sees only the pictures shown) */
@@ -1470,20 +1444,13 @@ void *output_thread(void *arg)
         int64_t slow_per = 0, slow_min = 0, slow_min_prev = 0, slow_win_wc = 0;   /* T-011: the source period = the
                                                      * shortest picture step in the last 2-4 s (loss only lengthens a step) */
         int64_t slow_cr = -1, slow_dmg_wc = 0;      /* T-011: corrupt-data count, and when it last moved */
-        int64_t vo_extra = 0;   /* 2.0.0-pre9.8 (T-076): video-only repeat ticks kept out of house_skew */
-        int64_t vo_prev_c = -1; int vo_fresh_n = 0;   /* 2.0.0 T-345: content of the previous fresh frame; fresh frames since a vo hold */
         int vgap_park = 0;                          /* 2.0.0-pre9.4 (T-083): nextf is a frame parked behind a content gap */
         VPhase vp = { .t0 = -1, .r_prev = INT64_MIN, .phi_g = INT64_MIN };   /* 2.2.2 T-499 */
         int64_t vg_fd_last = -1;                    /* 2.2.2 T-501: this rung's queue-drop count at the previous pop */
         int     vgap_src = 0;                       /* T-501: the parked gap is source timing (not damage) */
         int64_t vgap_src_n = 0, vgap_src_wc = 0;    /* T-501: its repeats since the last DIAG line */
-        int64_t vg_lag = 0;                         /* 2.2.2 T-508: ticks the pictures are on air past their content index
-                                                     * (the delay kept after a hold, or a dup) while one follows the other;
-                                                     * 0 after a tick that had no picture of its own to show */
-        int64_t vgap_lag = 0;                       /* T-508: ... as it was when nextf was parked behind its gap */
-        int rj_park = 0, rj_park_n = 0, rj_park_seq = 0;   /* 2.2.1 T-472: nextf is a rejoin's first picture waiting for
-                                                     * its slot; ticks waited; the g_rj_cls_seq that had its wait */
-        int64_t blk_wc = 0;                         /* T-472: when this rung last showed its own black picture */
+        int64_t vg_lag = 0;                         /* 2.3 v2: D of the picture on air, ticks (2.2.2 T-508: where the
+                                                     * pictures are on air past their content index) */
         int64_t vgap_filled = 0, vgap_log_wc = 0;   /* ticks filled since the last [PTV-VFILL] line */
         int64_t svo_cr = 0, svo_dmg_wc = 0;        /* T-083: corrupt count seen by the servo + when it last moved */
         unsigned rff_bits = 0;
@@ -1492,65 +1459,21 @@ void *output_thread(void *arg)
         int     cad_dropouts = 0, cad_in_drop = 0;  /* flag-dropout EVENTS ridden this engagement + in-a-dropout flag */
         int64_t nv_wait0 = av_gettime_relative();   /* 1.0.1-pre23 startup sanity: thread-start wall (time-to-first-frame) */
         int64_t nv_chk_last = 0;                    /* rate-limits the post-deadline flow check (~1/s) */
+        /* 2.3 v2: the frame synchronizer (one program map). Every picture's slot = content index + D(label) ticks: on
+         * its slot it is shown, a picture whose slot has passed is dropped (late), one whose slot is ahead waits and the
+         * held picture repeats. The clock never changes D by itself except a slip (a picture late by <= PTV_SLIP_T
+         * ticks: starvation, the source a hair slower) and the resync guard (the map left every picture unshowable). */
+        int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
+        if (v->is_master)
+            ptv_pmap_rate(v->out_fps);
 
     for (;;) {
         int fresh = 0, cadence_hold = 0;
         if (v->is_master)
             PTV_HB_OUT(PTV_HB_OUT_LOOP);   /* 1.0.1-pre21 heartbeat: stats-thread loop top */
-        /* 2.2.1 T-472: a rejoin's first picture waits in nextf until its slot is due (rj_prime_park). These ticks are
-         * the hold's own repeats — a dup each, the hold picture on air, house_skew and the fills' clock moving on — not
-         * cadence residence, so the audio fill runs up to the tick the picture is shown on (2.2.3 T-503: not after a
-         * video-only hold — the sound kept flowing, the wait is a video-only repeat). Bounded by the base cushion
-         * (+2 ticks: h0 or the map moving under it must not hold the picture back) */
-        if (rj_park && (!next_have || content_index(v, nextf->pts) <= last_vpts + 1 ||
-                        ++rj_park_n > sp_cap(v, base_sp) + 2))
-            rj_park = 0;
-        if (rj_park) {
-            ;                                       /* repeat; nextf is promoted below once it is due */
-        } else if (g_pulldown && (film_arm || slow_arm) && have) {   /* film cadence / a slower source: pop by content time */
-            if (!next_have) {
-                ret = av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
-                if (ret >= 0)                       /* 2.2.2 T-501: the drop count at this pop */
-                    vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;
-                if (ret >= 0) {
-                    nextf = f; next_have = 1;
-                    rj_park   = rj_prime_park(v, f, last_vpts, base_sp, &rj_park_seq);   /* 2.2.1 T-472 */
-                    rj_park_n = 0;
-                }
-                else if (ret == AVERROR_EOF) break; /* pending nextf was already promoted (recv only when empty) */
-            }
-            if (next_have && !rj_park) {
-                int64_t nc = content_index(v, nextf->pts);
-                /* residence CAP: film holds a picture 1 tick extra at most (3:2); a slower source as many as its
-                 * cadence needs (29.97 in 59.94: 1, 25 in 59.94: 2) */
-                int cap = film_arm ? 1 : (int)((slow_per + v->tick_dur_us - 1) / v->tick_dur_us) - 1;
-                /* T-516: due where the pictures are on air (T-508's vg_lag), not at the content index. While the output
-                 * keeps a delay (house_skew > 0 after a hold) every content index lies behind the output cursor: each
-                 * picture was "due" at once, the residence never happened, film was shown a picture a tick — 30 of the
-                 * source's 24 a second — until the queue was empty, and from then on the output ran on the empty queue:
-                 * -1 tick of house_skew at every 1.5-tick label step, +1 at every repeat on empty, the sound cut and
-                 * padded 33 ms each time (PATRIOT-OAN 2026-11-20: 3654 "[PTV-ATRIM] input stepped back 33 ms") */
-                /* 2.2.4 T-504: at the residence CAP a picture whose slot is still ahead is a small forward step of the source's
-                 * labels (a splice, a label re-phase), not cadence: popped, it was stamped on its content index and the output
-                 * skipped the ticks between (3:2 film + a +50 ms video step: one 1-tick hole on every rung, +120 ms: a 3-tick
-                 * hole). Filled as T-501 fills it on the plain path: whole-picture repeats up to its slot (residence, the
-                 * output PTS one tick per picture), only for a step under PTV_VGAP_SRC_US that our own queue did not make (no
-                 * drop since this picture was taken) on a clean picture. PTV_NO_VGAP_SRC=1 reverts (g_vgap_src) */
-                int64_t fgs = nc >= 0 ? nc + vg_lag - last_vpts - 1 : 0;
-                int fgap = held_extra >= cap && g_vgap_src && fgs > 0 && fgs * v->tick_dur_us < PTV_VGAP_SRC_US &&
-                           vg_fd_last >= 0 && (v->framedrop_src ? *v->framedrop_src : v->framedrop) == vg_fd_last &&
-                           !av_dict_get(nextf->metadata, "ptv_dmg", NULL, 0);
-                if (fgap) {
-                    cadence_hold = 1;
-                    vgap_src_n++;
-                } else if (nc < 0 || nc + vg_lag <= last_vpts + 1 || held_extra >= cap) {   /* due, unstampable, or residence CAP hit */
-                    av_frame_unref(held); av_frame_move_ref(held, nextf); av_frame_free(&nextf);
-                    next_have = 0; fresh = 1; held_src_pts = held->pts; held_extra = 0; vgap_park = 0;
-                } else
-                    cadence_hold = 1;               /* held frame legitimately occupies this tick (3-field residence) */
-            }
-            /* queue empty + no lookahead: fall through = dup-on-empty exactly as today */
-        } else if (next_have && vgap_park && content_index(v, nextf->pts) + vgap_lag > last_vpts + 1) {
+        if (next_have && vgap_park &&
+            content_index(v, nextf->pts) +
+            ptv_pmap_ticks(av_rescale_q(nextf->pts, v->out_tb, AV_TIME_BASE_Q)) > last_vpts + 1) {
             cadence_hold = 1;                       /* 2.0.0-pre9.4 (T-083): still inside the content gap — repeat */
             if (vgap_src) vgap_src_n++; else vgap_filled++;   /* T-501: source timing is not "frames lost" */
         } else if (next_have) {
@@ -1564,7 +1487,7 @@ void *output_thread(void *arg)
              * The promoted frame is the NEXT content frame, so no decim check needed (mirrors the
              * film path's own promotion). */
             av_frame_unref(held); av_frame_move_ref(held, nextf); av_frame_free(&nextf);
-            next_have = 0; have = 1; fresh = 1; held_src_pts = held->pts; held_extra = 0; vgap_park = 0;
+            next_have = 0; have = 1; fresh = 1; held_src_pts = held->pts; vgap_park = 0;
         } else {
             /* v0.9.15.2 CADENCE DECIMATION (single-input mirror of the 0.9.13 mosaic multi-pop):
              * a frame whose content index does NOT advance past the last emitted tick is SURPLUS —
@@ -1574,8 +1497,7 @@ void *output_thread(void *arg)
              * the source's own timeline at the house rate, so lip-sync stays exact and frame_q
              * stays level (before: +0.45f/s surplus pinned it at 160 -> bursty drop-oldest +
              * async churn). Never fires for <=house-rate content (indices always advance) — film
-             * pulldown, exact-rate and slow sources are untouched. Bounded 3 pops/tick (+8%).
-             * PTV_NO_DECIMATE reverts. */
+             * pulldown, exact-rate and slow sources are untouched. Bounded 3 pops/tick (+8%). */
             int pops = 0, got_eof = 0;
             for (;;) {
                 ret = av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
@@ -1627,19 +1549,59 @@ void *output_thread(void *arg)
                         pp_t0  = ps;
                     }
                 }
-                if (ret >= 0 && have && rj_prime_park(v, f, last_vpts, base_sp, &rj_park_seq)) {
-                    vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;   /* 2.2.2 T-501 */
-                    nextf = f; next_have = 1; rj_park = 1; rj_park_n = 0;   /* 2.2.1 T-472: before the gap fill — these
-                                                                             * ticks are repeats, not residence */
+                if (ret >= 0 && have && f->pts != AV_NOPTS_VALUE && f->opaque != &ptv_hold_tag) {
+                    int64_t hc = content_index(v, f->pts);
+                    int64_t su = av_rescale_q(f->pts, v->out_tb, AV_TIME_BASE_Q);
+                    int64_t dt = ptv_pmap_ticks(su), slot = hc + dt;
+                    int64_t nwp = av_gettime_relative();
+                    vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;
+                    if (hc >= 0 && hc <= last_content_vpts) {   /* content already shown: surplus of a faster source */
+                        v->decim++;
+                        av_frame_free(&f);
+                        continue;
+                    }
+                    if (hc >= 0 && slot < last_vpts + 1) {     /* its slot has passed */
+                        int64_t late = last_vpts + 1 - slot;
+                        int64_t rwin = FFMAX(500000, 4 * v->tick_dur_us);
+                        if (!pm_late_wc)
+                            pm_late_wc = nwp;
+                        if (v->is_master && late <= PTV_SLIP_T) {
+                            ptv_pmap_set(su, dt + late, "slip: the picture came late, no cushion");
+                        } else if (v->is_master && nwp - pm_late_wc >= rwin) {
+                            ptv_pmap_set(su, last_vpts + 1 - hc, "resync: every picture late");
+                        } else {
+                            v->late_drop++;
+                            av_frame_free(&f);
+                            continue;
+                        }
+                    } else if (hc >= 0 && slot > last_vpts + 1) {   /* ahead: wait for it, repeat the held picture */
+                        int64_t cmax = FFMAX(FFMAX(atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed),
+                                                   atomic_load_explicit(&g_bank_us, memory_order_relaxed)),
+                                             (int64_t)g_curt.cur_sp * v->tick_dur_us) + 2000000;
+                        if (v->is_master && (slot - last_vpts - 1) * v->tick_dur_us > cmax) {
+                            int64_t pt = (int64_t)sp_cap(v, base_sp);
+                            ptv_pmap_set(su, last_vpts + 1 + pt - hc, "resync: picture far ahead of the house");
+                        }
+                        nextf = f; next_have = 1; vgap_park = 1; vgap_src = 1;
+                        if (!fresh)
+                            cadence_hold = 1;
+                        break;
+                    }
+                    pm_late_wc = 0;
+                    av_frame_unref(held); av_frame_move_ref(held, f); av_frame_free(&f);
+                    have = 1; fresh = 1; held_src_pts = held->pts;
+                    pops++;
                     break;
                 }
-                if (ret >= 0 && g_vgapfill && have && f->opaque != &ptv_hold_tag) {
+                /* 2.3 v2: a stamped picture never gets here once one is on air (the slot rule above took it); what
+                 * follows sees the first picture, hold pictures and pictures without a time stamp */
+                if (ret >= 0 && have && f->opaque != &ptv_hold_tag) {
                     /* 2.0.0-pre9.4 (T-083): a content gap INSIDE frame_q (frames lost or corrupt-discarded at the
                      * source — the demux already re-maps relabels: DISCONT < 1 s, LAYERA > 1 s) used to be leapt:
                      * this frame stamped past the gap on the very next tick = a hole in the output video PTS (and a
                      * PCR jump of the same size, 0.88 s under 10 % loss) while frame_q drained early. Park it and
                      * repeat the held frame up to its slot — the source's own timing, so latency is unchanged; the
-                     * repeats are residence (held_extra), not skew, so house_skew and audio do not move. Gaps over
+                     * repeats are residence, not skew, so house_skew and audio do not move. Gaps over
                      * 2 s are outage-class (hold / rejoin map) and keep the old path. Checked on EVERY pop: under
                      * damage a surplus (already-played) frame often comes first, and the frame decimation pops next
                      * sat behind the gap (3 holes of 0.12-0.16 s on Cinestar 10 % loss); that tick shows the surplus
@@ -1654,8 +1616,7 @@ void *output_thread(void *arg)
                      * tick per picture (GOALS #1 / #6: never a timestamp hole). A gap our own queue made (a drop-oldest
                      * since the previous pop: a backlog, counted before the drop takes effect) or one of 200 ms or more
                      * keeps the leap — T-084's reason for marking damage only. The start-up's first pop never reaches
-                     * this test (have = 0); after it only the drop check guards (a <= 200 ms fill is harmless residence).
-                     * PTV_NO_VGAP_SRC=1 reverts */
+                     * this test (have = 0); after it only the drop check guards (a <= 200 ms fill is harmless residence) */
                     /* 2.2.2 T-508: the small gap is measured where the pictures are on air, not at the content index. While
                      * the output keeps a delay (the bank after a BURST hold: house_skew +4.4 s; one dup: +1 tick) every
                      * content index lies behind the output cursor, so no gap was ever seen: a single lost picture was
@@ -1669,12 +1630,11 @@ void *output_thread(void *arg)
                     int64_t fd_now = v->framedrop_src ? *v->framedrop_src : v->framedrop;
                     int dmg = av_dict_get(f->metadata, "ptv_dmg", NULL, 0) != NULL;   /* damage-era frame (emit_video) */
                     int64_t gs = hc - last_vpts - 1 + vg_lag;                         /* T-508 */
-                    int src_gap = g_vgap_src && vg_fd_last >= 0 && fd_now == vg_fd_last && gs > 0 &&
+                    int src_gap = vg_fd_last >= 0 && fd_now == vg_fd_last && gs > 0 &&
                                   gs * v->tick_dur_us < PTV_VGAP_SRC_US;
                     if (src_gap || (dmg && hc > last_vpts + 1 &&
                                     (hc - last_vpts - 1) * v->tick_dur_us <= FFMAX(2000000, g_stall_min_us))) {
                         nextf = f; next_have = 1; vgap_park = 1; vgap_src = !dmg;
-                        vgap_lag = src_gap ? vg_lag : 0;
                         vg_fd_last = fd_now;
                         /* T-501: on a 2:1 source this tick's fresh picture is the SURPLUS one the decimation was skipping
                          * (content already shown): on air it is a repeat, so residence too — else house_skew (and the
@@ -1691,9 +1651,8 @@ void *output_thread(void *arg)
                 if (ret >= 0) {
                     av_frame_unref(held); av_frame_move_ref(held, f); av_frame_free(&f);
                     have = 1; fresh = 1; held_src_pts = held->pts;   /* capture before emit overwrites it */
-                    held_extra = 0;
                     pops++;
-                    if (g_decimate && pops < 3) {
+                    if (pops < 3) {
                         int64_t hc = content_index(v, held->pts);
                         /* v0.9.15.3: surplus = maps to already-PLAYED content (last_content_vpts), NOT to the
                          * dup-advanced output cursor (last_vpts) — post-stall refill frames are new content and
@@ -2025,7 +1984,7 @@ void *output_thread(void *arg)
                      * the occupancy is the content span (newest queued frame − output cursor), up to the 2 s
                      * the gap fill repeats into. Clean sources (and film cadence) keep the frame count. */
                     int damaged = 0;
-                    if (g_vgapfill) {
+                    {
                         int64_t cr = (v->dbg_pcorrupt ? *v->dbg_pcorrupt : 0) + (v->dbg_vcorrupt ? *v->dbg_vcorrupt : 0);
                         int64_t tp = atomic_load_explicit(&g_fq0_tail_pts, memory_order_relaxed);
                         int64_t nw = av_gettime_relative();
@@ -2056,7 +2015,7 @@ void *output_thread(void *arg)
                     if (v->dbg_video_q && atomic_load_explicit(&g_fq_bp_wait, memory_order_relaxed))
                         occ += occ_ticks(v, av_thread_message_queue_nb_elems(v->dbg_video_q));
                     atomic_store_explicit(&v->hr->rho_corr_ppm,
-                        ptv_src_holding() || rj_park ? 0 :   /* 2.2.1 T-472: nor is the wait for a rejoin's slot */
+                        ptv_src_holding() ? 0 :
                         house_rate_corr_ppm(v->hr, v->est, occ, sp_cap(v, g_curt.cur_sp), sp_cap(v, base_sp), v->tick_dur_us, damaged, quiet),
                         memory_order_relaxed);
                 }
@@ -2084,8 +2043,11 @@ void *output_thread(void *arg)
              * round-nearest — the integer-us divisor (33367 vs 33366.667 at 30000/1001) compressed
              * the mapping ~10ppm -> the chronic audio-behind drift. */
             int64_t content_vpts = content_index(v, src_ts);
-            vpts = (content_vpts >= 0) ? content_vpts : last_vpts + 1;
-            if (vpts <= last_vpts) vpts = last_vpts + 1;   /* monotonic CFR; dup/hold -> next slot */
+            int64_t pm_dt = src_ts != AV_NOPTS_VALUE
+                            ? ptv_pmap_ticks(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q)) : 0;
+            /* under the map the output is one tick per tick: the slot rule above chose the picture for this tick (a
+             * repeat when none is due); a D written meanwhile moves later pictures' slots, never this tick's stamp */
+            vpts = last_vpts + 1;
             if (g_diag && v->is_master && src_ts != AV_NOPTS_VALUE) {   /* 2.0.0-pre8.2: [PTV-RJTRACE] */
                 int64_t rjw = atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed);
                 if (rjw != rjt_wall) { rjt_wall = rjw; rjt_n = 0; }
@@ -2093,110 +2055,43 @@ void *output_thread(void *arg)
                     int64_t su = av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q);
                     rjt_n++;
                     av_log(NULL, AV_LOG_INFO, "[PTV-RJTRACE] out src=%.3f fresh=%d content=%"PRId64" last=%"PRId64
-                           " vpts=%"PRId64" rj_off=%.3f from=%.3f h0=%.3f\n", su / 1e6, fresh, content_vpts,
-                           last_vpts, vpts, ptv_rj_off(su) / 1e6,
-                           atomic_load_explicit(&g_rj_from_us, memory_order_relaxed) / 1e6, *v->h0 / 1e6);
+                           " vpts=%"PRId64" h0=%.3f\n", su / 1e6, fresh, content_vpts,
+                           last_vpts, vpts, *v->h0 / 1e6);
                 }
             }
             held->pts = vpts; held->pkt_dts = AV_NOPTS_VALUE; held->duration = 0;
             last_vpts = vpts;
             /* 2.0.0-pre9.4 (T-083): the hold fills' clock — output time on ticks whose content did not advance (dups,
              * hold pictures; not cadence residence or the gap fill's repeats, whose content is still to come). It is
-             * what house_skew grows by, but a rejoin map never steps it back. */
+             * never stepped back. */
             if (v->is_master && !cadence_hold && (content_vpts < 0 || content_vpts <= last_content_vpts))
                 atomic_fetch_add_explicit(&g_dup_out_us, v->tick_dur_us, memory_order_relaxed);
             int dup_tick = content_vpts < 0 || content_vpts <= last_content_vpts;   /* T-076 */
-            if (fresh && !dup_tick)                 /* 2.2.2 T-508: where this picture is on air against its content index */
-                vg_lag = vpts - content_vpts;
-            else if (!cadence_hold)                 /* a tick with nothing of its own to show: the content index decides */
-                vg_lag = 0;
-            int64_t vp_prev_c = last_content_vpts;  /* T-499 */
+            vg_lag = pm_dt;
             if (content_vpts >= 0)
                 last_content_vpts = content_vpts;   /* v0.9.15.3 decimation cursor: real content played
                                                      * (held_src_pts survives dups -> idempotent on dup/hold) */
-            /* Publish how far the house clock now runs AHEAD of source content
-             * (vpts - content_vpts, in ticks). Each dup bumps vpts past content via
-             * the monotonic guard, so this grows by one tick per dup and persists.
-             * The audio path adds it so audio rides the same house clock instead of
-             * staying source-locked (which is what drifts ~40ms per dup).
-             * v0.9.11: a cadence HOLD is content-legitimate residence, NOT skew — subtract
-             * held_extra so hs stays 0 through film (the 0<->33ms sawtooth that caused
-             * aresample hard-comps = the audible clicks is gone at the SENSOR, not masked).
-             * A genuine starvation dup after a hold still measures +1 tick. */
-            if (cadence_hold) held_extra++;
-            /* house_skew keeps growing through a hold (measured 2026-10-04: freezing it made a BURST rejoin
-             * 6 s audio-early — post-gap audio read the stale value before the first fresh frame updated it) */
-            /* 2.0.0-pre9.8 (T-076): video packets gone (>= 0.5 s) while the source's audio keeps arriving (< 1 s) = video
-             * content lost, not late — spec §5.1 "audio flows, video stops: audio continues". Such repeats are kept out of
-             * house_skew, or the live audio is stretched behind them (video PID nulled 40 s: house_skew +34 s, a 22 s
-             * audio delivery hold, ~23 s without lip sync after the return, then 3–5 s cut). Counted like the cadence
-             * residence (vo_extra) and cleared when content moves again, where the rejoin map's own step lands. */
-            int vo_rep = 0;
-            if (g_vo_hold && v->is_master && dup_tick) {
-                int64_t nwv = av_gettime_relative();
-                int64_t vr = atomic_load_explicit(&g_src_vread_wc, memory_order_relaxed);
-                int64_t ar = atomic_load_explicit(&g_src_aread_wc, memory_order_relaxed);
-                vo_rep = vr && ar && nwv - vr >= 500000 && nwv - ar < 1000000;
-                /* 2.2.3 T-503: also a rejoin's wait for its slot (T-472) after a video-only hold — the video is read
-                 * again (the frame queue fills), so the rule above saw no outage, and the wait's repeats (the base
-                 * cushion, 3.88 s at a 4 s pre-roll) went into house_skew: the live sound was skipped by that much while
-                 * the picture waited ([PTV-ASTEP] +80..+600 ms steps) and the next 4 s dropped as overlap when house_skew
-                 * came back ([PTV-ATRIM] stepped back 4 s) — 1-3 returning pictures without their beep on every
-                 * sync_vnull_20 since 2.2.1-rc4. The sound never stopped: its place is its label, as through the hold */
-                if (!vo_rep && rj_park && vo_extra && ar && nwv - ar < 1000000)
-                    vo_rep = 1;
-                if (vo_rep) { vo_extra++; vo_fresh_n = 0; }
-            }
-            /* content moves again: house_skew back on the formula (the rejoin's map step lands here). 2.0.0 T-345: not on
-             * the pre-gap PES tail — the first frame out after a video-only outage carries the OLD content (T-074), and
-             * clearing on it published house_skew = the whole outage for that one frame (+17.9 s for 39-102 ms): an audio
-             * frame crossing the AVLOCK door then stepped +17.95 s and aresample filled it with 17 s of silence (59.94
-             * vnull_20, 2 of 2 runs; at 50 fps no audio frame happened to cross). Cleared on the post-gap content jump
-             * (> 1 s), or after 3 fresh frames when the video comes back contiguous */
-            if (g_vo_hold && fresh && !dup_tick && vo_extra &&
-                ((vo_prev_c >= 0 && content_vpts - vo_prev_c > 1000000 / FFMAX(v->tick_dur_us, 1)) || ++vo_fresh_n >= 3)) {
-                vo_extra   = 0;
-                vo_fresh_n = 0;
-            }
-            if (fresh && content_vpts >= 0)
-                vo_prev_c = content_vpts;
-            if (v->is_master && v->house_skew && content_vpts >= 0) { /* against RAW content: −rejoin map (pre6.1) */
-                int64_t hsn = (vpts - content_vpts - held_extra - vo_extra) * v->tick_dur_us -
-                              (src_ts != AV_NOPTS_VALUE ? ptv_rj_off(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q)) : 0);
+            /* 2.3 v2: house_skew publishes D of the picture on air (the program map); the audio door, the copies and
+             * the fills read D at their own labels, this is the meter (hs=) and the sensors' term */
+            if (v->is_master && v->house_skew && content_vpts >= 0) {
+                int64_t hsn = ptv_pmap_t2us(pm_dt);
                 /* 2.2.2 T-499: this fresh picture's r = its tick's time - its label's house time (what content_index()
-                 * rounded away), a sample of the phase estimator; hold / gap-fill / rejoin-wait / video-only repeats and
+                 * rounded away), a sample of the phase estimator; hold / gap-fill repeats and
                  * damaged input are not sampled. P = the rounding period (T-413: the source's, when it is the faster) */
                 if (g_vphase && !v->passthrough && *v->h0 != AV_NOPTS_VALUE) {
                     int64_t nwp = av_gettime_relative();
                     int64_t P   = v->src_per_us > 0 && v->src_per_us < v->tick_dur_us ? v->src_per_us : v->tick_dur_us;
                     int     md  = slow_arm | film_arm << 1;
-                    int     ok  = fresh && src_ts != AV_NOPTS_VALUE && !cadence_hold && !vo_extra && !rj_park &&
-                                  !ptv_src_holding();
+                    int     ok  = fresh && src_ts != AV_NOPTS_VALUE && !cadence_hold && !ptv_src_holding();
                     if (llabs(P - vp.P) * 8 > vp.P || md != vp.mode)   /* not the learner's own noise (LVTV: 39.45 / 40.00 ms) */
                         vphase_reset(&vp, P, md);   /* the period changed: the circle is another one */
                     if (ok) {
                         int64_t su = av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q);
-                        int64_t hu = su - *v->h0 - ptv_rj_off(su);
+                        int64_t hu = su - *v->h0;
                         /* the tick's time on content_index()'s own axis (PTV_NO_EXACTTICK: the integer tick) */
                         int64_t r  = (g_exacttick && v->out_fps.num > 0
                                       ? av_rescale(content_vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                                       : content_vpts * v->tick_dur_us) - hu;
-                        /* A whole-tick house_skew step that comes with the opposite whole-tick move of r is no change
-                         * of where the picture is on air (a label slip or a sub-frame step shown as a repeat because the
-                         * queue was empty, or taken back by a skip): counted, so each track's door takes the step out of
-                         * its phase term in the same frame and slews it back, instead of a one-tick step in the sound.
-                         * Written before house_skew: a door that reads the new house_skew reads this too.
-                         * T-516: only while the phase is followed (two coherent windows, no rate conversion). The step
-                         * taken out of the sound is the wrap of a phase the target tracks; with no steady phase the
-                         * target is 0 and house_skew alone places the sound, as in 2.2.1. Film cadence under a kept
-                         * delay is the case that showed it: no residence there (every label is due), the 50 ms label
-                         * steps are 1.5 ticks = on this test's line, so each second picture's -1 tick was counted and
-                         * the repeat on the empty queue that gave the tick back (not a fresh picture) never was: the
-                         * sound walked 33 ms late per pair, seconds within a minute (OAN_Plus 2026-11-20, +4.6 s) */
-                        int64_t d = hsn - *v->house_skew, dc = content_vpts - vp_prev_c - 1;
-                        if (d && vp.coh >= 2 && !vp.fast && vp_prev_c >= 0 && vp.r_prev != INT64_MIN && (dc == 1 || dc == -1) &&
-                            d == -dc * v->tick_dur_us && llabs(r - vp.r_prev + d) < P / 2)
-                            atomic_fetch_add(&g_vph_jcum_us, d);
                         if (hu >= 0 && llabs(r) <= v->tick_dur_us) {
                             vp.r_prev = r;
                             if (slow_dmg_wc && nwp - slow_dmg_wc < 5000000)
@@ -2214,55 +2109,38 @@ void *output_thread(void *arg)
                         vp.t0 = vpts;
                     }
                 }
-                /* 2.2.2 T-507: a residence tick (film / slower-source cadence, a gap fill's repeat) is the held picture
-                 * on air one tick longer — house_skew stays what the tick that showed it published. Derived again here,
-                 * it moved when the held picture's label rounded to another tick in between: the learned source period
-                 * crossing the tick length (LVTV: 39.5 <-> 40.0 ms) moves content_index()'s decision line 0.24 ms, a
-                 * label next to the line (where a T-501 fill happens) then counts as content one tick on, the picture
-                 * popped behind it looks like a gap and is filled, and vpts - content (0) less the residence (1) read
-                 * -1 tick for that one tick: an audio frame at the door in it stepped back 40 ms and forward again
-                 * ([PTV-ATRIM] + [PTV-ACOMP], LVTV_Portugal 16 times in 2.2.2-pre2). The next shown picture publishes */
-                if (!cadence_hold)
-                    *v->house_skew = hsn;
+                *v->house_skew = hsn;
             }
             /* 2.0.0 T-095: how far the master shows content past its content index (dups / a BURST rejoin keep this;
              * 0 in steady state). Captions are stamped from the content index, so they need the same offset or they
              * fall behind the video (Racer_Select 2026-10-09: +53 s after two BURST rejoins, every caption dropped by
              * [PTV-MUXGUARD] as a backward subtitle dts — subtitles gone on air). */
             if (v->is_master && fresh && content_vpts >= 0) {
-                atomic_store_explicit(&g_vdisp_skew_us, (vpts - content_vpts) * v->tick_dur_us, memory_order_relaxed);
+                atomic_store_explicit(&g_vdisp_skew_us, ptv_pmap_t2us(pm_dt), memory_order_relaxed);
                 if (src_ts != AV_NOPTS_VALUE)   /* 2.0.0 [PTV-START] start-up timing + backlog drained */
                     ptv_startup_on_air(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q), v->tick_dur_us);
                 /* 2.0.0 T-100: record where this content went on air (copies + captions are stamped through it) */
                 if (g_vmap && !v->passthrough && src_ts != AV_NOPTS_VALUE) {
                     /* 2.2.3 T-517: with its sub-tick rounding = where it went on air - its label's house time - the
-                     * house_skew it published - its residence / video-only repeats (T-499's r, exact to the us so the
-                     * door's phase term nets a wrap as on the house_skew door). The record door places the sound with
-                     * the house_skew this frame was shown with plus that phase term, not on each frame's own rounding:
-                     * film pictures round to the grid up to a tick apart, and after a hold (the door on for good) the
-                     * sound stepped 17 ms back and forth with them, ~6 times a second */
+                     * D it was shown with (T-499's r, exact to the us) */
                     int64_t su = av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q), res = 0;
                     int64_t ou = v->out_fps.num > 0 ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                                                     : vpts * v->tick_dur_us;
                     if (*v->h0 != AV_NOPTS_VALUE && v->house_skew) {
-                        res = ou - (su - *v->h0) - (*v->house_skew + (held_extra + vo_extra) * v->tick_dur_us);
+                        res = ou - (su - *v->h0) - ptv_pmap_t2us(pm_dt);
                         if (llabs(res) > v->tick_dur_us)
                             res = 0;            /* not a rounding: placed on the frame itself, as before */
                     }
                     ptv_vmap_push(su, ou, res);
-                    if (v->hold_da)              /* release the copies this frame has caught up to */
-                        ptv_copy_vwait(v->hold_da);
                 }
             }
-            if (v->is_master) {        /* 2.0.0-pre6.1: the house position the decode thread maps a rejoin onto */
+            if (v->is_master) {        /* the house position (the timeline's D decision, the fills) */
                 atomic_store_explicit(&g_house_out_us, v->out_fps.num > 0
                                       ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                                       : vpts * v->tick_dur_us, memory_order_relaxed);
                 atomic_store_explicit(&g_house_tick_us, v->tick_dur_us, memory_order_relaxed);
-                /* 2.2.1 T-472: the base cushion in house time (what rejoin_map leaves unmapped), and whether the
-                 * master is waiting for a rejoin's slot (before the tick that ends the hold publishes the rejoin) */
+                /* 2.2.1 T-472: the base cushion in house time */
                 atomic_store_explicit(&g_rj_prime_us, (int64_t)sp_cap(v, base_sp) * v->tick_dur_us, memory_order_relaxed);
-                atomic_store_explicit(&g_rj_parking, rj_park, memory_order_release);
             }
             if (src_ts != AV_NOPTS_VALUE)   /* [PTV-CHAIN] video source-content being emitted (us); any rung (same content) */
                 atomic_store_explicit(&g_ch_vout_src, av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q), memory_order_relaxed);
@@ -2330,8 +2208,7 @@ void *output_thread(void *arg)
              * frozen frame. A black DUP: same props and content pts as the held frame, so house_skew, the
              * sensors and the audio fill see an ordinary repeat. Dropped as soon as fresh content returns. */
             AVFrame *emit = held;
-            if (!fresh && (ptv_src_holding() || rj_park)) {   /* 2.2.1 T-472: also while a rejoin's first picture
-                                                               * waits for its slot — the hold is over by then */
+            if (!fresh && ptv_src_holding()) {
                 int64_t hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
                 int64_t nw  = av_gettime_relative();
                 /* 2.0.0-pre9 (T-078/T-079): the decode thread renders the hold picture through the graph once per
@@ -2342,18 +2219,13 @@ void *output_thread(void *arg)
                     AVFrame *np = atomic_exchange_explicit(v->hold_pic, NULL, memory_order_acq_rel);
                     if (np) { av_frame_free(&hpic); hpic = np; hpic_wc = nw; }
                 }
-                if (hpic && (nw - hpic_wc < 1000000 || rj_park)) {   /* T-472: no picture is rendered while real
-                                                                      * frames flow — the last one stays */
+                if (hpic && nw - hpic_wc < 1000000) {
                     hpic->pts = held->pts; hpic->pkt_dts = AV_NOPTS_VALUE; hpic->duration = 0; hpic->opaque = NULL;
                     emit = hpic;
-                } else if (g_hold_black || (g_freeze_max_us > 0 && hs0 && nw - hs0 >= g_freeze_max_us) ||
-                           (rj_park && blk_wc && nw - blk_wc < 500000)) {   /* T-472: black was on air: it stays (the
-                                                                             * hold's start time is gone, and a pre-gap
-                                                                             * tail may have been shown in between) */
+                } else if (g_hold_black || (g_freeze_max_us > 0 && hs0 && nw - hs0 >= g_freeze_max_us)) {
                     if (black_like(&blk, held) >= 0) {
                         emit = blk;
-                        blk_wc = nw;
-                        if (!blk_logged && v->is_master && !rj_park)
+                        if (!blk_logged && v->is_master)
                             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 held picture \xe2\x86\x92 black (%s)\n",
                                    g_hold_black ? "-hold black" : "-freeze_max reached");
                         blk_logged = 1;
@@ -2394,14 +2266,14 @@ void *output_thread(void *arg)
         if (!fresh) { if (cadence_hold) v->pd++; else v->dup++; }   /* pd = intentional cadence residence; dup stays the health alarm */
         if (g_diag && vgap_src_n && v->is_master && av_gettime_relative() - vgap_src_wc >= 60000000) {   /* T-501 */
             av_log(NULL, AV_LOG_INFO, "[PTV-VFILL] %"PRId64" picture repeat(s) into source timing gaps in 60 s (a forward "
-                   "label step < 200 ms, no frame lost) — output PTS stays continuous (PTV_NO_VGAP_SRC=1 disables)\n",
+                   "label step < 200 ms, no frame lost) — output PTS stays continuous\n",
                    vgap_src_n);
             vgap_src_n  = 0;
             vgap_src_wc = av_gettime_relative();
         }
         if (vgap_filled && v->is_master && av_gettime_relative() - vgap_log_wc >= 10000000) {
             av_log(NULL, AV_LOG_WARNING, "[PTV-VFILL] %"PRId64" frame(s) repeated into content gaps (source frames "
-                   "lost/corrupt) — output PTS stays continuous (PTV_NO_VGAPFILL=1 disables)\n", vgap_filled);
+                   "lost/corrupt) — output PTS stays continuous\n", vgap_filled);
             vgap_filled = 0;
             vgap_log_wc = av_gettime_relative();
         }
@@ -2420,18 +2292,13 @@ void *output_thread(void *arg)
                     atomic_store_explicit(&g_hold_vcorrupt_n0, atomic_load_explicit(&g_vcorrupt_n, memory_order_relaxed),
                                           memory_order_relaxed);   /* 2.0.0 T-324 */
                     atomic_store_explicit(&g_src_hold_start, nw, memory_order_relaxed);
-                    atomic_store_explicit(&g_rj_hold_seq0, atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire),
-                                          memory_order_relaxed);   /* 2.2.1 T-472: before the state — a class needs it */
                     atomic_store_explicit(&g_src_state, 1, memory_order_relaxed);
                     src_note = nw + 60000000; src_lost_logged = 0;
                     av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 LIVE \xe2\x86\x92 STALLED%s: frame queue and "
                            "video_q empty, no video for %.1f s (threshold %.1f s)\n", g_src_hold_act ? "" : " (observe-only)",
                            (nw - arr) / 1e6, thr / 1e6);
                 }
-            } else if (fresh || rj_park) {   /* 2.2.1 T-472: the returning picture is here — the hold ends on the tick it
-                                              * would have been shown on before, although it waits for its slot. Held
-                                              * on, the audio would drop the returning sound as fragments of the hold
-                                              * and emit_video would put the bars on every returning picture (T-474) */
+            } else if (fresh) {
                 int64_t hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
                 atomic_store_explicit(&g_src_state, 0, memory_order_relaxed);
                 atomic_store_explicit(&g_src_hold_start, 0, memory_order_relaxed);
@@ -2490,14 +2357,9 @@ void *output_thread(void *arg)
          * lost audio — the pad hardcap folded it). A track that still receives audio does not fill (its own
          * silence test), so input flowing through a frame-queue underrun fills nothing; a sentinel to such a
          * track is free. 1 s left a 0.9 s dark wire at an outage start (sync_gap_20), 200 ms + a 300 ms track
-         * floor still 333 ms. pre8.1: also while a track buffers its post-rejoin frames — the input is LIVE again but
-         * the door must keep filling until they are released, or the wire pauses for the buffering (0.32 s).
-         * 2.1 T-409: also while a track's frames wait at the record door — they are released by time (their content
-         * goes on air), and a burst door that drops every arriving packet left them queued until the next arrival
-         * (sync_bursty_20: 12 s of sound fed 12.2 s after its pictures were shown, audio PID dark 12.3 s) */
+         * floor still 333 ms. */
         if (g_hold_fill && (v->n_hold_aq || v->hold_da) && g_src_watch && g_src_hold_act &&
-            (ptv_src_holding() || atomic_load_explicit(&g_rj_buffering, memory_order_relaxed) > 0 ||
-             atomic_load_explicit(&g_vm_waiting, memory_order_relaxed) > 0 ||
+            (ptv_src_holding() ||
              av_gettime_relative() - atomic_load_explicit(&g_src_fresh_wc, memory_order_relaxed) >= 120000)) {
             int64_t nw = av_gettime_relative();
             if (nw - v->hold_fill_wc >= 100000) {
