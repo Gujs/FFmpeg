@@ -5,6 +5,16 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.5-pre2 — 2.2.5-pre1 + follower rungs keep the picture rung 0 shows (T-553)
+
+- **T-553: follower rungs get 32 more frame-queue slots than rung 0** (`PTV_RF_SLACK`). A follower takes each picture after
+  rung 0 did. At equal capacity, rung 0 at its cap (it pushes blocking under the bank / a deep prime) let the decode hand
+  every follower the next picture before it had taken this tick's, and drop-oldest dropped exactly the picture rung 0
+  showed. Case: cow-1 Western_Bound 2026-12-03 13:21 CST (2.2.5-pre1 soak), after a fast PID flip-back with the bank
+  armed: `[PTV-FRAMEQ] 892 pictures dropped over 59.7 s`, rungs 1-5 repeated ~450 ticks a minute (visible stutter on the
+  lower renditions); rung 0 and lip sync fine. Same code since T-498 (2.2.2). Single input with rung follow only.
+- No other change.
+
 ## 2.2.5-pre1 — a return after a loss is ONE program event (re-acquire, phase 1); the fill follows the output clock (T-542)
 
 First step of the re-acquire redesign (owner 2026-12-02: one universal rule for source loss and return, as professional
