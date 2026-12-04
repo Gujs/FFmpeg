@@ -890,6 +890,11 @@ typedef struct DecodeCtx {
  * it does not have (its queue dropped it) is a repeat of its last one. The master never waits for a follower.
  * PTV_NO_RUNG_FOLLOW=1 reverts (every rung its own clock). Single input, live, 2+ rungs; the mosaic composes once. */
 #define PTV_RF_N 1024                /* records kept: a follower this many ticks behind skips forward */
+#define PTV_RF_SLACK 32              /* 2.3 T-553: a follower's frame queue holds this many pictures more than rung 0's. At
+                                     * the same capacity, rung 0 at its cap (blocking push: bank / deep prime) let the decode
+                                     * hand every follower one more picture per tick before it had taken this tick's, and
+                                     * drop-oldest dropped exactly the picture rung 0 was showing (cow-1 Western_Bound
+                                     * 2026-12-03: rungs 1-5 repeated ~25 % of ticks for 60 s, 892 pictures dropped) */
 typedef struct RungRec {
     int64_t vpts;                    /* the output tick */
     int64_t seq;                     /* the picture's serial (frame metadata ptv_seq; -1 = none) */
