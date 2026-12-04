@@ -2187,6 +2187,20 @@ int ptv_cv_setup(AudioState *a, int rate, enum AVSampleFormat fmt, const AVChann
 static int audio_feed(AudioState *a, AVFrame *frame);
 static void nbs_fill_quantum(AudioState *a);
 
+static void nbs_release(AudioState *a)
+{
+    a->nbs_fill_active = 0;
+    a->nbs_rel_pend    = 0;
+    if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO && !a->hold_fill_us)
+        atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
+    a->nbs_last_wall_us = 0;
+    a->nbs_carry_us     = 0;
+    av_log(NULL, AV_LOG_WARNING,
+           "[PTV-ADISC] a%d(in%d) real frames resumed — silence-fill released after "
+           "%d quanta; resume step classified below\n",
+           a->dbg_k, a->dbg_in, a->nbs_fills);
+}
+
 /* 2.2.3 T-529: a video-only outage (video packets gone >= 0.5 s while the source's audio keeps arriving, the clock's
  * T-076 rule) — the pictures of this sound will never come: it continues now (spec §5.1 "audio continues"). Waiting
  * starved the track for 3 s, its silence fill started and the released frames landed ~1.25 s behind the fill and were
@@ -2271,6 +2285,20 @@ static int audio_feed(AudioState *a, AVFrame *frame)
             if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
                 atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
         }
+    }
+    /* 2.3 v2 (T-083 / T-315 restored, without the rejoin buffer): while the source still HOLDS and has not come back as
+     * a burst, the hold fill owns the track. A real frame is a fragment that survived the damage and the track's own
+     * silence fill (nbs) starts from the last real label, behind the hold fill's door: neither is fed (the hold fill
+     * covers their time). Fed, the door trimmed them whole and the PID went dark (std-info/sync_loss_500: the nbs fill
+     * engaged 61 s into a hold, 13.7 s behind the door, the audio PID dark 3.3-4.3 s; vt-ap-ownp/sync_vfirst_8 2.8 s).
+     * A video-only hold whose sound is steadily back ends the hold fill (above): its sound is fed from then on */
+    if (pm_on(a) && !a->hold_feeding && a->hold_fill_us && ptv_src_holding() &&
+        !ptv_rj_burst_since(a->hold_cls_seq0)) {
+        if (!a->hold_drop_n++)
+            av_log(NULL, AV_LOG_INFO, "[PTV-SRC] a%d(in%d) %s during the hold %s not fed — the hold fill covers the "
+                   "track until the source returns\n", a->dbg_k, a->dbg_in,
+                   a->nbs_feeding ? "the track's own silence fill" : "real frames", a->nbs_feeding ? "is" : "are");
+        return 0;
     }
 
     /* 2.0.0-pre17 T-347/T-349: with a graph, a source format switch only re-forms the converter in front of it (same
@@ -2748,15 +2776,10 @@ graph_in:
                 a->nbs_cu_n  = 0;
             }
             if (g_glueclass && a->nbs_fill_active && !a->nbs_feeding) {
-                a->nbs_fill_active = 0;
-                if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO && !a->hold_fill_us)
-                    atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
-                a->nbs_last_wall_us = 0;
-                a->nbs_carry_us     = 0;
-                av_log(NULL, AV_LOG_WARNING,
-                       "[PTV-ADISC] a%d(in%d) real frames resumed — silence-fill released after "
-                       "%d quanta; resume step classified below\n",
-                       a->dbg_k, a->dbg_in, a->nbs_fills);
+                if (a->multiview)
+                    nbs_release(a);
+                else                        /* 2.3 v2: released when a real frame passes the door (below) */
+                    a->nbs_rel_pend = 1;
             }
             /* 2.1 T-409: the labels arrive decided (the timeline), no step verdicts here; still track the arrival
              * cadence — the silence fill's patience. At 0 every PES-burst pause after a return (150-300 ms) started a
@@ -2862,6 +2885,35 @@ graph_in:
                 av_log(NULL, AV_LOG_INFO, "[PTV-AFMT] a%d(in%d) splice overlap %.1f ms trimmed at the switch "
                        "(labels kept; total %.1f ms)\n", a->dbg_k, a->dbg_in, ov / 1000.0, a->cv_trim_us / 1000.0);
             }
+        }
+        /* 2.3 v2 (single input): the silence fill is released when the returning sound passes the door, not when it
+         * arrives. A real frame wholly behind the door's front is the sound of a time already played as silence: it is
+         * dropped and the fill goes on (one quantum per dropped frame, as the mosaic's T-519), so the track never pauses.
+         * The returning sound reaches the front when the program map takes its lateness (the video's event or resync).
+         * Released at the first arrival (2.3 removed the rejoin buffer that held it on 2.2), the fill stopped and the door
+         * dropped the late sound whole: std-info/sync_loss_500, 13.7 s behind after a 61 s stall, the audio PID dark 4.3 s */
+        if (a->nbs_rel_pend && !a->nbs_feeding && !a->hold_feeding) {
+            if (frame->pts != AV_NOPTS_VALUE && frame->sample_rate > 0 && a->acomp_exp_us != AV_NOPTS_VALUE) {
+                int64_t fd = av_rescale(frame->nb_samples, 1000000, frame->sample_rate);
+                int64_t ov = a->acomp_exp_us - av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
+                if (ov >= fd) {
+                    if (!a->nbs_cu_n)
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-ADISC] a%d(in%d) real frames resumed %"PRId64" ms behind "
+                               "the silence already played — the fill goes on until they reach it\n",
+                               a->dbg_k, a->dbg_in, ov / 1000);
+                    a->nbs_cu_n++;
+                    if (a->gs_ok) {             /* T-478: not played — not the track's last arrival */
+                        a->glue_raw_last_us = a->gs_raw; a->glue_raw_dur_us = a->gs_dur; a->glue_wall_last_us = a->gs_wall;
+                    }
+                    nbs_fill_quantum(a);
+                    return 0;
+                }
+                if (a->nbs_cu_n)
+                    av_log(NULL, AV_LOG_INFO, "[PTV-ADISC] a%d(in%d) the returning sound reached the fill: %d frames "
+                           "(%.1f s) behind it dropped\n", a->dbg_k, a->dbg_in, a->nbs_cu_n, a->nbs_cu_n * fd / 1e6);
+            }
+            a->nbs_cu_n = 0;
+            nbs_release(a);
         }
         /* 2.0.0 T-356: the graph input never steps BACK unless a deliberate relabel reset the expectation (those paths
          * set acomp_exp_us = NOPTS). A video-only outage that reaches LOST: audio kept its own clock, then the rejoin
@@ -3889,6 +3941,8 @@ static void hold_fill_quantum(AudioState *a)
     if (!a->hold_fill_us) {
         a->hold_fill_wc0 = now;
         a->hold_fresh_wc = 0;
+        a->hold_cls_seq0 = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
+        a->hold_drop_n   = 0;
     }
     a->hold_feeding = 1;
     for (i = 0; i < n && ret >= 0; i++) {
