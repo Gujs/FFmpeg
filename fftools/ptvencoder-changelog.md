@@ -5,6 +5,22 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre2 — 2.3.0-pre1 + bursty-source advice (T-552 c) + follower rungs keep rung 0's picture (T-553)
+
+- **T-552 (c): the log says which `-regulate` a bursty channel needs** (owner 2026-12-04: the burst buffer is per-channel
+  opt-in, a fixed delay accepted on that channel only; a default channel never keeps a grown delay). The input
+  regulator counts its stalls of 1.5 s or more per minute; when the last 10 minutes hold at least 3 and the worst is
+  longer than the hold (D < 1.2 x worst), it logs once a minute a WARNING
+  `[PTV-BURSTY] inN bursty source: S stalls >=1.5s in the last 10 min (worst Ws), longer than the hold (D d s) — set
+  -regulate Ns in the channel config (fixed delay +x s)` with N = 1.5 x the worst stall rounded to the second, capped at
+  12 s. Silent when N is not above the current D, and on an input whose PCR is untrusted. The v0.9 PTV_PREROLL_MS
+  advice of an unregulated single input now names `-regulate` too.
+- **T-553: follower rungs get 32 more frame-queue slots than rung 0** (`PTV_RF_SLACK`, single input with rung follow;
+  a mosaic is unchanged). Under the bank or a deep prime rung 0 waits for space in its queue while the followers drop
+  their oldest picture at the same capacity; with rung 0 at its cap the decoder handed each follower the next picture
+  before it had taken this tick's, and drop-oldest dropped the picture rung 0 was showing (cow-1 Western_Bound
+  2026-12-03, after a fast PID flip-back: rungs 1-5 repeated ~450 ticks a minute for 2 min). Same fix as 2.2.5-pre2.
+
 ## 2.3.0-pre1 — one program map, frame-sync video (T-551, re-acquire redesign v2)
 
 Opens 2.3 (owner 2026-12-03 "go with all P0 to P6"; plan = the shared Claude Doc "ptvencoder — re-acquire redesign v2:
