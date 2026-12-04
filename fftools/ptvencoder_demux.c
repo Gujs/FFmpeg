@@ -3073,20 +3073,18 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                                 av_log(NULL, AV_LOG_INFO, "[PTV-BURSTY] stalls in a cadence — a pattern: the bank stays and "
                                        "fills, retires after %llds of quiet\n", (long long)(g_cp.bank_decay_us / 1000000));
                             ptv_autobank_escalate(d, d->by_max_gap, bw);
-                        } else if (d->single && (int64_t)g_preroll_ms < (d->by_max_gap * 12 / 10) / 1000) {
-                            /* the deep-prime advice is a single input's (a mosaic slot: -regulate, T-438) */
+                        } else if (d->single && !ptv_regulate_on(d->est ? d->est->reg_k : -1) &&
+                                   (int64_t)g_preroll_ms < (d->by_max_gap * 12 / 10) / 1000) {
+                            /* 2.3 T-552: the advice names the one opt-in, -regulate (was the v0.9 deep prime
+                             * PTV_PREROLL_MS/PTV_VIDEOQ); a regulated input is advised by its regulator */
                             int64_t need_ms = (d->by_max_gap * 3 / 2) / 1000;   /* 1.5x worst gap */
-                            need_ms = ((need_ms + 999) / 1000) * 1000;
-                            if (need_ms > 30000) need_ms = 30000;
-                            int vq = (int)(need_ms / 1000 * g_cp.vid_pps) + 64; /* v0.9.18.4 M6: video pkt/s from out_fps */
+                            need_ms = FFMIN(((need_ms + 999) / 1000) * 1000, 12000);
                             av_log(NULL, AV_LOG_WARNING,
                                    "[PTV-BURSTY] video arrives in bursts: %d stalls >=1.5s in the last 60s "
-                                   "(worst %.1fs). The frame cushion cannot ride gaps this size — this looks "
-                                   "like HLS-segment delivery over SRT. Add to the channel environment and "
-                                   "restart: PTV_PREROLL_MS=\"%lld\",PTV_VIDEOQ=\"%d\" "
-                                   "(deep packet prime; adds ~%llds latency). See -log-legend.\n",
+                                   "(worst %.1fs) and the input is not regulated — set -regulate %llds in the "
+                                   "channel config (fixed delay %llds)\n",
                                    d->by_gap_cnt, d->by_max_gap / 1e6,
-                                   (long long)need_ms, vq, (long long)(need_ms / 1000));
+                                   (long long)(need_ms / 1000), (long long)(need_ms / 1000));
                         }
                     }
                     /* v0.9.14 decay: a long quiet spell retires the bank (latency then bleeds via
