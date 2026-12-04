@@ -21,8 +21,11 @@ Single input only; the mosaic was a frame synchronizer already and is unchanged.
   recomputed after D changes). Gone: the leap / max() placement, the rejoin map (T-077), the rejoin wait (T-472),
   VO_HOLD (T-076/T-345/T-503), the film/slower-source pop branch (the detector stays).
 - **Every stream reads the map at its own label:** transcoded sound at the graph door (label + D), the silence fill
-  (house output + h0, only while the track is silent), copied AC-3/MP2 and sparse copies stamped at read time (no
-  vwait, no resume park; the pre-anchor park and the T-378 corrupt-label drop stay), captions and SCTE-35 the same.
+  (house output + h0, only while the track is silent), copied AC-3/MP2 stamped at read time (no vwait, no resume park;
+  the pre-anchor park stays). Sparse copies (subtitles, teletext, SCTE-35) and captions stay on their picture: they wait
+  until the video shows their content (the T-100 record), because the frame sync moves D at the picture (a slip, a
+  resync) after their read — stamped at the read they went 0.7-1.4 s early under flapping / stalls and 120 ms early at a
+  both-stream step back (the first 2.3.0-pre1 gate: 8 keys).
   Gone: the record door (T-409), the post-rejoin buffer, the T-535 hold-start value. In a fill, ANY step back of the
   sound is trimmed at the door (was capped at 15 s: one stale frame 24.6 s behind passed, the fill replayed the span and
   the PID went dark 1.9 s — vt-cin50-s1/loss_500).

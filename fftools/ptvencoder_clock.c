@@ -2132,6 +2132,8 @@ void *output_thread(void *arg)
                             res = 0;            /* not a rounding: placed on the frame itself, as before */
                     }
                     ptv_vmap_push(su, ou, res);
+                    if (v->hold_da)              /* 2.3 v2: release the sparse copies this frame has caught up to (T-100) */
+                        ptv_copy_vwait(v->hold_da);
                 }
             }
             if (v->is_master) {        /* the house position (the timeline's D decision, the fills) */
