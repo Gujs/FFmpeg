@@ -1864,6 +1864,7 @@ extern int64_t g_max_delay_us;   /* 2.0.0 T-103: pinned output delay (us; 0 = of
 void ptv_vmap_push(int64_t src_us, int64_t out_us, int64_t res_us);
 int  ptv_vmap_lookup(int64_t c_us, int64_t *out_us, int64_t *gap_us);
 int  ptv_vmap_lookup_res(int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t *res_us);   /* 2.2.3 T-517 */
+int  ptv_vmap_newest(int64_t since_wc, int64_t *src_us, int64_t *out_us);   /* 2.0.0 T-335 */
 /* 2.3 v2: the program map (ptvencoder.c) — D(S), the program delay, whole house ticks, by content label (us, the
  * frame-pts domain). out(S) = (S - h0) + D(S) for every stream of input 0 (single input). */
 #define PTV_PMAP_N 64
@@ -1874,7 +1875,7 @@ int64_t ptv_pmap_us(int64_t label_us);         /* ... in us on the exact-rationa
 void    ptv_pmap_set(int64_t from_us, int64_t d_ticks, const char *why);
 int64_t ptv_pmap_t2us(int64_t ticks);
 int64_t ptv_pmap_us2t(int64_t us);             /* rounded toward zero */
-void ptv_copy_vwait(struct DemuxArgs *d);   /* the mosaic compositor: release the copies the slot's cell has shown */
+void ptv_copy_vwait(struct DemuxArgs *d);   /* the master (single input) / the mosaic compositor: release the copies the video has shown */
 extern _Atomic int64_t g_vdisp_skew_us;  /* 2.0.0 T-095: where the master put the last fresh frame vs its content index */
 extern _Atomic int64_t g_dup_out_us;     /* master: output time on ticks whose content did not advance (hold fills' clock) */
 extern int64_t g_rscorr_slew_fast;       /* pre29 adaptive corrector slew above 150ms |R|, µs/s
