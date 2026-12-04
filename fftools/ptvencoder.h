@@ -1309,6 +1309,9 @@ typedef struct AudioState {
      * an undecodable source phase (opt-in PTV_NBS_FILL=1). nbs_feeding marks frames audio_feed
      * receives FROM the fill itself (they must not consume the resume classification). */
     int              nbs_fill_active;                 /* fill phase open */
+    int              nbs_rel_pend;                    /* 2.3: single input, a real frame came: the fill is released when one passes the door */
+    int              hold_cls_seq0;                   /* 2.3: g_rj_cls_seq when this hold fill began (T-315 burst test) */
+    int              hold_drop_n;                     /* 2.3: frames not fed while the hold fill owns the track */
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
     /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that follow where the video is

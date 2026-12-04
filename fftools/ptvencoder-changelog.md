@@ -29,6 +29,14 @@ Single input only; the mosaic was a frame synchronizer already and is unchanged.
   Gone: the record door (T-409), the post-rejoin buffer, the T-535 hold-start value. In a fill, ANY step back of the
   sound is trimmed at the door (was capped at 15 s: one stale frame 24.6 s behind passed, the fill replayed the span and
   the PID went dark 1.9 s — vt-cin50-s1/loss_500).
+- **Second-gate fixes (cand4):** (1) a program event writes D at the label its new content goes out with (source label
+  + k_new; it was + (k_new - k_old), right only at a run's first event: an excursion's return wrote D +14767 s for every
+  label, the sound went out 4 h ahead and its PID stayed dark — vt/vt-ar01/vt-mirror sync_excursion, vt-tbsplice/loopcap_40);
+  (2) "far ahead" at an event is the clock's own bound (cushion + 2 s), one rule: at + 2 ticks the normal arrival lead
+  (1.02-1.3 s) moved D at most first events and pushed the sound behind the door (vt-ap-ownp/sync_vfirst_8: PID dark
+  2.8 s); (3) while the source holds (not back as a burst) the hold fill owns the track — real fragments and the track's
+  own silence fill are not fed (2.2's T-083/T-315 rule; std-info/sync_loss_500: PID dark 3.3-4.3 s); the silence fill is
+  released when the returning sound passes the door, not when it arrives.
 - **Switches removed:** PTV_TL_NO_VMDOOR, PTV_NO_VO_HOLD, PTV_NO_REJOIN_MAP, PTV_NO_RJ_PRIME, PTV_NO_AVLOCK (gone with
   their code); PTV_NO_HS_GAPKEEP, PTV_NO_VGAPFILL, PTV_NO_VGAP_SRC, PTV_NO_DECIMATE (the feature stays always on). There
   is no switch back to the old clock: the rollback is 2.2.5-pre1 / 2.2.4.

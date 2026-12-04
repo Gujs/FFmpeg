@@ -713,7 +713,12 @@ static void tl_pmap_decide(DemuxArgs *d, PtvTimeline *t, int64_t s_new, int64_t 
     c    = s_new - *d->h0;
     dold = ptv_pmap_ticks(AV_NOPTS_VALUE);      /* the delay on air now (a label stepped back finds an older segment) */
     L    = c + ptv_pmap_t2us(dold) - (F + tk);
-    if (L >= 0 && L <= FFMAX(P, bk) + 2 * tk)
+    /* "far ahead" is the clock's own bound (its resync: picture far ahead of the house), ONE rule: the cushion it keeps
+     * (base, bank, the current tier) + 2 s. At + 2 ticks the normal arrival lead (cushion + 50-200 ms of pipeline:
+     * 123 of the 185 "ahead" writes of the 2.3.0-pre1 gate at 1.02-1.3 s) moved D by -0.1..-0.25 s at most first events,
+     * the sound stepped back at the door and the slips walked D up again (vt-ap-ownp/sync_vfirst_8: 3.5 s of sound
+     * trimmed, the audio PID dark 2.8 s) */
+    if (L >= 0 && L <= FFMAX(FFMAX(P, bk), (int64_t)g_curt.cur_sp * tk) + 2000000)
         return;
     if (L < 0)                                  /* late: the delay grows by its lateness, the picture on the next tick */
         dn = dold + ptv_pmap_us2t(-L + tk - 1);
@@ -1128,7 +1133,11 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         for (si = 0; si < t->nheld; si++)
             if (t->held[si].si == vs && t->held[si].path == 1 && t->held[si].wc < wa)
                 wa = t->held[si].wc;
-        tl_pmap_decide(d, t, vb + (k_new - k_old), nw - wa, cls);   /* the label the new content goes out with */
+        /* the label the new content goes out with: vb is a source label (s_us = pts - k), so + k_new — not
+         * + (k_new - k_old), which is right only while k_old = 0: a second event (an excursion's return, a loop splice,
+         * a step back and back) wrote D at a label k_old too low, behind every segment (sync_excursion: D +14767 s
+         * for every label, the sound 4 h in the future, its PID dark for good) */
+        tl_pmap_decide(d, t, vb + k_new, nw - wa, cls);
     }
     if (prog_event) {
         atomic_store_explicit(&t->prog_wc, nw, memory_order_relaxed);
