@@ -6548,7 +6548,11 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         av_thread_message_queue_set_free_func(audio_q[k], free_pkt_msg);
     }
     for (r = 0; r < n_rung; r++) {
-        if ((ret = av_thread_message_queue_alloc(&rung[r].frame_q, g_cp.frameq_cap, sizeof(AVFrame *))) < 0) goto end;
+        /* T-553: a follower rung (single input, rung follow) gets PTV_RF_SLACK more room than rung 0 — it takes each
+         * picture after rung 0 did, so at rung 0's cap it must still hold the one rung 0 shows */
+        if ((ret = av_thread_message_queue_alloc(&rung[r].frame_q, g_cp.frameq_cap +
+                                                 (r > 0 && g_rung_follow && !multiview ? PTV_RF_SLACK : 0),
+                                                 sizeof(AVFrame *))) < 0) goto end;
         av_thread_message_queue_set_free_func(rung[r].frame_q, free_frame_msg);
         if ((ret = av_thread_message_queue_alloc(&rung[r].mux_q, PTV_QDEPTH, sizeof(AVPacket *))) < 0) goto end;
         av_thread_message_queue_set_free_func(rung[r].mux_q, free_pkt_msg);
