@@ -774,16 +774,10 @@ typedef struct CcTap {
  * owns the (N-input) graph and the frame_q fan. */
 /* 2.0.0-pre9.2 (T-080 B): a single packet with a corrupt PES timestamp (PES headers carry no CRC — one bit error
  * upstream) must not move a stream's timeline. Per stream, the demux remembers enough to tell a one-packet outlier from
- * a real step: the packet before last, the normal step, and a just-absorbed backward step it can still undo. */
+ * a real step: the packet before last and the normal step. */
 typedef struct PtvTsOutlier {
     int64_t last2;          /* raw ts of the packet before wrap_last (AV_NOPTS_VALUE = none) */
     int64_t nom;            /* EMA of this stream's normal forward step (stream tb; 0 = unknown) */
-    int64_t pend_last;      /* a backward step was absorbed: the raw ts before it (AV_NOPTS_VALUE = none) */
-    int64_t pend_dw;        /* ... what it added to wrap_off */
-    int64_t pend_dprog;     /* ... and to prog_off (video) */
-    int     pend_n;         /* ... packets since it (2.0.1 T-329: the outlier's PES may carry several frames) */
-    int64_t fx_base;        /* 2.0.0 T-088: raw ts before a flowed forward excursion (one corrupt PES = several packets) */
-    int     fx_n;           /* ... packets since it (the excursion packet = 1); 0 = none / expired */
     int64_t wrap_dw;        /* 2.0.1 T-320: the wrap step the LAST packet took (0 = none) — undone if it was an outlier */
     int64_t dmg_wc;         /* 2.0.2 T-402: wall time (us) a corrupt packet of this stream was last discarded (0 = never) */
 } PtvTsOutlier;
@@ -1512,11 +1506,6 @@ typedef struct DemuxArgs {
     int64_t               v_last_arr_us;    /* 2.0.0-pre6: last video packet (wall us) */
     int64_t               v_flow_since_us;  /* 2.0.0-pre6: start of the current gap-free (<1 s) video arrival run */
     int64_t               glue_refuse_cnt;            /* §2.3 F2 refuse ledger (per input) */
-    /* 1.0.1-pre16 #47-A: per-stream snapshot of d->vpkt at this stream's last packet — at a
-     * gap verdict, (d->vpkt − gap_vsnap[stream]) = video packets that arrived DURING the gap.
-     * The R1 freshness guard measured video's AGE at verdict time, which cannot distinguish
-     * "video flowed through the gap" from "video resumed 2ms earlier" (TWN incident). */
-    int64_t              *gap_vsnap;
     /* 1.0.1-pre16 #47-C: last KNOWN jump per media type (0=video 1=audio): magnitude + wall.
      * Stamped at LAYERA jump detects and audio GAP verdicts; consulted before a PARTIAL flush
      * releases one-sided (the sibling's matching jump = evidence the event is two-legged). */
@@ -1546,14 +1535,7 @@ typedef struct DemuxArgs {
     int64_t              *wrap_last;      /* per input stream: last RAW ts seen (wrap detection) */
     int64_t              *wrap_wall_last; /* per input stream: wall-clock (us) of this stream's last packet — gap-vs-splice discriminator */
     PtvTsOutlier         *ts_outl;        /* 2.0.0-pre9.2: per input stream one-packet timestamp outlier state */
-    /* 1.0.1-pre24 #63 wall-evidence (g_wallev): per-stream delivery-cadence EMA (µs between
-     * good dense packets, quiet gaps only) + the CURRENT packet's pre-update wall gap —
-     * demux_unwrap updates wrap_wall_last before the LAYERA loop runs, so jump detection
-     * needs the gap preserved separately. W = clamp(pkt_wall_gap − cadence, 0, J). */
-    int64_t              *wall_cad_us;
-    int64_t              *pkt_wall_gap_us;
     int64_t               wallev_fb_log_us; /* fallback (bank/bursty) advisory rate limit */
-    int64_t               any_wall_last, any_stall_wc; /* 2.0.0 T-345: last packet of the input; end of its last >= 700 ms pause */
     int64_t              *edit_us;        /* 1.0.1-pre9 sensor: per-stream label-EDIT ledger (µs) — the
                                            * non-wrap share of wrap_off (splice absorbs, LAYERA persists,
                                            * retro-corrections); demux thread only, published via g_rsx */
@@ -1578,8 +1560,7 @@ typedef struct DemuxArgs {
     int64_t               reopen_cnt;     /* successful reopens (log) */
     int                   nb_streams_cap;  /* 2.2: the per-stream arrays' room (open count + PTV_STREAM_SLACK) */
     int                   nb_streams_open; /* 1.2.2 T-064: stream count the per-stream arrays
-                                            * (wrap_*, edit_us, gap_vsnap, wall_cad_us, pkt_wall_gap_us,
-                                            * disc) were sized for at open */
+                                            * (wrap_*, edit_us, ts_outl) were sized for at open */
     int                   late_stream_max; /* 1.2.2 T-064: highest late-born stream index logged */
     int64_t               short_wc;        /* 2.1 T-424: a reopen first came back with fewer streams (wall), 0 = no */
     enum AVCodecID        vcodec;          /* 2.2 T-428: the codec the video decoder runs (a PMT change swaps it) */
@@ -1645,8 +1626,6 @@ typedef struct DemuxArgs {
     int64_t               dbg_door_wc;      /* T-316 diag: [PTV-DOORDBG] rate limit */
     int                   dbg_door_st;      /* 2.0.0: [PTV-DOORDBG] last printed state (door/active/hold/fresh) */
     int64_t               src_gap_pending;  /* 2.0.0-pre4: a hold's arrival gap awaiting its rejoin class */
-    int64_t              *tail_gap_us;      /* 2.0.0-pre4c: per stream, wall gap of the last packet if it was a gapped PES tail */
-    int64_t              *tail_wc_us;       /* 2.0.0 T-089: per stream, wall time that carry was taken (bounds a multi-packet tail) */
     int                   src_gap_class;    /* 2.0.0-pre4: class known before the gap was counted: 1 BURST, 2 other */
     PtvTimeline          *tl;             /* 2.1 T-409: the program timeline */
     int64_t               video_fwd_us;   /* wall-clock (us) of the last VIDEO forward-discontinuity crossing (whole-program-splice indicator) */
@@ -1655,8 +1634,6 @@ typedef struct DemuxArgs {
                                            * which don't self-rebase — keeps them aligned to video across an ad-break
                                            * PTS jump instead of orphaned/vanishing. V/A keep per-stream self-rebase.
                                            * §5.A.2 (g_progoff_av): dense V/A self-rebase by the SHARED first-crosser amount. */
-    int64_t               splice_adj;       /* §5.A.2: the first-crosser's discontinuity adj for the current splice */
-    int64_t               splice_adj_us;    /* §5.A.2: wall-clock when splice_adj was set (debounce; 0 = never) */
     int                   drop_until_kf;  /* P2 2b: armed on a video discontinuity → drop video until the next IDR */
     int64_t               kf_arm_us;      /* P2 2b: wall time the drop was armed (first-arm-only escape deadline) */
     int64_t               kf_arm_vdrop;   /* DIAG: vdrop count when DUKF armed (→ per-event drop count at resume) */
@@ -1761,11 +1738,6 @@ typedef struct Input {
     int64_t              *wrap_wall_last;    /* per stream: wall-clock (us) of last packet (gap-vs-splice discriminator) */
     PtvTsOutlier         *ts_outl;           /* 2.0.0-pre9.2: per stream one-packet timestamp outlier state */
     int64_t              *edit_us;           /* pre9 sensor: per-stream label-edit ledger storage (µs) */
-    int64_t              *gap_vsnap;         /* 1.0.1-pre16 #47-A: per-stream d->vpkt snapshot storage */
-    int64_t              *wall_cad_us;       /* 1.0.1-pre24 #63: per-stream delivery-cadence EMA storage */
-    int64_t              *pkt_wall_gap_us;   /* 1.0.1-pre24 #63: per-stream current-pkt wall-gap storage */
-    int64_t              *tail_gap_us;       /* 2.0.0-pre4c: per-stream PES-tail wall-gap carry */
-    int64_t              *tail_wc_us;        /* 2.0.0 T-089: per-stream carry wall time */
     _Atomic int           vq_shed_req;       /* 1.0.1-pre8 (a): per-input head-GOP shed request */
     /* 1.0.1-pre16 per-input published telemetry (the globals g_shed_wall/g_shed_cnt and
      * g_gov_* stay stamped as the any-input aggregate / input-0 single-input alias; these
@@ -1854,7 +1826,6 @@ extern int64_t g_novideo_exit_us;        /* 1.0.1-pre23 startup sanity: packets 
                                           * decoded for this long since start → FATAL exit
                                           * (PTV_NOVIDEO_EXIT_S, default 300s; 0 disables) */
 extern int     g_dmgstat;   /* 2.0.2 T-402: no step / cadence statistics across corrupt-discarded packets (PTV_NO_DMGSTAT=1 off) */
-extern int     g_pestail;   /* 2.0.0-pre4c: PES-tail wall-gap carry for video wall evidence (PTV_NO_PESTAIL=1 off) */
 extern int     g_rlcheck;   /* 2.0.1 T-087: content check of a backward audio erase (PTV_NO_RLCHECK=1 off) */
 extern int     g_synchk;    /* 2.2.1 T-480: the post-event sync check, observe only (PTV_NO_SYNCCHK=1 off) */
 extern int     g_rs_cal;      /* 2.2.1 T-488: the averaged sensor calibrated at the sync check's verdicts */

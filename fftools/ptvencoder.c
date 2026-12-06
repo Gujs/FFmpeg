@@ -89,7 +89,6 @@ int64_t g_novideo_exit_us = 300LL * 1000000; /* 1.0.1-pre23 startup sanity rider
                                            * wedged forever-startup — the probe-OK-never-decodes silent state, #60 arm D).
                                            * PTV_NOVIDEO_EXIT_S overrides; 0 disables. */
 int     g_dmgstat = 1;             /* 2.0.2 T-402: see ptvencoder_demux.c (demux_unwrap statistics) */
-int     g_pestail = 1;             /* 2.0.0-pre4c: see ptvencoder_demux.c (PES-TAIL carry) */
 int     g_rlcheck = 1;             /* 2.0.1 T-087: content check of a backward audio erase (PTV_NO_RLCHECK=1 off) */
 int     g_rlundo = 1;              /* 2.0.2 T-395: a silent no-verdict audio erase is undone (PTV_NO_RLUNDO=1 off) */
 int     g_synchk = 1;              /* 2.2.1 T-480: the post-event sync check, observe only (PTV_NO_SYNCCHK=1 off) */
@@ -5825,17 +5824,12 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         inputs[k].wrap_last = av_malloc_array(ncap, sizeof(*inputs[k].wrap_last));
         inputs[k].wrap_wall_last = av_calloc(ncap, sizeof(*inputs[k].wrap_wall_last)); /* 0 = no prev packet yet */
         inputs[k].edit_us   = av_calloc(ncap, sizeof(*inputs[k].edit_us));   /* pre9 sensor label-edit ledger */
-        inputs[k].gap_vsnap = av_calloc(ncap, sizeof(*inputs[k].gap_vsnap)); /* pre16 #47-A: vpkt snapshots */
-        inputs[k].wall_cad_us     = av_calloc(ncap, sizeof(*inputs[k].wall_cad_us));     /* pre24 #63: cadence EMA */
-        inputs[k].pkt_wall_gap_us = av_calloc(ncap, sizeof(*inputs[k].pkt_wall_gap_us)); /* pre24 #63: current-pkt gap */
-        inputs[k].tail_gap_us     = av_calloc(ncap, sizeof(*inputs[k].tail_gap_us));     /* 2.0.0-pre4c: PES-tail carry */
-        inputs[k].tail_wc_us      = av_calloc(ncap, sizeof(*inputs[k].tail_wc_us));      /* 2.0.0 T-089 */
         inputs[k].ts_outl         = av_calloc(ncap, sizeof(*inputs[k].ts_outl));         /* 2.0.0-pre9.2 (T-080 B) */
-        if (!inputs[k].wrap_off || !inputs[k].wrap_last || !inputs[k].wrap_wall_last || !inputs[k].edit_us || !inputs[k].gap_vsnap ||
-            !inputs[k].wall_cad_us || !inputs[k].pkt_wall_gap_us || !inputs[k].tail_gap_us || !inputs[k].tail_wc_us || !inputs[k].ts_outl) { ret = AVERROR(ENOMEM); goto end; }
+        if (!inputs[k].wrap_off || !inputs[k].wrap_last || !inputs[k].wrap_wall_last || !inputs[k].edit_us ||
+            !inputs[k].ts_outl) { ret = AVERROR(ENOMEM); goto end; }
         for (si = 0; si < ncap; si++) {
             inputs[k].wrap_last[si] = AV_NOPTS_VALUE;
-            inputs[k].ts_outl[si].last2 = inputs[k].ts_outl[si].pend_last = AV_NOPTS_VALUE;
+            inputs[k].ts_outl[si].last2 = AV_NOPTS_VALUE;
         }
         inputs[k].da.nb_streams_open = inputs[k].ifmt->nb_streams;   /* 1.2.2 T-064: the streams at open */
         inputs[k].da.nb_streams_cap  = ncap;                         /* 2.2: the arrays' room (adoption) */
@@ -6780,11 +6774,6 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         d->wrap_wall_last = inputs[kk].wrap_wall_last; d->video_fwd_us = 0;
         d->ts_outl = inputs[kk].ts_outl;                /* 2.0.0-pre9.2 (T-080 B) */
         d->edit_us = inputs[kk].edit_us;                /* pre9 sensor: per-stream label-edit ledger */
-        d->gap_vsnap = inputs[kk].gap_vsnap;            /* pre16 #47-A: per-stream vpkt snapshots */
-        d->wall_cad_us     = inputs[kk].wall_cad_us;     /* pre24 #63: delivery-cadence EMA */
-        d->pkt_wall_gap_us = inputs[kk].pkt_wall_gap_us; /* pre24 #63: current-pkt wall gap */
-        d->tail_gap_us     = inputs[kk].tail_gap_us;     /* 2.0.0-pre4c: PES-tail carry */
-        d->tail_wc_us      = inputs[kk].tail_wc_us;      /* 2.0.0 T-089 */
         d->rsync_slot = kk;                             /* pre16: EVERY input publishes its ledgers to g_rsx,
                                                          * video keyed by this slot (was single-input-only) */
         d->shed_wall = &inputs[kk].shed_wall;           /* pre16: per-input self-shed stamp */
@@ -7015,11 +7004,6 @@ end:
         av_freep(&inputs[k].wrap_wall_last);
         av_freep(&inputs[k].ts_outl);
         av_freep(&inputs[k].edit_us);
-        av_freep(&inputs[k].gap_vsnap);
-        av_freep(&inputs[k].wall_cad_us);       /* pre24 #63 */
-        av_freep(&inputs[k].pkt_wall_gap_us);   /* pre24 #63 */
-        av_freep(&inputs[k].tail_gap_us);       /* 2.0.0-pre4c */
-        av_freep(&inputs[k].tail_wc_us);        /* 2.0.0 T-089 */
         av_dict_free(&inputs[k].da.reopen_opts);   /* pre17 R1 */
         if (inputs[k].ifmt) avformat_close_input(&inputs[k].ifmt);
         pthread_mutex_destroy(&inputs[k].h0_lock);
@@ -7638,7 +7622,6 @@ int main(int argc, char **argv)
     { const char *s = getenv("PTV_CONV_CAP_S");  if (s && atoi(s) > 0) g_conv_cap_us  = (int64_t)atoi(s) * 1000000; }
     { const char *s = getenv("PTV_SEAM_PARK_S"); if (s && atoi(s) > 0) g_seam_park_us = (int64_t)atoi(s) * 1000000; }  /* TEST ONLY (G4) */
     if (getenv("PTV_NO_DMGSTAT")) g_dmgstat = 0;   /* 2.0.2 T-402: learn steps / cadence across corrupt discards (old) */
-    if (getenv("PTV_NO_PESTAIL")) g_pestail = 0;   /* 2.0.0-pre4c: PES-tail carry off */
     if (getenv("PTV_NO_RLCHECK")) g_rlcheck = 0;   /* 2.0.1 T-087: relabel content check off */
     if (getenv("PTV_NO_RLUNDO")) g_rlundo = 0;     /* 2.0.2 T-395: keep a silent no-verdict audio erase (2.0.1 behaviour) */
     if (getenv("PTV_RSCAL")) g_rs_cal = 1;             /* 2.2.3-pre5 T-534: the T-488 calibration back on (A/B only) */
