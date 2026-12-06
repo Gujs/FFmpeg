@@ -1210,6 +1210,23 @@ static void rung_follow_loop(VideoCtx *v)
             log_wc = av_gettime_relative();
         }
 
+        /* 2.3 T-558: the master holds a picture out of its queue (parked until due): take ours out of the queue too,
+         * dropping the older ones the master already passed, so a full queue cannot drop it before its tick */
+        if (r.park >= 0 && (!have || r.park > cur_seq) && (!nextf || (next_seq >= 0 && next_seq < r.park))) {
+            for (;;) {
+                if (nextf) {
+                    if (next_seq < 0 || next_seq >= r.park)
+                        break;                      /* the parked one (or newer, or no serial): keep it */
+                    av_frame_free(&nextf);
+                }
+                if (av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK) < 0)
+                    break;
+                nextf    = f;
+                next_seq = rf_frame_seq(f);
+                next_us  = f->pts != AV_NOPTS_VALUE ? av_rescale_q(f->pts, v->out_tb, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
+            }
+        }
+
         /* the picture of this tick: already held, or taken from the queue. Older pictures are ones the master passed
          * over (surplus of a faster source, or shown on ticks this rung skipped); a newer one waits for its tick */
         if (!have || rf_cmp(cur_seq, cur_us, &r)) {
@@ -2254,6 +2271,7 @@ void *output_thread(void *arg)
                 rr.kind   = emit == held ? 0 : emit == hpic ? 1 : 2;
                 rr.fresh  = fresh;
                 rr.pd     = cadence_hold;
+                rr.park   = nextf ? rf_frame_seq(nextf) : -1;   /* 2.3 T-558 */
                 rf_publish(v->rf, &rr, 0);
             }
             ret = encode_push(v->mux_q, v->venc, v->ost, emit, v->gate);   /* §7.5a: publish video front + release caught-up audio/copy */
