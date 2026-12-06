@@ -5,6 +5,34 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.5 — release: 2.2.5-pre2 unchanged, version only
+
+**Same code as 2.2.5-pre2** (adaptive-2.2 60f99a8a87); only `PTVENCODER_VERSION` changes. 2.2.5 = 2.2.4 + T-547 / T-542
+(2.2.5-pre1: a return after a loss is one program event; the fill follows the output clock) + T-553 (2.2.5-pre2: follower
+rungs keep the picture rung 0 shows). Released by the written criteria (owner 2026-11-20), not by sign-off:
+- **Soak of pre2** (2026-12-04 ~19:35 CET -> 2026-12-06 12:11 CET, ~40.5 h incl. two US nights) on the soak tier live-transcoder (8)
+  + tmtg-cow-transcoder-1 (64) + tmtg-cow-transcoder-2 (29) = 101 channels, plus perception-glo-transcoder-8 (23 glo mirrors,
+  from 2026-12-06 08:43 GMT): every channel on its first start, 0 cores, 0 restarts, 0 fatal, 0 unclean, 0 `[PTV-RUNG]`
+  (2.2.5-pre1: 10 in 30 h = T-553), 0 sync-check desync verdicts; 5502 sync-check verdicts in sync. 1.87 M lip-sync
+  readings, 202 beyond +-25 ms on 20 channels, all but the two runs below single 10 s readings at a source event (corrupt
+  pictures or sound, source audio label steps, stalls, losses).
+- **10 `[PTV-SYNCCHK] STEPPED`, all the corrector doing its job:** cow-1 Law&Crime 2026-12-05 18:41 local, a real source
+  audio step back (-149/-170 ms, "the audio REPEATS") after a 12 s video loss: stepped -170 ms 4.1 s after the event, in sync
+  3 s later (the cor-1 control on the same feed stayed -172 ms). glo-8 AlrightTV x9: the T-544 pattern (relabel -1.5 s, the
+  repair undone in legs) — each leg stepped within ~3-6 s (2.2.4 in production: off for 5 + 21 min).
+- **One long run:** cow-2 MV_2x2_TruBlue slot in1 (the same Law&Crime feed) read -170 ms for ~10 min after that step; the
+  cor-2 control (2.2.0) read -156..-163 for 13 min on the same event — no worse than before; a mosaic slot has no quick
+  correction yet (T-561, 2.3).
+- **One `[PTV-FRAMEQ]` episode:** the same mosaic, 2026-12-05 15:17:25 CST, 30 pictures over 1.0 s while slot in1's source
+  flapped (corrupt, no signal, a 6 s audio hole, a +1 s label step); the cor-2 control (2.2.0) logged the identical episode
+  in the same second.
+- **One `[PTV-SELFHEAL]`:** glo-8 Unique_TV 2026-12-06 11:00:44 — a bursty, regulated source running ~-1.4 % that clock
+  follow had locked at +1.6 % for 4 min drained the frame queue; one re-prime, ~13 repeated pictures, lip sync 0 throughout.
+  Production shows the same on every build: in 2.5 days 61 SELFHEALs during a clock lock on 7 glo channels running
+  pre-2.2, 2.2.0, 2.2.2 and 2.2.4, incl. glo-1 Unique_TV on 2.2.0 at +1.7 % (T-562).
+- **Gates:** 2.2.5-pre1 full gate 0 regressions vs 2.2.4; 2.2.5-pre2 ladder subset 23/23 PASS (owner's choice for a queue-size
+  change).
+
 ## 2.2.5-pre2 — 2.2.5-pre1 + follower rungs keep the picture rung 0 shows (T-553)
 
 - **T-553: follower rungs get 32 more frame-queue slots than rung 0** (`PTV_RF_SLACK`). A follower takes each picture after
