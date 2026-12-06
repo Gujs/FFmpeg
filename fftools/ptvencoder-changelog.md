@@ -5,7 +5,7 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
-## 2.3.0-pre2 — 2.3.0-pre1 + bursty-source advice (T-552 c) + follower rungs keep rung 0's picture (T-553)
+## 2.3.0-pre2 — 2.3.0-pre1 + bursty-source advice (T-552 c) + follower rungs keep rung 0's picture (T-553, T-558)
 
 - **T-552 (c): the log says which `-regulate` a bursty channel needs** (owner 2026-12-04: the burst buffer is per-channel
   opt-in, a fixed delay accepted on that channel only; a default channel never keeps a grown delay). The input
@@ -20,6 +20,12 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   their oldest picture at the same capacity; with rung 0 at its cap the decoder handed each follower the next picture
   before it had taken this tick's, and drop-oldest dropped the picture rung 0 was showing (cow-1 Western_Bound
   2026-12-03, after a fast PID flip-back: rungs 1-5 repeated ~450 ticks a minute for 2 min). Same fix as 2.2.5-pre2.
+- **T-558: a follower takes the picture rung 0 parks out of its queue.** Rung 0 can hold its next picture out of its frame
+  queue (behind a content gap / the pulldown lookahead) while its own queue keeps dropping its oldest; in a follower's
+  queue that picture was the oldest, so when a queue's worth of newer pictures arrived during one park the follower dropped
+  it and repeated its last picture until rung 0 moved on (`[PTV-RUNG] rung N: ... without rung 0's picture`; 30 ticks at
+  3.3x over-delivery, 106 with `PTV_FRAMEQ=64`). The record rung 0 publishes per tick now names the parked serial and a
+  follower pulls its copy out of its queue too, dropping the older pictures rung 0 already passed. Same fix as 2.2.5-pre3.
 
 ## 2.3.0-pre1 — one program map, frame-sync video (T-551, re-acquire redesign v2)
 
