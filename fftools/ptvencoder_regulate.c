@@ -311,6 +311,11 @@ static void fe_feed(Regulator *r, int64_t dus, int64_t now)
     }
 }
 
+int ptv_regulated(int k)
+{
+    return k >= 0 && k < PTV_MAX_INPUT && regs[k];   /* set before transcode() starts, freed after it returns */
+}
+
 int ptv_regulate_rate(int k, int64_t *ppm, int64_t *se)
 {
     Regulator *r = k >= 0 && k < PTV_MAX_INPUT ? regs[k] : NULL;
