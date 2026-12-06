@@ -5,6 +5,24 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.6-pre1 — a regulated input follows only its PCR clock measure (T-562); the log says which -regulate a bursty channel needs (T-552 c)
+
+- **T-562 (glo-8 AFC-ANG-ONEPA-Unique_TV, 2026-12-06 11:00):** a realtime source (PCR +2 ppm vs the wall over an hour)
+  delivered in bursts — 15 stalls of 1.5-4.8 s a minute — had its PCR clock measure refused (the regulator's 2 s bins
+  cannot see through a 4.8 s stall: fit RMS too high), so clock follow fell back to the coarse estimate from video
+  ARRIVAL, which reads such bursts high: locked +16 063 ppm, output ~1.6 % fast for 4 min, the hold and frame queue
+  drained, a false `[PTV-SELFHEAL]` and ~13 repeated pictures. Production: 61 SELFHEALs during a clock lock on 7 glo
+  channels in 2.5 days, every build since 2.2.1. A regression: 0.9.15.3 had barred the video estimate on bursty channels
+  (keyed on "bank armed"); 2.2.0's regulator replaced the bank, and T-471 (2.2.1) kept the video estimate for a regulated
+  input without a PCR measure. Now a regulated input follows ONLY the regulator's PCR measure; no measure = no follow
+  (the servo's +-0.6 % and WUCR carry a sub-5000 ppm offset, as before). Unregulated inputs and mosaics unchanged. Key
+  `t562key.sh` (the captured source replayed on its recorded arrival times, `-regulate 8`): 2.2.5 FAIL 3/3 (lock
+  +19 492 ppm, SELFHEAL, 17-48 repeated pictures) -> PASS (no lock, 0 SELFHEAL, 0 repeats, lip sync 0 ms).
+- **T-552 (c), backport from 2.3.0-pre2 (owner decision 2026-12-06):** once a minute, when the last 10 minutes hold at
+  least 3 input stalls of >= 1.5 s and the worst is longer than the hold, a WARNING `[PTV-BURSTY] inN bursty source: …
+  set -regulate Ns in the channel config (fixed delay +x s)`. Log only; the demuxer's old PTV_PREROLL_MS/PTV_VIDEOQ advice
+  for an unregulated input names `-regulate` too.
+
 ## 2.2.5 — release: 2.2.5-pre2 unchanged, version only
 
 **Same code as 2.2.5-pre2** (adaptive-2.2 60f99a8a87); only `PTVENCODER_VERSION` changes. 2.2.5 = 2.2.4 + T-547 / T-542

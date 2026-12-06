@@ -89,6 +89,8 @@
 #define REG_FE_NB    30                             /* T-471: bins in the fit (60 s) */
 #define REG_FE_MIN   8                              /* T-471: bins before the measure is used (16 s) */
 #define REG_FE_RMS   40000                          /* T-471: the fit's largest residual RMS (us) to be a measure */
+#define REG_ADV_WIN  10                             /* 2.3 T-552: the -regulate advice reads the last 10 one-minute windows */
+#define REG_ADV_CAP  12000000                       /* T-552: the largest D it advises (us) = the bank ceiling's default */
 
 typedef struct RegItem {
     int64_t due;
@@ -117,6 +119,8 @@ typedef struct Regulator {
     /* 2.2 T-436: [PTV-BURSTY] at the socket (reader thread only) — the demuxer reads the paced loopback and sees none */
     int64_t         by_last, by_win, by_max, held_min, held_max;
     int             by_cnt;
+    int64_t         adv_max[REG_ADV_WIN];           /* T-552: each window's worst stall, a ring */
+    int             adv_cnt[REG_ADV_WIN], adv_i, adv_n;
     /* 2.2 T-439: the drift servo + the late-packet report (reader thread only) */
     int64_t         sv_win, sv_max, sv_rho, sv_frac;
     int64_t         lt_win, lt_worst;
@@ -145,6 +149,34 @@ static int reg_interrupt(void *opaque)
 {
     (void)opaque;
     return atomic_load_explicit(&reg_stop, memory_order_relaxed);
+}
+
+/* 2.3 T-552 (owner 2026-12-04): the burst buffer is per channel opt-in, like a pre-buffer — the log says when a channel
+ * needs it, every minute while it does. A pattern = >= 3 stalls of >= 1.5 s in the last 10 minutes (one source dropout is
+ * no pattern); advised D = 1.5 x the worst of them, to the nearest second, capped; said while D < 1.2 x the worst (the gap between
+ * the two keeps the line from coming back once the advice is taken). An input whose PCR is no clock is not paced by any
+ * D — its own line says so. Called at each window close. */
+static void reg_advise(Regulator *r)
+{
+    int64_t w = 0, need;
+    int i, n = 0;
+    r->adv_cnt[r->adv_i] = r->by_cnt;
+    r->adv_max[r->adv_i] = r->by_max;
+    r->adv_i = (r->adv_i + 1) % REG_ADV_WIN;
+    r->adv_n = FFMIN(r->adv_n + 1, REG_ADV_WIN);
+    for (i = 0; i < REG_ADV_WIN; i++) {
+        n += r->adv_cnt[i];
+        w  = FFMAX(w, r->adv_max[i]);
+    }
+    if (r->untrusted || n < 3 || r->delay * 5 >= w * 6)
+        return;
+    need = FFMIN((w * 3 / 2 + 500000) / 1000000 * 1000000, REG_ADV_CAP);   /* nearest second: 1.5 x is the margin */
+    if (need <= r->delay)                           /* the cap reached: D already holds the most it advises */
+        return;
+    av_log(NULL, AV_LOG_WARNING, "[PTV-BURSTY] in%d bursty source: %d stalls >=1.5s in the last %d min (worst %.1fs), "
+           "longer than the hold (D %.1f s) — set -regulate %llds in the channel config (fixed delay +%.1f s)%s\n",
+           r->k, n, r->adv_n, w / 1e6, r->delay / 1e6, (long long)(need / 1000000), (need - r->delay) / 1e6,
+           need == REG_ADV_CAP && w * 3 / 2 > REG_ADV_CAP ? "; the worst stall is longer than this can hide" : "");
 }
 
 /* 2.2 T-436: the arrival-stall report of an unregulated input ([PTV-BURSTY], ptvencoder_demux.c), measured where the
@@ -177,6 +209,7 @@ static void reg_bursty(Regulator *r, int64_t now)
                    "regulated: %.1f to %.1f s held (D %.1f s)%s\n", r->k, r->by_cnt, r->by_cnt == 1 ? "" : "s",
                    r->by_max / 1e6, FFMAX(r->held_min, 0) / 1e6, FFMAX(r->held_max, 0) / 1e6, r->delay / 1e6,
                    r->held_min < 0 ? ", the hold ran dry in the stall" : "");   /* T-486: was "-9.5-0.5 s held" */
+        reg_advise(r);                              /* T-552: every window, quiet ones too (the ring ages) */
         r->by_win = now;
         r->by_cnt = 0;
         r->by_max = 0;
@@ -276,6 +309,11 @@ static void fe_feed(Regulator *r, int64_t dus, int64_t now)
         r->sv_rho = getenv("PTV_TEST_REG_NOSERVO") ? 0 :
                     av_clip64(r->sv_p - (r->fe_ok ? r->fe_ppm : 0), -REG_SV_MAX, REG_SV_MAX);
     }
+}
+
+int ptv_regulated(int k)
+{
+    return k >= 0 && k < PTV_MAX_INPUT && regs[k];   /* set before transcode() starts, freed after it returns */
 }
 
 int ptv_regulate_rate(int k, int64_t *ppm, int64_t *se)
@@ -705,6 +743,11 @@ fail:
     av_free(r->ring);
     av_free(r);
     return NULL;
+}
+
+int ptv_regulate_on(int k)
+{
+    return k >= 0 && k < PTV_MAX_INPUT && regs[k];
 }
 
 int ptv_regulate_unregulated(void)
