@@ -25,7 +25,8 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   queue that picture was the oldest, so when a queue's worth of newer pictures arrived during one park the follower dropped
   it and repeated its last picture until rung 0 moved on (`[PTV-RUNG] rung N: ... without rung 0's picture`; 30 ticks at
   3.3x over-delivery, 106 with `PTV_FRAMEQ=64`). The record rung 0 publishes per tick now names the parked serial and a
-  follower pulls its copy out of its queue too, dropping the older pictures rung 0 already passed. Same fix as 2.2.5-pre3.
+  follower pulls its copy out of its queue too, dropping the older pictures rung 0 already passed. 2.2 has the same
+  follower code but its queues never filled on this key (rung 0 stays at cap − 8), so 2.2.5 does not carry it.
 
 ## 2.3.0-pre1 — one program map, frame-sync video (T-551, re-acquire redesign v2)
 
