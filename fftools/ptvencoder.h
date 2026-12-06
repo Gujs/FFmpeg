@@ -900,6 +900,11 @@ typedef struct RungRec {
     uint8_t kind;                    /* 0 the picture, 1 the rendered hold picture, 2 black */
     uint8_t fresh;                   /* the master took a new picture on this tick */
     uint8_t pd;                      /* a repeat that is cadence residence (pd=), not a dup */
+    int64_t park;                    /* 2.3 T-558: the serial of the picture the master holds out of its queue (parked
+                                      * behind a content gap / the pulldown lookahead), -1 = none. A follower takes it out
+                                      * of its own queue too: a full queue drops its oldest, and that picture was the
+                                      * oldest in the follower's queue while safe in the master's hands (measured: 30 ticks
+                                      * of rung 1 repeating 391 while rung 0 showed 412, at 3.3x over-delivery) */
 } RungRec;
 typedef struct RungFollow {
     pthread_mutex_t lock;
