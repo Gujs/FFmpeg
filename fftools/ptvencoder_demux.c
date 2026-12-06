@@ -875,24 +875,6 @@ void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t
     pthread_mutex_unlock(&d->pass_lock);
 }
 
-static void vwait_follow_video(DemuxArgs *d, int64_t vpos, int64_t dpo)
-{
-    int pi, k;
-    pthread_mutex_lock(&d->pass_lock);
-    for (pi = 0; pi < d->n_pass; pi++) {
-        PassStream *ps = &d->pass[pi];
-        for (k = ps->nvwait - 1; k >= 0 && ps->vwait_vn[k] >= d->vunwrap_n - 1; k--) {
-            AVPacket *p = ps->vwait[k];
-            if (p->pos >= 0 && vpos >= 0 && p->pos < vpos)
-                continue;
-            if (p->pts != AV_NOPTS_VALUE) p->pts += dpo;
-            if (p->dts != AV_NOPTS_VALUE) p->dts += dpo;
-            ps->vwait_po[k] += dpo;
-        }
-    }
-    pthread_mutex_unlock(&d->pass_lock);
-}
-
 /* Unwrap a packet's MPEG-TS PTS/DTS into a monotonic, extended timeline.
  * The source counter rolls every 2^pts_wrap_bits ticks (33 bits = ~26.5h at
  * 90kHz). The house clock makes that roll invisible to the re-encoded video, but
@@ -932,7 +914,6 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
     AVStream *st = d->ifmt->streams[pkt->stream_index];
     int bits = st->pts_wrap_bits;
     int64_t mask, half, raw, off;
-    int64_t po0 = d->prog_off;               /* 2.0.1 T-332: what this packet moves prog_off by */
     int dmg = 0;
 
     if (bits <= 0 || bits >= 63)              /* only meaningful for a real TS wrap */
@@ -950,19 +931,9 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
             int64_t dw = d->ts_outl[pkt->stream_index].dmg_wc;
             dmg = dw && wall_now - dw < 3000000;
         }
-        if (d->any_wall_last && wall_now - d->any_wall_last >= g_gap_min_us)
-            d->any_stall_wc = wall_now;         /* 2.0.0 T-345: the whole input paused (delivery, not one PID) */
-        d->any_wall_last = wall_now;
-        /* pre24 #63: preserve THIS packet's pre-update delivery wall gap and fold quiet gaps
-         * into the per-stream cadence EMA (burst-period reading — the rr15 R2 door pattern).
-         * The LAYERA loop runs AFTER wrap_wall_last below has advanced to this packet, so the
-         * wall-evidence sites there read the preserved copy. Dense streams only. */
-        if (d->pkt_wall_gap_us &&
-            (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
-             st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)) {
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             int64_t pwl = d->wrap_wall_last[pkt->stream_index];
             int64_t pg  = pwl > 0 ? wall_now - pwl : 0;
-            d->pkt_wall_gap_us[pkt->stream_index] = pg;
             /* T-327: a video pause (> 500 ms with no video packet) is damage evidence for the output clock: a content gap
              * behind it is content lost in the pause, filled at tick rate like a loss gap, not leapt. The post-gap frames
              * come out of the decoder right behind the pre-gap tail (lavf PES tail, decoder delay), so a pause measured
@@ -970,94 +941,12 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
              * at 50 fps: the one return whose cut carried no corrupt PES was leapt — a 1.68 s video PTS hole. Not after
              * a hold (STALLED): that return has its own rejoin mapping (kill_return_20 at 50 fps read 0.86 live share
              * on 3 of 3 runs with it, the control 0.86 / 0.89 / PASS). */
-            if (pg > 500000 && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !ptv_src_holding())
+            if (pg > 500000 && !ptv_src_holding())
                 atomic_store_explicit(&g_vdmg_wc, wall_now, memory_order_relaxed);
-            /* 2.0.0-pre4c PES-TAIL carry (measured 2026-10-03): lavf completes a video PES only when
-             * the NEXT one starts (unbounded PES length), so after a real outage the first video
-             * packet out is the pre-gap TAIL frame — it carries the wall gap but no content jump —
-             * and the content jump arrives one packet later with a ~1-frame wall gap. The E1v video
-             * wall-evidence rule then saw a "flowing" jump and LAYERA erased the hole while the
-             * audio leg (bounded PES: jump and wall gap on the same packet) was padded: the output
-             * stayed audio-late by the whole outage. The packet right after a gapped video packet
-             * inherits that gap for the wall-evidence test (pkt_wall_gap_us only; cadence unchanged).
-             * PTV_NO_PESTAIL=1 reverts. */
-            /* Measured on audio too: a cut that splits an audio PES makes lavf complete it with the
-             * first post-gap bytes, so the same tail carries the gap there (fixture cut at 20.000 s:
-             * video kept its hole, audio erased → audio 10 s early). Per dense stream. */
-            if (g_pestail && d->tail_gap_us && pkt->stream_index < d->nb_streams_open) {
-                int64_t *tg = &d->tail_gap_us[pkt->stream_index];
-                /* 2.0.1 T-381 (measured, 50 % loss): only a FRESH tail (< 1 s, the T-089 bound) carries. A tail whose
-                 * next packet came after its own 3.6 s gap passed it the old 4.9 s and was cleared, so this packet's
-                 * gap was never recorded as a tail and the content jump right behind it (same read) read 0 ms:
-                 * W = 0, LAYERA erased a real 1.45 s audio hole — sound 1.43 s early for good. */
-                if (*tg && pg < *tg &&
-                    (!d->tail_wc_us || wall_now - d->tail_wc_us[pkt->stream_index] < 1000000)) {
-                    d->pkt_wall_gap_us[pkt->stream_index] = *tg + pg;
-                    /* 2.0.0 T-089 (measured, MV slot rejoin): a cut can leave TWO pre-gap tail frames — the second
-                     * one took the carry and the jump packet after it read a 60 ms gap: video W = 0, the flush
-                     * refused, video erased the hole while audio kept it (audio 51 s late). Packets still on the
-                     * old timeline (forward, under the 1 s jump bar) within 1 s of the gap pass the carry on. */
-                    if (d->tail_wc_us && wall_now - d->tail_wc_us[pkt->stream_index] < 1000000 &&
-                        last != AV_NOPTS_VALUE && raw > last &&
-                        av_rescale_q(raw - last, st->time_base, AV_TIME_BASE_Q) <= PTV_DISC_THRESHOLD_US)
-                        *tg += pg;
-                    else
-                        *tg = 0;
-                } else {
-                    *tg = pg >= g_gap_min_us ? pg : 0;
-                    if (*tg && d->tail_wc_us)
-                        d->tail_wc_us[pkt->stream_index] = wall_now;
-                }
-            }
-            if (d->wall_cad_us && pg > 5000 && pg < 2000000 && !dmg) {
-                if (!d->wall_cad_us[pkt->stream_index])
-                    d->wall_cad_us[pkt->stream_index] = pg;
-                else
-                    d->wall_cad_us[pkt->stream_index] +=
-                        (pg - d->wall_cad_us[pkt->stream_index]) / 8;
-            }
         }
         if (last != AV_NOPTS_VALUE) {
             int64_t delta = raw - last;
-            /* 2.0.0-pre9.2 (T-080 B): a one-packet timestamp outlier. PES headers carry no CRC, so one upstream bit
-             * error makes ONE packet's DTS lie. Measured (sync_bitflip_100): a video DTS 142 ms behind its predecessor was
-             * absorbed below as a backward source step (+182 ms on every later packet); the next packet was back on the
-             * old timeline (+2 frames after the one before the outlier), read +182 ms "ahead", under the 1 s forward
-             * threshold — nothing undid it: A/V −200 ms for good. A real step continues on its new timeline. */
             PtvTsOutlier *ol = d->ts_outl && pkt->stream_index < d->nb_streams_open ? &d->ts_outl[pkt->stream_index] : NULL;
-            /* 2.0.1 T-329: the check above ran on the NEXT packet only, but lavf splits one PES into all of its frames
-             * and gives every later one the corrupt label + n frames — an AAC PES carries 8 (170 ms). Measured
-             * (rich2997ru, one audio PES PTS −91 ms = one flipped bit 13): −70 ms absorbed, the second frame read
-             * −48 ms from the pre-step label and disarmed the revert, the next PES (back on the old timeline) stepped
-             * +91 ms under the 1 s forward bar, [PTV-AGLUE] GAP-padded it: audio +91 ms for good. Stay armed while the
-             * stream keeps flowing on the outlier's timeline (16 packets, the T-088 window); revert when a packet lands
-             * on the pre-step timeline projected to it, within one frame. */
-            if (ol && ol->pend_last != AV_NOPTS_VALUE) {
-                int64_t from_pre = raw - ol->pend_last;
-                int keep = 0;
-                ol->pend_n++;
-                if (ol->nom > 0 && from_pre > 0 &&
-                    (ol->pend_n == 1 ? from_pre <= 3 * ol->nom
-                                     : llabs(from_pre - (ol->pend_n + 1) * ol->nom) <= ol->nom)) {   /* back on the pre-step timeline */
-                    d->wrap_off[pkt->stream_index] -= ol->pend_dw;
-                    d->prog_off -= ol->pend_dprog;
-                    d->splice_adj_us = 0;                    /* no sibling may adopt the bogus amount */
-                    rsync_post_edit(d, pkt->stream_index, -av_rescale_q(ol->pend_dw, st->time_base, AV_TIME_BASE_Q));
-                    {   /* 2.0.1 T-087: a pending relabel check of this erase is void */
-                        int j;
-                        for (j = 0; j < d->n_audio; j++)
-                            if (d->astream[j] == pkt->stream_index && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
-                                atomic_store_explicit(&g_rl_undone[d->aglobal[j]],
-                                    atomic_load_explicit(&g_rl_seq[d->aglobal[j]], memory_order_relaxed), memory_order_relaxed);
-                    }
-                    av_log(NULL, AV_LOG_WARNING, "[PTV-DISCONT] stream %d: the absorbed %+"PRId64"ms step was ONE corrupt "
-                           "timestamp (the next packet is back on the old timeline) — absorption reverted\n",
-                           pkt->stream_index, -av_rescale_q(ol->pend_dw, st->time_base, (AVRational){1,1000}));
-                } else if (ol->nom > 0 && ol->pend_n < 16 && raw - last > 0 && raw - last <= 2 * ol->nom)
-                    keep = 1;                                /* the outlier PES's next frame */
-                if (!keep)
-                    ol->pend_last = AV_NOPTS_VALUE;
-            }
             /* 2.0.2 T-402: not across corrupt-discarded packets. In a corruption storm (live RAV slot 2, 2026-10-19: every
              * video PES corrupt for 50 min, the few intact ones 2-3 frames apart) the steps between delivered packets
              * spanned the discarded frames and walked the "normal step" from 33 to ~87 ms (each step up to twice it is
@@ -1069,15 +958,6 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
             if (ol && delta > 0 && delta <= av_rescale(250, st->time_base.den, (int64_t)st->time_base.num * 1000) &&
                 (!ol->nom || delta <= 2 * ol->nom) && !dmg)   /* T-088: an excursion is not a normal step */
                 ol->nom = ol->nom ? ol->nom + (delta - ol->nom) / 8 : delta;   /* the normal step */
-            /* 2.0.0 T-088: remember a forward excursion under the absorber's 1 s bar (it flows), for 16 packets — a
-             * corrupt PES header shifts every frame lavf splits out of that PES (AC-3: three), so the return to the
-             * old timeline comes several packets later, not on the next one */
-            if (ol && ol->nom > 0 && delta > 2 * ol->nom &&
-                av_rescale_q(delta, st->time_base, AV_TIME_BASE_Q) <= PTV_DISC_THRESHOLD_US) {
-                ol->fx_base = last;
-                ol->fx_n    = 1;
-            } else if (ol && ol->fx_n)
-                ol->fx_n = ol->fx_n < 16 ? ol->fx_n + 1 : 0;
             /* v0.9.16.1 sparse-PID wrap guard: past HALF the wrap period (13.26h @90kHz) of wall
              * silence, the ±half delta heuristic ALIASES both ways — a no-wrap gap >13.26h reads
              * as "late pre-roll" (−2^33 → the PID lands 26.5h in the past and demux_pass drops it
@@ -1162,8 +1042,6 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
             d->ts_outl[pkt->stream_index].last2 = d->wrap_last[pkt->stream_index];   /* 2.0.0-pre9.2 */
         d->wrap_last[pkt->stream_index] = raw;
         d->wrap_wall_last[pkt->stream_index] = wall_now;   /* gap-fix: per-stream packet arrival wall-clock */
-        if (d->gap_vsnap)                                  /* pre16 #47-A: video-progress ref for the gap guard */
-            d->gap_vsnap[pkt->stream_index] = d->vpkt;
     }
     off = d->wrap_off[pkt->stream_index];   /* 33-bit mask + per-stream discontinuity self-rebase (dense V/A) */
     /* P2 §7.1: sparse copied streams (DVB-sub/teletext, data, SCTE-35) skip the per-stream absorber (their
@@ -1178,8 +1056,6 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
         if (pkt->dts != AV_NOPTS_VALUE) pkt->dts += off;
     }
     if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-        if (d->prog_off != po0 && g_discont && g_prog_off)
-            vwait_follow_video(d, pkt->pos, d->prog_off - po0);
         d->vunwrap_n++;
     }
 }
@@ -1467,11 +1343,6 @@ static void video_follow(DemuxArgs *d, int was, int ni)
     d->wrap_wall_last[ni] = d->wrap_wall_last[was];
     if (d->ts_outl)         d->ts_outl[ni]         = d->ts_outl[was];
     if (d->edit_us)         d->edit_us[ni]         = d->edit_us[was];
-    if (d->gap_vsnap)       d->gap_vsnap[ni]       = d->gap_vsnap[was];
-    if (d->wall_cad_us)     d->wall_cad_us[ni]     = d->wall_cad_us[was];
-    if (d->pkt_wall_gap_us) d->pkt_wall_gap_us[ni] = d->pkt_wall_gap_us[was];
-    if (d->tail_gap_us)     d->tail_gap_us[ni]     = d->tail_gap_us[was];
-    if (d->tail_wc_us)      d->tail_wc_us[ni]      = d->tail_wc_us[was];
     ptv_tl_follow(d->tl, was, ni);
 }
 
@@ -1521,18 +1392,12 @@ static int slot_bind(DemuxArgs *d)
     in->wrap_last       = av_malloc_array(cap, sizeof(*in->wrap_last));
     in->wrap_wall_last  = av_calloc(cap, sizeof(*in->wrap_wall_last));
     in->edit_us         = av_calloc(cap, sizeof(*in->edit_us));
-    in->gap_vsnap       = av_calloc(cap, sizeof(*in->gap_vsnap));
-    in->wall_cad_us     = av_calloc(cap, sizeof(*in->wall_cad_us));
-    in->pkt_wall_gap_us = av_calloc(cap, sizeof(*in->pkt_wall_gap_us));
-    in->tail_gap_us     = av_calloc(cap, sizeof(*in->tail_gap_us));
-    in->tail_wc_us      = av_calloc(cap, sizeof(*in->tail_wc_us));
     in->ts_outl         = av_calloc(cap, sizeof(*in->ts_outl));
-    if (!in->wrap_off || !in->wrap_last || !in->wrap_wall_last || !in->edit_us || !in->gap_vsnap ||
-        !in->wall_cad_us || !in->pkt_wall_gap_us || !in->tail_gap_us || !in->tail_wc_us || !in->ts_outl)
+    if (!in->wrap_off || !in->wrap_last || !in->wrap_wall_last || !in->edit_us || !in->ts_outl)
         return AVERROR(ENOMEM);
     for (si = 0; si < cap; si++) {
         in->wrap_last[si] = AV_NOPTS_VALUE;
-        in->ts_outl[si].last2 = in->ts_outl[si].pend_last = AV_NOPTS_VALUE;
+        in->ts_outl[si].last2 = AV_NOPTS_VALUE;
     }
     vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (vs < 0)
@@ -1540,9 +1405,7 @@ static int slot_bind(DemuxArgs *d)
     in->vstream = d->vstream = vs;
     in->vist    = f->streams[vs];
     d->wrap_off = in->wrap_off; d->wrap_last = in->wrap_last; d->wrap_wall_last = in->wrap_wall_last;
-    d->ts_outl = in->ts_outl; d->edit_us = in->edit_us; d->gap_vsnap = in->gap_vsnap;
-    d->wall_cad_us = in->wall_cad_us; d->pkt_wall_gap_us = in->pkt_wall_gap_us;
-    d->tail_gap_us = in->tail_gap_us; d->tail_wc_us = in->tail_wc_us;
+    d->ts_outl = in->ts_outl; d->edit_us = in->edit_us;
     d->nb_streams_open = nb;
     d->nb_streams_cap  = cap;
     d->late_stream_max = -1;
@@ -2744,7 +2607,6 @@ static void door_erase(DemuxArgs *d, const AVStream *vst, int64_t vb)
  * start with 11.6 s queued, cadence holds took it over 12 s once on air → the same 12.9 s hole */
 static void door_arrived(DemuxArgs *d, int si, int64_t nw)
 {
-    d->any_wall_last = nw;
     if (d->wrap_wall_last && si >= 0 && (unsigned)si < d->nb_streams_open)
         d->wrap_wall_last[si] = nw;
 }

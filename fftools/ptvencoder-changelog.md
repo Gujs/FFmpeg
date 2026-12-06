@@ -5,7 +5,7 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
-## 2.3.0-pre2 — 2.3.0-pre1 + bursty-source advice (T-552 c) + follower rungs keep rung 0's picture (T-553, T-558)
+## 2.3.0-pre2 — 2.3.0-pre1 + bursty-source advice (T-552 c) + follower rungs keep rung 0's picture (T-553, T-558) + dead absorber code removed (T-454)
 
 - **T-552 (c): the log says which `-regulate` a bursty channel needs** (owner 2026-12-04: the burst buffer is per-channel
   opt-in, a fixed delay accepted on that channel only; a default channel never keeps a grown delay). The input
@@ -27,6 +27,13 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   3.3x over-delivery, 106 with `PTV_FRAMEQ=64`). The record rung 0 publishes per tick now names the parked serial and a
   follower pulls its copy out of its queue too, dropping the older pictures rung 0 already passed. 2.2 has the same
   follower code but its queues never filled on this key (rung 0 stays at cap − 8), so 2.2.5 does not carry it.
+- **T-454: the dead per-stream absorber residue is gone** (no behaviour change). `demux_unwrap` still computed, on every
+  packet, state nothing has read since 2.1 (the timeline replaced the per-stream absorber): the delivery-cadence EMA, the
+  current packet's wall gap and the PES-tail carry (`wall_cad_us`, `pkt_wall_gap_us`, `tail_gap_us`, `tail_wc_us`), the
+  whole-input stall time, the video-progress snapshots (`gap_vsnap`), the forward-excursion memory, the one-packet
+  outlier revert (it could never run: nothing armed it) and the copy follow-up it fed. Removed with the switch
+  `PTV_NO_PESTAIL` (it only switched that dead carry). The one live write there stays: a video pause > 500 ms marks
+  damage for the output clock (T-327).
 
 ## 2.3.0-pre1 — one program map, frame-sync video (T-551, re-acquire redesign v2)
 
