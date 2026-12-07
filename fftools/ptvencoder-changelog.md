@@ -5,6 +5,32 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.6 — release: 2.2.6-pre1 unchanged, version only
+
+**Same code as 2.2.6-pre1** (adaptive-2.2 273dacc223); only `PTVENCODER_VERSION` changes. 2.2.6 = 2.2.5 + T-562 (a regulated
+input follows only its PCR clock measure, never the video estimate) + T-552 c (the log names the `-regulate` a bursty channel
+needs). Released by the written criteria (owner 2026-11-20), not by sign-off:
+- **Soak of pre1** (2026-12-06 ~21:45 CET -> 2026-12-07 21:52 CET, ~24 h incl. a US night) on the soak tier live-transcoder (8) +
+  tmtg-cow-transcoder-1 (64) + tmtg-cow-transcoder-2 (29) + perception-glo-transcoder-8 (23 glo mirrors) = 124 channels:
+  139 starts, 0 crashes, 0 RUNG, 9 SELFHEAL, 14 FRAMEQ, 69 STEPPED (all glo-8 corrupt sources), lip sync off by more than
+  25 ms in 1141 of 1 049 406 readings (0.11 %).
+- **The fix holds:** every clock lock (783) was measured on the source's PCR; none came from the video estimate. glo-8
+  Unique_TV (the T-562 case): no clock lock in 24 h. Its production twin on 2.2.5 (glo-1, same source, same `-regulate 11`)
+  locked +19 080 ppm on the video estimate 35 s after a restart on 2026-12-07 20:35 CET, then a false SELFHEAL and 51 repeated
+  pictures, and -9 420 ppm again at 21:45 — the bug this release fixes.
+- **Every event matches the same-source production control on 2.2.5 or is a known open item:** frame-queue drops
+  (`[PTV-FRAMEQ]`) = timestamp holes on the wire, each logged in the same second by glo-2 / glo-3 (2.2.5); lip-sync steps
+  (`[PTV-SYNCCHK] STEPPED`) only on corrupt glo-8 sources (AlrightTV = T-568, which production glo-2 on 2.2.5 shows worse,
+  RaceCentral = T-564); 9 SELFHEAL = a regulator refill draining the output cushion after source holes (T-567, same path in
+  2.2.5): 2 overnight, 7 after the owner raised `-regulate` on 8 bursty glo channels (2026-12-07 20:25-20:40 CET, on glo-8 and
+  production glo-1 / glo-4 alike) — every one in the same second or the same starved window as the 2.2.5 twin, with the
+  same repeated pictures (Otaku 3 = 3, Unique_TV 1 = 1, EPIC_MUSIC 2 vs 1, REDE_GOSPEL 2 vs 1); restarts = the 8 owner
+  config restarts, REDE_GOSPEL x2 `-fallback_rebind` (by design), Azorse_TV x4 source lost or came back reshaped -> exit 4
+  re-probe (production cor-1 restarted on the same events), AlrightTV x1 sync_check after the audio path never recovered
+  (T-568; glo-2 on 2.2.5 restarted the same minute).
+- **Gates:** 2.2.6-pre1 full gate 0 regressions vs the 2.2.5-pre1 baseline; T-562 key 2.2.5 FAIL 3/3 -> PASS; release smoke
+  (2.2.6 on upstream d27e50638c) 4/4 PASS + T-562 key PASS; the gate now carries the T-562 key (vt-t562/bursty, media-v56).
+
 ## 2.2.6-pre1 — a regulated input follows only its PCR clock measure (T-562); the log says which -regulate a bursty channel needs (T-552 c)
 
 - **T-562 (glo-8 AFC-ANG-ONEPA-Unique_TV, 2026-12-06 11:00):** a realtime source (PCR +2 ppm vs the wall over an hour)
