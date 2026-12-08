@@ -5,6 +5,19 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.7-pre1 — a regulator refill no longer drains the output buffer (T-567)
+
+- **T-567 (glo-1 / glo-4 / glo-8 Otaku, Unique_TV, EPIC_MUSIC, REDE_GOSPEL with `-regulate` 8-11, 2026-12-07):** after a
+  source hole (the source stops and resumes where it stopped, in real time) the regulator rebuilt its hold at the servo's
+  2 % limit, but the output occupancy servo (WUCR) slows at most 1.5 %. The 0.5 % gap came out of the 1 s frame queue: it
+  ran dry ~75 s into a refill of a few seconds, then a repeated picture every ~7 s for the rest of the refill (5-15 min)
+  and a false `[PTV-SELFHEAL] frame_q starved 30s with input flowing` re-prime (+20-50 repeats), every ~5 min while it
+  lasted. Same on 2.2.5 and 2.2.6; a channel on the 0.5 s default never drains enough to show it. Now the refill is
+  capped at 1 % (`REG_SV_REFILL`); draining (a source that delivered early) stays at 2 %. A hole of N s refills in
+  ~N x 100 s (was ~N x 50 s). Key `sync_late_6` (`-regulate 10`, a 6 s pause resumed late): 2.2.6 FAIL (1 SELFHEAL,
+  30 repeats, frame queue down to 1 picture) -> PASS 2/2 (0 SELFHEAL, 0 repeats, frame queue >= 11 pictures, lip sync
+  clean). 2.2.6-pre1's regulated keys 11/11 and the T-562 key PASS unchanged.
+
 ## 2.2.6 — release: 2.2.6-pre1 unchanged, version only
 
 **Same code as 2.2.6-pre1** (adaptive-2.2 273dacc223); only `PTVENCODER_VERSION` changes. 2.2.6 = 2.2.5 + T-562 (a regulated
