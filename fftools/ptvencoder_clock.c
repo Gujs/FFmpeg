@@ -1042,14 +1042,23 @@ static int64_t house_rate_corr_ppm(HouseRateState *hr, const RateEstimator *est,
     /* 2.2.1 T-471 (owner 2026-11-15, faster lock): a regulated input's clock is measured on its PCR in front (the
      * regulator's earliest-arrival fit, de-jittered) — followed at once, no 2 min pinned first: T-090's false follows
      * were the coarse estimator reading delivery jitter, which the regulator's measure does not see. Unregulated inputs
-     * (and an untrusted PCR) keep the coarse estimator and T-090's rule */
+     * keep the coarse estimator and T-090's rule.
+     * 2.2.6 T-562 (glo-8 Unique_TV 2026-12-06): a regulated input follows ONLY the regulator's PCR measure, never the
+     * video estimate. A realtime source delivered in bursts (stalls up to 4.8 s, longer than the measure's 2 s bins) has
+     * its PCR measure refused (fit RMS), and the video-arrival estimate read the bursts as +16 000..+19 500 ppm: followed
+     * after 2 min pinned -> output ~1.6 % fast -> the hold and frame queue drained -> a false [PTV-SELFHEAL] and repeated
+     * pictures. 0.9.15.3 had barred the estimator on bursty channels (bank armed); on a regulated input the bank no
+     * longer arms (2.2.0), so that guard had lapsed. No PCR measure on a regulated input = no follow (the servo's
+     * +-0.6 % and WUCR carry it, as for any sub-5000 ppm offset). Unregulated inputs and mosaics are unchanged */
     int64_t reg_ppm = 0, reg_se = 0;
-    int     reg = est->reg_k >= 0 && ptv_regulate_rate(est->reg_k, &reg_ppm, &reg_se);
-    if (g_clockfollow && hr->cf_following && !reg && !atomic_load_explicit(&est->cf_locked, memory_order_relaxed)) {
+    int     regd = est->reg_k >= 0 && ptv_regulated(est->reg_k);
+    int     reg  = regd && ptv_regulate_rate(est->reg_k, &reg_ppm, &reg_se);
+    int     vest = !regd && atomic_load_explicit(&est->cf_locked, memory_order_relaxed);
+    if (g_clockfollow && hr->cf_following && !reg && !vest) {
         hr->cf_following = 0;              /* the measure it followed is gone (PCR untrusted / estimator unlatched) */
         av_log(NULL, AV_LOG_WARNING, "[PTV-CLOCK] source clock measure lost — released\n");
     }
-    if (g_clockfollow && (reg || atomic_load_explicit(&est->cf_locked, memory_order_relaxed))) {
+    if (g_clockfollow && (reg || vest)) {
         int64_t cf_ppm = reg ? reg_ppm : ((atomic_load_explicit(&est->cf_rate_q20, memory_order_relaxed)
                            - (1 << 20)) * 1000000) >> 20;
         /* v0.9.15.3: a BURSTY-classified channel (auto-bank armed) violates the coarse

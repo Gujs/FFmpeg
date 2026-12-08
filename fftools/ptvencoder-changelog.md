@@ -5,6 +5,18 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre3 — 2.3.0-pre2 + the 2.2.6 / 2.2.7 fixes (T-562, T-567, T-570); the first 2.3 soak candidate
+
+**No new 2.3 feature** (owner 2026-12-08: soak 2.3 first, then the features): this pre carries the fixes released on the
+2.2 line since 2.3.0-pre2, so the first sandbox soak of the 2.3 input redesign (T-551) runs with them and every channel
+can be compared with its same-source 2.2.7 production twin.
+- **T-562 (from 2.2.6):** a regulated input follows only its PCR clock measure, never the burst-biased video estimate
+  (glo Unique_TV: +19 500 ppm lock on the video estimate, then a false SELFHEAL and repeats).
+- **T-567 (from 2.2.7):** after a source hole the regulator refills its hold at most 1 % slow (was 2 %, above the output
+  servo's 1.5 %): no more repeat trickle and false `[PTV-SELFHEAL] frame_q starved` during a refill.
+- **T-570 (from 2.2.7):** a dead source logs `in0 LOST: no video or sound` and `reopen attempt #N failed (no video
+  within N s)` instead of "Immediate exit requested".
+
 ## 2.3.0-pre2 — 2.3.0-pre1 + bursty-source advice (T-552 c) + follower rungs keep rung 0's picture (T-553, T-558) + dead absorber code removed (T-454)
 
 - **T-552 (c): the log says which `-regulate` a bursty channel needs** (owner 2026-12-04: the burst buffer is per-channel
