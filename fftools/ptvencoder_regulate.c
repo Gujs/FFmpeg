@@ -37,10 +37,16 @@
  * - more than D + 10 s held (a source faster than real time for long): the oldest go, logged;
  * - 2.2 T-439 (regulated by default, D 0.5 s): the schedule follows the source's delivery. Per 10 s, the packet that came
  *   earliest against its PCR should wait exactly D; the schedule runs -(its wait - D) / 30 s faster or slower (at most
- *   2 %) — a de-jitter buffer, not a de-wander one. Measured on 30 min of 8 production sources (test-results/t439): their
+ *   2 % faster, 1 % slower: T-567) — a de-jitter buffer, not a de-wander one. Measured on 30 min of 8 production sources (test-results/t439): their
  *   arrival against the PCR wanders up to 1 s over minutes (glo-3 origins; TOLLY after a PCR glitch delivered 3.7 s at
  *   1.0067x real time); anchored once, the hold took all of it as delay (0.5 -> 4.9 s), and a source drifting the other
  *   way would empty it for good. Packets later than D pass as they come (as unregulated), reported per minute;
+ * - 2.2.7 T-567: the refill (the schedule running slower, the hold growing back after a hole) is capped at 1 %. At 2 %
+ *   it outran the output's occupancy servo (at most 1.5 % slower, ptvencoder_clock.c): the 0.5 % gap came out of the
+ *   1 s frame queue, which ran dry ~75 s into a refill of a few seconds -> a repeated picture every ~7 s for the rest of
+ *   it plus a false [PTV-SELFHEAL] (glo Otaku / Unique_TV / EPIC_MUSIC / REDE_GOSPEL with -regulate 8-11, 2026-12-07;
+ *   key sync_late_6). 1 % keeps the gap inside that servo even with a source 0.5 % slow; a hole of N s now refills in
+ *   ~N x 100 s. Draining (a source that delivered early) stays at 2 %;
  * - the FIFO grows as it fills (a 0.5 s hold of a 5 Mb/s source is ~250 datagrams), up to the D + 10 s cap;
  * - 2.2 T-441: a PCR that is no clock is not paced by — the input passes as it arrives (as unregulated), said once:
  *   - it runs ahead of the arrivals: the earliest packet waits more than D + max(1 s, D / 2), longer in three 2 s windows
@@ -53,7 +59,7 @@
  * - 2.2 T-444: the switch is reversible. The schedule keeps running on the PCR while the input passes; 10 min without
  *   either sign (no 1 s PCR gap while the data flowed, no 2 s window whose earliest packet would wait more than
  *   D + max(1 s, D / 2)) and the input is regulated again: its current packet leaves now and the servo builds the hold
- *   up to D (at most 2 %; ~1 min for D 0.5 s) — no step. Permanent, a glitch switched for good (cor-3 pre11: Western Bound
+ *   up to D (at most 1 %, T-567; ~1 min for D 0.5 s) — no step. Permanent, a glitch switched for good (cor-3 pre11: Western Bound
  *   Port. on a PCR step, T-443; TruBLU on a third PCR gap inside 5 min of source damage, 7 such gaps in 3 h otherwise,
  *   never three in 60 s) and over months every channel would end unregulated; Heartland's and Sportz's PCR never
  *   look like a clock for 10 min, so they stay as they arrive. */
@@ -83,6 +89,9 @@
 #define REG_SV_WIN   10000000                       /* T-439: the servo's window (us) */
 #define REG_SV_TAU   30                             /* T-439: its time constant (s) */
 #define REG_SV_MAX   20000                          /* T-439: its largest rate change (ppm) */
+#define REG_SV_REFILL 10000                         /* T-567: its largest refill (ppm): below the 1.5 % the output's
+                                                     * occupancy servo can slow (clock.c), so a refill never empties
+                                                     * the 1 s frame queue behind it */
 #define REG_CAP0     2048                           /* T-439: the FIFO's first size (datagrams) */
 #define REG_RETRUST  600000000                      /* T-444: a clock again for this long (us) = regulated again */
 #define REG_FE_BIN   2000000                        /* T-471: the rate measure's bin (us): its earliest packet */
@@ -385,7 +394,7 @@ static void reg_servo(Regulator *r, int64_t wait, int64_t now)
     }
     r->sv_max = FFMAX(r->sv_max, wait);
     if (now - r->sv_win >= REG_SV_WIN) {
-        r->sv_p   = av_clip64(-(r->sv_max - r->delay) / REG_SV_TAU, -REG_SV_MAX, REG_SV_MAX);
+        r->sv_p   = av_clip64(-(r->sv_max - r->delay) / REG_SV_TAU, -REG_SV_MAX, REG_SV_REFILL);   /* T-567 */
         r->sv_rho = av_clip64(r->sv_p - (r->fe_ok ? r->fe_ppm : 0), -REG_SV_MAX, REG_SV_MAX);   /* T-471 */
         if (getenv("PTV_TEST_REG_NOSERVO"))         /* TEST-ONLY (T-439): the pre-T-439 fixed schedule, for A/B */
             r->sv_rho = 0;
