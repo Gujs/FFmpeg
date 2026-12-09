@@ -1925,7 +1925,9 @@ void *demux_thread(void *arg)
                     av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 LOST: %s (no video for %.1f s, %d flushed "
                            "PES tails dropped) — reopening\n",
                            d->vmove_force ? "the video moved to a new PID" :
-                           rd_force ? "video gone while other packets flow" : av_err2str(rd_ret),
+                           rd_force ? "video gone while other packets flow" :
+                           rd_ret == AVERROR_EXIT ? "no video or sound" :   /* T-570: the -lost_after cut, not a shutdown */
+                           av_err2str(rd_ret),
                            vr ? (lost_t0 - vr) / 1e6 : 0.0, d->tail_flushed);
                     d->tail_flushed = 0;
                     atomic_store_explicit(&g_src_icb_armed, 0, memory_order_relaxed);
@@ -1972,11 +1974,18 @@ void *demux_thread(void *arg)
                     }
                     if (!rlog || av_gettime_relative() - rlog > 30000000) {
                         rlog = av_gettime_relative();
-                        if (d->single)
+                        if (d->single) {
+                            /* 2.2.7 T-570: AVERROR_EXIT here is the -lost_after cut of ptv_src_interrupt (its only
+                             * non-zero return), not a shutdown: name it ("Immediate exit requested" read as an abort) */
+                            char why[AV_ERROR_MAX_STRING_SIZE + 32];
+                            if (rr == AVERROR_EXIT)
+                                snprintf(why, sizeof(why), "no video within %.0f s", g_lost_after_us / 1e6);
+                            else
+                                av_strlcpy(why, av_err2str(rr), sizeof(why));
                             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 LOST %.0f s on %s — reopen attempt #%d "
                                    "failed (%s), next in %.0f s\n", (av_gettime_relative() - lost_t0) / 1e6,
-                                   d->url, attempt, av_err2str(rr), backoff / 1e6);
-                        else
+                                   d->url, attempt, why, backoff / 1e6);
+                        } else
                             av_log(NULL, AV_LOG_WARNING,                 /* T-486: EINVAL = it came back, other layout */
                                    "[PTV-REOPEN] input '%s' %s — retrying (backoff %.0fs)\n", d->url,
                                    rr == AVERROR(EINVAL) ? "came back with another stream layout, not taken" : "still down",

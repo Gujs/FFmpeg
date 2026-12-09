@@ -5,6 +5,23 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.2.7 — release: 2.2.7-pre1 + the dead-source log text (T-570); last planned 2.2 release
+
+**2.2.7 = 2.2.7-pre1 (T-567) + T-570.** Last planned release of the 2.2 line (owner 2026-12-08): from here on 2.2 takes
+only crash and production-regression fixes; open 2.2 findings move to 2.3. Released by the written criteria (owner
+2026-11-20); no new full gate for the T-570 delta (two log lines; owner 2026-12-08).
+- **T-570 (glo-8 + glo-4 SportsTV_Plus, 2026-12-08):** while a single input is LOST, the first line and every reopen
+  failure named the cause "Immediate exit requested", which reads like a shutdown. It is the `-lost_after` cut (no video and
+  no sound within the timeout). Now: `[PTV-SRC] in0 LOST: no video or sound (...)` and `reopen attempt #N failed (no video
+  within 30 s)`. Logging only; nothing in the wrapper or sync_check matched the old text.
+- **Soak of 2.2.7-pre1:** ~26 h on the whole sandbox (124 channels: live + cow-1/2 + glo-8, 2026-12-08 15:15 →
+  12-09 17:40 CET): 0 crashes, 0 `[PTV-SELFHEAL]`, 0 `[PTV-RUNG]`, 0 clock follows on the video estimate, 0 sync-check
+  restarts; the 12 `[PTV-FRAMEQ]` also on the production twins; every restart = the designed re-probe of a reshaped
+  source (exit 4). Every flagged lip-sync reading or repeat explained by its source, checked against the same-source
+  production twin and the same channel's earlier days on 2.2.5 / 2.2.6 (two upstream outages hit every source at once).
+- **Not caused by 2.2.6 / 2.2.7, moved to 2.3:** T-572 (Clube_Brasil: clock follow on an impossible source clock after a
+  PCR jump on a bursty source, and a ~1.4 s picture-buffer loss; the 2.2.5 twin did both at the same seconds).
+
 ## 2.2.7-pre1 — a regulator refill no longer drains the output buffer (T-567)
 
 - **T-567 (glo-1 / glo-4 / glo-8 Otaku, Unique_TV, EPIC_MUSIC, REDE_GOSPEL with `-regulate` 8-11, 2026-12-07):** after a
