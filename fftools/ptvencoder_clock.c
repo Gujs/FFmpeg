@@ -175,13 +175,20 @@ static int encode_push(AVThreadMessageQueue *mux_q, AVCodecContext *enc,
 /* 2.3.0-pre4 T-582: a faster source's surplus lies at most this far behind the content already shown; further = the
  * source's time went back (a re-lock) */
 #define PTV_SURPLUS_US 1000000
+/* 2.3.0-pre4 T-584: content_index() when no index can be computed (no time stamp, no anchor yet). A label before the
+ * house origin has a NEGATIVE index (a source whose time went back further than the channel has run); this lies far
+ * below any of those, and far enough from INT64_MIN that the clock's sums with it cannot overflow */
+#define PTV_NO_CI (INT64_MIN / 4)
 
 static int64_t content_index(VideoCtx *v, int64_t src_pts)
 {
     int64_t house_us;
-    if (src_pts == AV_NOPTS_VALUE || *v->h0 == AV_NOPTS_VALUE) return -1;
+    if (src_pts == AV_NOPTS_VALUE || *v->h0 == AV_NOPTS_VALUE) return PTV_NO_CI;
     house_us = av_rescale_q(src_pts, v->out_tb, AV_TIME_BASE_Q) - *v->h0;
-    if (house_us < 0) house_us = 0;
+    /* 2.3.0-pre4 T-584: no clamp at the origin. h0 is the first decoded picture, so only a source whose time went back
+     * further than the channel has run labels before it; clamped, every such picture had index 0 and after the first
+     * one the slot rule took the rest for surplus: a frozen picture (t582b on restartlate_7157, 99 s). The program map
+     * places a negative index like any other (slot = index + D) */
     /* 2.1 T-413: a source faster than the house — the decision line half a SOURCE picture past the tick, between two
      * pictures, never on one. On the nearest-tick line a 2:1 pair puts every second picture ON the half tick, and the first
      * picture popped for a tick (decimation keeps the first that advances) was the one half a tick early: 59.94 -> 29.97
@@ -470,10 +477,12 @@ static void cc_emit(CcCtx *c, CcEvent *ev)
         pthread_mutex_lock(v->h0_lock);
         idx = content_index(v, av_rescale_q(src, AV_TIME_BASE_Q, v->out_tb));
         pthread_mutex_unlock(v->h0_lock);
-        if (idx < 0) {                   /* h0 not anchored yet (pre-first-video caption) */
+        if (idx == PTV_NO_CI) {          /* h0 not anchored yet (pre-first-video caption) */
             atomic_fetch_add_explicit(&g_cc_dropped, 1, memory_order_relaxed);
             return;
         }
+        if (idx < 0)                     /* T-584: before the origin, on the house start as before */
+            idx = 0;
         /* the exact-rational house time of that content index — the same axis the video pts
          * ride (the integer-tick divisor would re-import the ~10ppm EXACTTICK error) */
         house_us = v->out_fps.num > 0
@@ -1358,7 +1367,7 @@ void *output_thread(void *arg)
     AVFrame *f;
     int have = 0, ret = 0;
     int64_t tick = 0, wall0 = 0, last_vpts = -1, gl_phase = 0;   /* gl_phase: v0.9.0 genlock-scaled cumulative wall span */
-    int64_t last_content_vpts = -1;  /* v0.9.15.3: content index of the last REAL frame emitted. Decimation must
+    int64_t last_content_vpts = PTV_NO_CI;  /* v0.9.15.3: content index of the last REAL frame emitted. Decimation must
                                       * compare against PLAYED CONTENT, not last_vpts: each dup bumps last_vpts one
                                       * tick past content (monotonic guard), so after a delivery stall last_vpts sits
                                       * N ticks ahead and the refill clump all reads as "surplus" -> decimation eats
@@ -1596,13 +1605,13 @@ void *output_thread(void *arg)
                         cut_n = 0;
                     }
                     vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;
-                    if (hc >= 0 && hc <= last_content_vpts &&
+                    if (hc != PTV_NO_CI && hc <= last_content_vpts &&
                         (last_content_vpts - hc) * v->tick_dur_us <= PTV_SURPLUS_US) {
                         v->decim++;                             /* content already shown: surplus of a faster source */
                         av_frame_free(&f);
                         continue;
                     }
-                    if (hc >= 0 && hc <= last_content_vpts) {
+                    if (hc != PTV_NO_CI && hc <= last_content_vpts) {
                         /* 2.3.0-pre4 T-582: further behind the content already shown than any surplus can be = the
                          * source's time went back and the timeline kept the step as sent (a video step apart from the
                          * audio's: glo-8 TV+M 2026-12-10, video -7192.8 s / audio -7157.6 s after a 85 min loss). The
@@ -1618,7 +1627,7 @@ void *output_thread(void *arg)
                         dt = ptv_pmap_ticks(su);
                         slot = hc + dt;
                     }
-                    if (hc >= 0 && slot < last_vpts + 1) {     /* its slot has passed */
+                    if (hc != PTV_NO_CI && slot < last_vpts + 1) {     /* its slot has passed */
                         int64_t late = last_vpts + 1 - slot;
                         int64_t rwin = FFMAX(500000, 4 * v->tick_dur_us);
                         if (!pm_late_wc)
@@ -1632,7 +1641,7 @@ void *output_thread(void *arg)
                             av_frame_free(&f);
                             continue;
                         }
-                    } else if (hc >= 0 && slot > last_vpts + 1 && v->is_master && fd_prev >= 0 &&
+                    } else if (hc != PTV_NO_CI && slot > last_vpts + 1 && v->is_master && fd_prev >= 0 &&
                                vg_fd_last != fd_prev) {
                         /* 2.3.0-pre4 T-578: the gap in front of this picture is our own — the frame queue dropped its
                          * oldest pictures since the previous pop (a bank retiring onto a full queue: the video_q bank
@@ -1651,7 +1660,7 @@ void *output_thread(void *arg)
                                      "catch-up cut: the frame queue dropped its oldest pictures");
                         cut_n++;
                         cut_wc = nwp;
-                    } else if (hc >= 0 && slot > last_vpts + 1) {   /* ahead: wait for it, repeat the held picture */
+                    } else if (hc != PTV_NO_CI && slot > last_vpts + 1) {   /* ahead: wait for it, repeat the held picture */
                         int64_t cmax = FFMAX(FFMAX(atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed),
                                                    atomic_load_explicit(&g_bank_us, memory_order_relaxed)),
                                              (int64_t)g_curt.cur_sp * v->tick_dur_us) + 2000000;
@@ -1735,7 +1744,7 @@ void *output_thread(void *arg)
                          * dup-advanced output cursor (last_vpts) — post-stall refill frames are new content and
                          * must play at 1x with the latency retained (the AUTO-BANK posture); only a genuinely
                          * >house-rate cadence decimates. Catch-up fast-forward is gone by construction. */
-                        if (hc >= 0 && hc <= last_content_vpts) { v->decim++; continue; }   /* surplus: take a fresher one */
+                        if (hc != PTV_NO_CI && hc <= last_content_vpts) { v->decim++; continue; }   /* surplus: take a fresher one */
                     }
                     break;
                 } else if (ret == AVERROR_EOF) {
@@ -2126,7 +2135,7 @@ void *output_thread(void *arg)
                 if (fresh)
                     relock_held = 0;
                 else
-                    content_vpts = -1;
+                    content_vpts = PTV_NO_CI;
             }
             int64_t pm_dt = src_ts != AV_NOPTS_VALUE
                             ? ptv_pmap_ticks(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q)) : 0;
@@ -2149,16 +2158,16 @@ void *output_thread(void *arg)
             /* 2.0.0-pre9.4 (T-083): the hold fills' clock — output time on ticks whose content did not advance (dups,
              * hold pictures; not cadence residence or the gap fill's repeats, whose content is still to come). It is
              * never stepped back. */
-            if (v->is_master && !cadence_hold && (content_vpts < 0 || content_vpts <= last_content_vpts))
+            if (v->is_master && !cadence_hold && (content_vpts == PTV_NO_CI || content_vpts <= last_content_vpts))
                 atomic_fetch_add_explicit(&g_dup_out_us, v->tick_dur_us, memory_order_relaxed);
-            int dup_tick = content_vpts < 0 || content_vpts <= last_content_vpts;   /* T-076 */
+            int dup_tick = content_vpts == PTV_NO_CI || content_vpts <= last_content_vpts;   /* T-076 */
             vg_lag = pm_dt;
-            if (content_vpts >= 0)
+            if (content_vpts != PTV_NO_CI)
                 last_content_vpts = content_vpts;   /* v0.9.15.3 decimation cursor: real content played
                                                      * (held_src_pts survives dups -> idempotent on dup/hold) */
             /* 2.3 v2: house_skew publishes D of the picture on air (the program map); the audio door, the copies and
              * the fills read D at their own labels, this is the meter (hs=) and the sensors' term */
-            if (v->is_master && v->house_skew && content_vpts >= 0) {
+            if (v->is_master && v->house_skew && content_vpts != PTV_NO_CI) {
                 int64_t hsn = ptv_pmap_t2us(pm_dt);
                 /* 2.2.2 T-499: this fresh picture's r = its tick's time - its label's house time (what content_index()
                  * rounded away), a sample of the phase estimator; hold / gap-fill repeats and
@@ -2200,7 +2209,7 @@ void *output_thread(void *arg)
              * 0 in steady state). Captions are stamped from the content index, so they need the same offset or they
              * fall behind the video (Racer_Select 2026-10-09: +53 s after two BURST rejoins, every caption dropped by
              * [PTV-MUXGUARD] as a backward subtitle dts — subtitles gone on air). */
-            if (v->is_master && fresh && content_vpts >= 0) {
+            if (v->is_master && fresh && content_vpts != PTV_NO_CI) {
                 atomic_store_explicit(&g_vdisp_skew_us, ptv_pmap_t2us(pm_dt), memory_order_relaxed);
                 if (src_ts != AV_NOPTS_VALUE)   /* 2.0.0 [PTV-START] start-up timing + backlog drained */
                     ptv_startup_on_air(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q), v->tick_dur_us);
@@ -2236,7 +2245,7 @@ void *output_thread(void *arg)
             /* 2.2.1 T-491: on the exact-rational axis (the mux pts axis, as ptv_vmap_push and the mosaic's mv_tick_us).
              * The integer tick (33367 us for 29.97) put the picture +10 ppm late in this ring only: the sync check's
              * vring crept +1 ms / 100 s while air stayed put, and its post-event step put that on air (TruBLU +107 ms) */
-            if (v->vring && fresh && content_vpts >= 0)
+            if (v->vring && fresh && content_vpts != PTV_NO_CI)
                 vring_put(v->vring, av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q),
                           v->out_fps.num > 0 ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                                              : vpts * v->tick_dur_us);

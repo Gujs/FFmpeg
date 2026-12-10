@@ -202,11 +202,13 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
         if (d->single && !d->mv_vring) {
             /* 2.3 v2: one program map — out = (S - h0) + D(S), D read at the packet's own label (never the value at
              * the call: a parked packet takes the same stamp it would have taken at the read). A packet without a time
-             * takes the newest D. A SCTE-35 cue labelled before the anchor was never on the output: dropped */
+             * takes the newest D. A SCTE-35 cue placed before the output's start was never on the output: dropped
+             * (2.3.0-pre4 T-584: placed, not labelled — after a step back further than the channel has run every label
+             * lies before the anchor and D puts it on the output; the label test dropped every cue from then on) */
             int64_t ts  = out->dts != AV_NOPTS_VALUE ? out->dts : out->pts;
             int64_t lbl = ts != AV_NOPTS_VALUE ? av_rescale_q(ts, d->pass[pi].in_tb, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
-            if (d->pass[pi].is_scte && lbl != AV_NOPTS_VALUE && lbl < h0) { av_packet_free(&out); return 0; }
             hs_used = ptv_pmap_us(lbl);
+            if (d->pass[pi].is_scte && lbl != AV_NOPTS_VALUE && lbl - h0 + hs_used < 0) { av_packet_free(&out); return 0; }
             h0_tb -= av_rescale_q(hs_used, AV_TIME_BASE_Q, d->pass[pi].in_tb);
         } else if (d->house_skew) { /* the mosaic: WUCR-corrected: AVLOCK kept (copied streams ride house_skew so they stay matched to the dup-lagged video); ρ bounds house_skew so the dup-hop stays small */
             hs_used = *d->house_skew;
@@ -459,7 +461,9 @@ static void vwait_drain(DemuxArgs *d, int force)
                  * the start was never on the output — dropped, as it was when it arrived before the anchor */
                 int64_t h0;
                 pthread_mutex_lock(d->h0_lock); h0 = *d->h0; pthread_mutex_unlock(d->h0_lock);
-                if (h0 != AV_NOPTS_VALUE && av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q) < h0) {
+                int64_t lbl = av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q);
+                /* 2.3.0-pre4 T-584: placed before the start (the program map: label - h0 + D), not labelled before it */
+                if (h0 != AV_NOPTS_VALUE && lbl - h0 + ptv_pmap_us(lbl) < 0) {
                     av_packet_free(&p);
                     d->vm_late++;
                     k++;
