@@ -1473,6 +1473,8 @@ void *output_thread(void *arg)
         int vgap_park = 0;                          /* 2.0.0-pre9.4 (T-083): nextf is a frame parked behind a content gap */
         VPhase vp = { .t0 = -1, .r_prev = INT64_MIN, .phi_g = INT64_MIN };   /* 2.2.2 T-499 */
         int64_t vg_fd_last = -1;                    /* 2.2.2 T-501: this rung's queue-drop count at the previous pop */
+        int64_t cut_n = 0, cut_wc = 0, cut_w0 = 0, cut_d0 = 0;   /* 2.3.0-pre4 T-578: catch-up cuts of this run of them,
+                                                                 * the last and first one's wall time, D before the first */
         int     vgap_src = 0;                       /* T-501: the parked gap is source timing (not damage) */
         int64_t vgap_src_n = 0, vgap_src_wc = 0;    /* T-501: its repeats since the last DIAG line */
         int64_t vg_lag = 0;                         /* 2.3 v2: D of the picture on air, ticks (2.2.2 T-508: where the
@@ -1580,6 +1582,15 @@ void *output_thread(void *arg)
                     int64_t su = av_rescale_q(f->pts, v->out_tb, AV_TIME_BASE_Q);
                     int64_t dt = ptv_pmap_ticks(su), slot = hc + dt;
                     int64_t nwp = av_gettime_relative();
+                    int64_t fd_prev = vg_fd_last;
+                    if (cut_n && (nwp - cut_wc > 5000000 || nwp - cut_w0 > 60000000)) {   /* a run ends: quiet 5 s, or 60 s */
+                        if (cut_n > 1)
+                            av_log(NULL, AV_LOG_WARNING, "[PTV-TL] D %+.3f -> %+.3f s in %"PRId64" catch-up cuts over %.0f s "
+                                   "(the frame queue dropped its oldest pictures; %s)\n", ptv_pmap_t2us(cut_d0) / 1e6,
+                                   ptv_pmap_t2us(dt) / 1e6, cut_n, (cut_wc - cut_w0) / 1e6,
+                                   nwp - cut_wc > 5000000 ? "none for 5 s now" : "still dropping, next count in 60 s");
+                        cut_n = 0;
+                    }
                     vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;
                     if (hc >= 0 && hc <= last_content_vpts) {   /* content already shown: surplus of a faster source */
                         v->decim++;
@@ -1600,6 +1611,25 @@ void *output_thread(void *arg)
                             av_frame_free(&f);
                             continue;
                         }
+                    } else if (hc >= 0 && slot > last_vpts + 1 && v->is_master && fd_prev >= 0 &&
+                               vg_fd_last != fd_prev) {
+                        /* 2.3.0-pre4 T-578: the gap in front of this picture is our own — the frame queue dropped its
+                         * oldest pictures since the previous pop (a bank retiring onto a full queue: the video_q bank
+                         * decodes in one burst). 2.2 leapt such a gap (T-501: a drop-oldest gap keeps the leap); the
+                         * slot rule waited for the picture instead, repeating the held one while the full queue went on
+                         * dropping everything behind it: glo-8 ACE_TV 20 180 pictures dropped over 832 s, about 0.2 new
+                         * pictures a second on air. The drop is the catch-up the bank retirement asks for: cut D so this
+                         * picture is the next one shown (the other rungs read the same map). The first cut of a run is
+                         * logged; the rest (one per dropped picture of a source faster than the house) are counted into
+                         * one line when the drops stop, at least once a minute */
+                        if (!cut_n) {
+                            cut_d0 = dt;
+                            cut_w0 = nwp;
+                        }
+                        ptv_pmap_set(su, last_vpts + 1 - hc, cut_n ? NULL :
+                                     "catch-up cut: the frame queue dropped its oldest pictures");
+                        cut_n++;
+                        cut_wc = nwp;
                     } else if (hc >= 0 && slot > last_vpts + 1) {   /* ahead: wait for it, repeat the held picture */
                         int64_t cmax = FFMAX(FFMAX(atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed),
                                                    atomic_load_explicit(&g_bank_us, memory_order_relaxed)),
