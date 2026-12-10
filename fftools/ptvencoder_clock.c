@@ -172,6 +172,9 @@ static int encode_push(AVThreadMessageQueue *mux_q, AVCodecContext *enc,
  * copy would reintroduce the monotonic-guard ratchet). Returns -1 when not computable. */
 /* 2.3 v2: a picture late by at most this many ticks moves D (a slip) instead of being dropped */
 #define PTV_SLIP_T 2
+/* 2.3.0-pre4 T-582: a faster source's surplus lies at most this far behind the content already shown; further = the
+ * source's time went back (a re-lock) */
+#define PTV_SURPLUS_US 1000000
 
 static int64_t content_index(VideoCtx *v, int64_t src_pts)
 {
@@ -1492,6 +1495,7 @@ void *output_thread(void *arg)
          * held picture repeats. The clock never changes D by itself except a slip (a picture late by <= PTV_SLIP_T
          * ticks: starvation, the source a hair slower) and the resync guard (the map left every picture unshowable). */
         int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
+        int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
         if (v->is_master)
             ptv_pmap_rate(v->out_fps);
 
@@ -1592,10 +1596,27 @@ void *output_thread(void *arg)
                         cut_n = 0;
                     }
                     vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;
-                    if (hc >= 0 && hc <= last_content_vpts) {   /* content already shown: surplus of a faster source */
-                        v->decim++;
+                    if (hc >= 0 && hc <= last_content_vpts &&
+                        (last_content_vpts - hc) * v->tick_dur_us <= PTV_SURPLUS_US) {
+                        v->decim++;                             /* content already shown: surplus of a faster source */
                         av_frame_free(&f);
                         continue;
+                    }
+                    if (hc >= 0 && hc <= last_content_vpts) {
+                        /* 2.3.0-pre4 T-582: further behind the content already shown than any surplus can be = the
+                         * source's time went back and the timeline kept the step as sent (a video step apart from the
+                         * audio's: glo-8 TV+M 2026-12-10, video -7192.8 s / audio -7157.6 s after a 85 min loss). The
+                         * surplus rule above dropped every picture until the content passed the last one shown again:
+                         * 7148 s of held picture and black while 25 pictures a second decoded. A frame synchronizer
+                         * re-locks at once at its fixed delay, as for a picture far ahead (below): the map puts this
+                         * picture one cushion ahead of the house, and the decimation cursor starts over from it */
+                        if (v->is_master)
+                            ptv_pmap_set(su, last_vpts + 1 + (int64_t)sp_cap(v, base_sp) - hc,
+                                         "re-lock: the source's time went back");
+                        last_content_vpts = hc - 1;
+                        relock_held = 1;
+                        dt = ptv_pmap_ticks(su);
+                        slot = hc + dt;
                     }
                     if (hc >= 0 && slot < last_vpts + 1) {     /* its slot has passed */
                         int64_t late = last_vpts + 1 - slot;
@@ -2099,6 +2120,14 @@ void *output_thread(void *arg)
              * round-nearest — the integer-us divisor (33367 vs 33366.667 at 30000/1001) compressed
              * the mapping ~10ppm -> the chronic audio-behind drift. */
             int64_t content_vpts = content_index(v, src_ts);
+            /* T-582: after a re-lock the picture on air is the old one until the first new picture is due — a plain
+             * repeat, not content: it must not write the old content back into the decimation cursor below */
+            if (relock_held) {
+                if (fresh)
+                    relock_held = 0;
+                else
+                    content_vpts = -1;
+            }
             int64_t pm_dt = src_ts != AV_NOPTS_VALUE
                             ? ptv_pmap_ticks(av_rescale_q(src_ts, v->out_tb, AV_TIME_BASE_Q)) : 0;
             /* under the map the output is one tick per tick: the slot rule above chose the picture for this tick (a
