@@ -5,6 +5,25 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre4 — 2.3.0-pre3 + three frame-sync fixes from the first 2.3 sandbox soak (T-578, T-582, T-584)
+
+**Fixes only** (no new feature): the pre3 soak on glo-8 found two channels whose picture stalled for a long time after a
+source event; a third case was found while fixing the second.
+- **T-578: a picture ahead after the frame queue dropped is a catch-up cut.** A bank retiring onto a full frame queue
+  (the video_q bank decoding in one burst) left the 2.3 slot rule waiting for an "ahead" picture while the full queue went
+  on dropping everything behind it (glo-8 ACE_TV: about 0.2 new pictures a second on air for 832 s). The drop is the
+  catch-up: D is cut so that picture is the next one shown, `[PTV-TL] D a -> b s (catch-up cut: the frame queue dropped
+  its oldest pictures)`; a run of cuts is counted into one line when the drops stop.
+- **T-582: re-lock when the source's video time goes back.** A video step kept as sent backwards (the timeline's
+  "single-stream step, labels as sent") made every new picture look like the surplus of a faster source (content already
+  shown) and it was dropped until the content passed the last one shown (glo-8 AFC-ANG-ONEPA-TV+M: 2 h black after an
+  85 min loss). The surplus discard is bounded to 1 s behind the content shown; further behind, the clock re-locks at
+  once at its fixed delay, `[PTV-TL] D a -> b s (re-lock: the source's time went back)`.
+- **T-584: a source time before the house origin keeps its own content index.** After a step back further than the
+  channel had run, every picture's content index was clamped to 0: one picture shown, the rest discarded (frozen
+  picture). The index is kept (negative); captions keep the old stamp; a SCTE-35 cue is dropped only when it would be
+  placed before the output's start (it was: labelled before the anchor, so every cue after such a step was lost).
+
 ## 2.3.0-pre3 — 2.3.0-pre2 + the 2.2.6 / 2.2.7 fixes (T-562, T-567, T-570); the first 2.3 soak candidate
 
 **No new 2.3 feature** (owner 2026-12-08: soak 2.3 first, then the features): this pre carries the fixes released on the
