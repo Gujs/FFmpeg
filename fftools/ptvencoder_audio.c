@@ -2251,6 +2251,60 @@ static int cv_feed(AudioState *a, const AVFrame *in)
     return ret;
 }
 
+static int audio_feed(AudioState *a, AVFrame *frame);
+
+static void hring_clear(AudioState *a)
+{
+    while (a->hring_n > 0) {
+        av_frame_free(&a->hring[a->hring_h]);
+        a->hring_h = (a->hring_h + 1) % PTV_HRING;
+        a->hring_n--;
+    }
+    a->hring_us = 0;
+}
+
+static int64_t hring_dur(const AVFrame *f)
+{
+    return f->sample_rate > 0 ? av_rescale(f->nb_samples, 1000000, f->sample_rate) : 0;
+}
+
+/* T-586: keep the newest PTV_HRING_US of the real frames the hold does not feed (the oldest give way) */
+static void hring_keep(AudioState *a, const AVFrame *frame)
+{
+    AVFrame *c = av_frame_clone(frame);
+    if (!c)
+        return;
+    while (a->hring_n && (a->hring_n == PTV_HRING || a->hring_us + hring_dur(c) > PTV_HRING_US)) {
+        a->hring_us -= hring_dur(a->hring[a->hring_h]);
+        av_frame_free(&a->hring[a->hring_h]);
+        a->hring_h = (a->hring_h + 1) % PTV_HRING;
+        a->hring_n--;
+    }
+    a->hring[(a->hring_h + a->hring_n) % PTV_HRING] = c;
+    a->hring_n++;
+    a->hring_us += hring_dur(c);
+}
+
+/* T-586: the source is back — the kept frames go first, in order, through the door like any real frame */
+static void hring_flush(AudioState *a)
+{
+    AVFrame *f[PTV_HRING];
+    int i, n = a->hring_n;
+    int64_t us = a->hring_us;
+    for (i = 0; i < n; i++) {                       /* emptied first: each frame below passes this check again */
+        f[i] = a->hring[(a->hring_h + i) % PTV_HRING];
+        a->hring[(a->hring_h + i) % PTV_HRING] = NULL;
+    }
+    a->hring_h = a->hring_n = 0;
+    a->hring_us = 0;
+    av_log(NULL, AV_LOG_INFO, "[PTV-SRC] a%d(in%d) the source is back: the last %.1f s of its sound from the hold "
+           "(%d frames) fed first\n", a->dbg_k, a->dbg_in, us / 1e6, n);
+    for (i = 0; i < n; i++) {
+        audio_feed(a, f[i]);
+        av_frame_free(&f[i]);
+    }
+}
+
 static int audio_feed(AudioState *a, AVFrame *frame)
 {
     uint8_t **out = NULL;
@@ -2298,8 +2352,12 @@ static int audio_feed(AudioState *a, AVFrame *frame)
             av_log(NULL, AV_LOG_INFO, "[PTV-SRC] a%d(in%d) %s during the hold %s not fed — the hold fill covers the "
                    "track until the source returns\n", a->dbg_k, a->dbg_in,
                    a->nbs_feeding ? "the track's own silence fill" : "real frames", a->nbs_feeding ? "is" : "are");
+        if (!a->nbs_feeding)
+            hring_keep(a, frame);
         return 0;
     }
+    if (a->hring_n && !a->hold_feeding && !a->nbs_feeding)
+        hring_flush(a);
 
     /* 2.0.0-pre17 T-347/T-349: with a graph, a source format switch only re-forms the converter in front of it (same
      * 5-frame hysteresis: a lone corrupt frame is held, not converted into a noise burst). The graph and its state
@@ -3943,6 +4001,7 @@ static void hold_fill_quantum(AudioState *a)
         a->hold_fresh_wc = 0;
         a->hold_cls_seq0 = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
         a->hold_drop_n   = 0;
+        hring_clear(a);
     }
     a->hold_feeding = 1;
     for (i = 0; i < n && ret >= 0; i++) {
@@ -4147,6 +4206,7 @@ done:
     av_frame_free(&frame);
     { int i; for (i = 0; i < a->aq_npending; i++) av_frame_free(&a->aq_pending[i]); a->aq_npending = 0; }
     while (a->apark_n > 0) { av_frame_free(&a->apark[a->apark_h]); a->apark_h = (a->apark_h + 1) % PTV_APARK; a->apark_n--; }
+    hring_clear(a);
     afmt_q_reset(a);
     av_thread_message_queue_set_err_send(a->audio_q, AVERROR_EOF);   /* unblock demux (a SENDER) */
     { int i; for (i = 0; i < a->n_out; i++) {        /* EOF marker to each muxer */
