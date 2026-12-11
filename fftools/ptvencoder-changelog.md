@@ -5,6 +5,36 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre4 — 2.3.0-pre3 + frame-sync fixes from the first 2.3 sandbox soak (T-578, T-582, T-584, T-586, T-587)
+
+**Fixes only** (no new feature): the pre3 soak on glo-8 found two channels whose picture stalled for a long time after a
+source event; a third case was found while fixing the second, two more by the pre4 gates (T-586, T-587).
+- **T-578: a picture ahead after the frame queue dropped is a catch-up cut.** A bank retiring onto a full frame queue
+  (the video_q bank decoding in one burst) left the 2.3 slot rule waiting for an "ahead" picture while the full queue went
+  on dropping everything behind it (glo-8 ACE_TV: about 0.2 new pictures a second on air for 832 s). The drop is the
+  catch-up: D is cut so that picture is the next one shown, `[PTV-TL] D a -> b s (catch-up cut: the frame queue dropped
+  its oldest pictures)`; a run of cuts is counted into one line when the drops stop.
+- **T-582: re-lock when the source's video time goes back.** A video step kept as sent backwards (the timeline's
+  "single-stream step, labels as sent") made every new picture look like the surplus of a faster source (content already
+  shown) and it was dropped until the content passed the last one shown (glo-8 AFC-ANG-ONEPA-TV+M: 2 h black after an
+  85 min loss). The surplus discard is bounded to 1 s behind the content shown; further behind, the clock re-locks at
+  once at its fixed delay, `[PTV-TL] D a -> b s (re-lock: the source's time went back)`.
+- **T-584: a source time before the house origin keeps its own content index.** After a step back further than the
+  channel had run, every picture's content index was clamped to 0: one picture shown, the rest discarded (frozen
+  picture). The index is kept (negative); captions keep the old stamp; a SCTE-35 cue is dropped only when it would be
+  placed before the output's start (it was: labelled before the anchor, so every cue after such a step was lost).
+- **T-586: the sound of the first pictures after a source restart is kept.** Real sound arriving while the source still
+  holds is not fed (the hold fill covers the track; damaged fragments must not pile up). With T-582 the picture comes back
+  at once, and a source whose sound returns ahead of its picture lost the sound of its first pictures (gate key
+  vt-vfgap/sync_vfirst_18: two flashes without their beep). The newest 2 s of that sound are kept and fed first when the
+  source is back; what the fill already played is trimmed at the door as before. `[PTV-SRC] aK(inN) the source is back:
+  the last N s of its sound from the hold (M frames) fed first`.
+- **T-587: the re-lock needs a run of pictures, not one straggler.** A source whose time went back sends a run of
+  pictures behind the content shown; one late picture from before a gap, decoded after the first picture after it, is
+  not that (gate key vt-cap-awe/gap_20, a real AWE capture: re-locked on it, the sound was placed 21 s late and the
+  output stayed silent 21 s after the return). The re-lock now waits for 1 s of pictures in a row more than 1 s behind;
+  a straggler is dropped as before.
+
 ## 2.3.0-pre3 — 2.3.0-pre2 + the 2.2.6 / 2.2.7 fixes (T-562, T-567, T-570); the first 2.3 soak candidate
 
 **No new 2.3 feature** (owner 2026-12-08: soak 2.3 first, then the features): this pre carries the fixes released on the

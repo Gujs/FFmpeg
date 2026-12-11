@@ -203,6 +203,8 @@ typedef struct DlvGate {
 #define PTV_MAX_AUDIO 8    /* max transcoded audio output tracks (multi-language, multiview slots) */
 #define PTV_APARK 2048      /* per-track parked decoded frames (mosaic sound bound): ~43 s of 21 ms frames */
 #define PTV_APARK_SPAN_US 6000000   /* 2.1 T-411 pre6: the sound line's depth in content (the slot's picture queue: ~5.3 s) */
+#define PTV_HRING 256       /* T-586: frames kept from a hold (bounded by PTV_HRING_US) */
+#define PTV_HRING_US 2000000
 #define PTV_AQ_PREROLL 1024 /* per-track pre-h0 audio buffer (frames, ~21s @47fps): preserve a slot's audio head
                             * while its video decodes its first frame (sets h0), instead of dropping
                             * it (which made that slot's audio start ~h0-acquire-delay late). Bounded
@@ -1316,6 +1318,12 @@ typedef struct AudioState {
     int              nbs_rel_pend;                    /* 2.3: single input, a real frame came: the fill is released when one passes the door */
     int              hold_cls_seq0;                   /* 2.3: g_rj_cls_seq when this hold fill began (T-315 burst test) */
     int              hold_drop_n;                     /* 2.3: frames not fed while the hold fill owns the track */
+    /* 2.3.0-pre4 T-586: the newest real frames not fed in the hold (<= PTV_HRING_US of sound), fed when the source is
+     * back: a source that returns with its sound first keeps the sound of its first pictures (the door trims what the
+     * fill already played) */
+    AVFrame         *hring[PTV_HRING];
+    int              hring_h, hring_n;
+    int64_t          hring_us;
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
     /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that follow where the video is
