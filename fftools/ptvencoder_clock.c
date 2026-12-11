@@ -1505,6 +1505,7 @@ void *output_thread(void *arg)
          * ticks: starvation, the source a hair slower) and the resync guard (the map left every picture unshowable). */
         int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
         int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
+        int64_t back_run = 0;                       /* T-582: pictures in a row more than PTV_SURPLUS_US behind the cursor */
         if (v->is_master)
             ptv_pmap_rate(v->out_fps);
 
@@ -1607,18 +1608,32 @@ void *output_thread(void *arg)
                     vg_fd_last = v->framedrop_src ? *v->framedrop_src : v->framedrop;
                     if (hc != PTV_NO_CI && hc <= last_content_vpts &&
                         (last_content_vpts - hc) * v->tick_dur_us <= PTV_SURPLUS_US) {
+                        back_run = 0;
                         v->decim++;                             /* content already shown: surplus of a faster source */
                         av_frame_free(&f);
                         continue;
                     }
+                    if (hc == PTV_NO_CI || hc > last_content_vpts)
+                        back_run = 0;
+                    else if (++back_run * v->tick_dur_us < PTV_SURPLUS_US) {
+                        /* T-587 (pre4 gate, vt-cap-awe/gap_20): a source whose time went back sends a RUN of such
+                         * pictures; one late straggler (a pre-gap picture decoded after the post-gap one already on
+                         * air, 21 s behind it) is dropped as before — re-locked on it, the sound of the next 21 s was
+                         * placed 21 s late and the output was silent until it came due */
+                        v->decim++;
+                        av_frame_free(&f);
+                        continue;
+                    }
                     if (hc != PTV_NO_CI && hc <= last_content_vpts) {
+                        back_run = 0;
                         /* 2.3.0-pre4 T-582: further behind the content already shown than any surplus can be = the
                          * source's time went back and the timeline kept the step as sent (a video step apart from the
                          * audio's: glo-8 TV+M 2026-12-10, video -7192.8 s / audio -7157.6 s after a 85 min loss). The
                          * surplus rule above dropped every picture until the content passed the last one shown again:
                          * 7148 s of held picture and black while 25 pictures a second decoded. A frame synchronizer
-                         * re-locks at once at its fixed delay, as for a picture far ahead (below): the map puts this
-                         * picture one cushion ahead of the house, and the decimation cursor starts over from it */
+                         * re-locks at its fixed delay once PTV_SURPLUS_US of pictures in a row lie this far back, as for
+                         * a picture far ahead (below): the map puts this picture one cushion ahead of the house, and the
+                         * decimation cursor starts over from it */
                         if (v->is_master)
                             ptv_pmap_set(su, last_vpts + 1 + (int64_t)sp_cap(v, base_sp) - hc,
                                          "re-lock: the source's time went back");
