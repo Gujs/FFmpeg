@@ -498,7 +498,13 @@ const char *ptv_hb_name(int pos)
  * armed by ONE stall (g_bank_lone) does not top up and retires after 10 min unless a second comes within 30 min. PTV_NO_AUTOBANK reverts to advisor-only;
  * an explicit PTV_PREROLL_MS deep prime keeps working and pre-fills at startup as before.
  * Single-input live only (mosaic slots ride cadence-residence starvation-slip; mv bank later). */
-static int     g_autobank = 1;
+/* 2.3.0-pre6 (T-589 = T-552 b, owner 2026-12-04: the burst buffer is per-channel OPT-IN): OFF by default. On 2.3.0-pre4/pre5
+ * glo-8 SOFAST TOLLY_TV / ACE_TV every 2-5 s source hole counted as a stall, the bank grew to 9 s on a regulated input
+ * (D 0.5 s): 225 pictures against a 160-picture frame queue, the rest queued as packets in front of the decoder ([PTV-FQBP]
+ * after every hole), and a small burst then overflowed the full queue into a catch-up cut ([PTV-FRAMEQ], D -1.4 s on pre5,
+ * -19.4 s in 48 h on pre4) = a delay grown and cut back, against the fixed-delay frame sync. A channel that needs depth
+ * opts in with -regulate D (fixed); PTV_AUTOBANK=1 brings the old escalation back (A/B), PTV_NO_AUTOBANK is now the default. */
+static int     g_autobank = 0;
 int64_t g_cushion_max_ms = 12000;      /* PTV_CUSHION_MAX_MS: bank ceiling (owner: >12s stalls are
                                                * upstream INCIDENTS to surface, not absorb; also = startup
                                                * darkness after every restart if baked into a preroll) */
@@ -7687,6 +7693,7 @@ int main(int argc, char **argv)
     if (getenv("PTV_NO_AUDIO_FOLLOW")) g_audio_follow = 0;  /* A/B: multiview audio uses old floored/capped async skew */
     if (getenv("PTV_NO_H0_AT_DISPLAY")) g_h0_at_display = 0; /* A/B: multiview anchors h0 at first DECODE, not first DISPLAY */
     /* PTV_PREROLL_MS / PTV_VIDEOQ / PTV_CUSHION_MAX_MS / PTV_BANK_DECAY_S parses moved to resolve_cushions() (0.9.18 M1) */
+    if (getenv("PTV_AUTOBANK") && atoi(getenv("PTV_AUTOBANK")) > 0) g_autobank = 1;   /* 2.3.0-pre6 T-589: opt-in */
     if (getenv("PTV_NO_AUTOBANK")) g_autobank = 0;
     if (getenv("PTV_NO_MV_CCVMAP")) g_mv_ccvmap = 0;   /* 2.0.2 T-396 */
     if (getenv("PTV_NO_VMAP")) g_vmap = 0;            /* 2.0.0 T-100: copies + captions on the read-time skew again */
