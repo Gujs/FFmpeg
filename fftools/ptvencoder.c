@@ -1054,9 +1054,16 @@ int vring_lookup(VOutRing *r, int64_t want_src, int64_t out_hint, int64_t *out_v
         found = 0;
     /* 2.2.1 T-486: right after a backward step the audio's label may not have been shown yet on the new timeline — the
      * only match is the old timeline's picture, shown seconds away (vt-vfgap: one -11680 ms reading, then 0 ms). A
-     * picture shown more than 5 s (the sync check's cap) from the sound is not its picture: no pairing for this frame */
-    if (found && out_hint != AV_NOPTS_VALUE && (bo - out_hint > 5000000 || out_hint - bo > 5000000))
-        found = 0;
+     * picture shown more than 5 s (the sync check's cap) from the sound is not its picture: no pairing for this frame.
+     * 2.3.0-pre6 T-593: compared where the sound's content C is shown by this picture's lag (bo + C - bs), not the
+     * picture's own show time: with a deep frame queue (160 pictures = 6.4 s at 25 fps) the newest picture shown is
+     * that far behind the sound, every frame was refused and the check never decided (glo-8 ACE_TV / TOLLY_TV: 'no
+     * picture pairs with this sound' for hours while the queue sat at its cap). A label match (bs ~ C) reads as before */
+    if (found && out_hint != AV_NOPTS_VALUE) {
+        int64_t at = bo + (want_src - bs);
+        if (at - out_hint > 5000000 || out_hint - at > 5000000)
+            found = 0;
+    }
     pthread_mutex_unlock(&r->lock);
     if (found) { *out_v = bo; *matched_src = bs; }
     return found ? 0 : -1;

@@ -381,7 +381,10 @@ void ptv_print_log_legend(int full)
         "                 | STEPPED (25 ms .. 5 s stepped out of the audio labels once) | would step ... not\n"
         "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1) | beyond the 5 s\n");
     av_log(NULL, AV_LOG_INFO,
-        "                 cap | no steady reading. Prints the lipsync= sensor's value to compare.\n"
+        "                 cap | no steady reading | gave up N s after it (2.3.0-pre6 T-593: no decision 60 s after\n"
+        "                 the last event — said once with the reason, not stepped). A step under 60 ms needs 5 s of\n"
+        "                 agreeing readings (2.3.0-pre6 T-590: not a damaged source's own label wobble). Prints the\n"
+        "                 lipsync= sensor's value to compare.\n"
         "                 A mosaic slot (2.2.3 T-515): vring = the slot's realized picture lag against the place\n"
         "                 its sound went to, its delay line counted (the paired picture's own lag only when it\n"
         "                 is off the realized lag by more than 100 ms)\n"
