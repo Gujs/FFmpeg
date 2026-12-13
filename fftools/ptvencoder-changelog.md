@@ -5,6 +5,18 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre5 — 2.3.0-pre4 + one hole, one behaviour (T-579)
+
+**Fixes only** (no new feature), from the pre4 sandbox soak and the T-578 investigation.
+- **T-579: a hole the audio crosses first is one program event, like one the video crosses first.** A hole whose first
+  packet after it was audio was kept on the audio alone (`hole kept — J … within its own silence`); the video then crossed
+  as a `single-stream step, labels as sent`: no program event, so the delay was never decided and a deep backlog of
+  pictures waited the hole out behind the house (`[PTV-FQBP]`, then `[PTV-FRAMEQ]` and catch-up cuts). The same hole
+  resumed on a video packet was one event with `D a -> b s (… new content ahead of the house …)`. An audio that kept the
+  hole alone within the last 3 s, by about the video's jump, now counts as the video's partner — one program event, the
+  delay decided at once — and its silence counts as wall evidence of the same outage (otherwise one picture was erased
+  and the sound ran 40 ms off).
+
 ## 2.3.0-pre4 — 2.3.0-pre3 + frame-sync fixes from the first 2.3 sandbox soak (T-578, T-582, T-584, T-586, T-587)
 
 **Fixes only** (no new feature): the pre3 soak on glo-8 found two channels whose picture stalled for a long time after a

@@ -85,6 +85,7 @@ typedef struct TlStream {
     int     mute, mute_old;                   /* muted now / before this window's decision (its held old-path packets) */
     int64_t mute_wc, mute_rep;                /* since when; the offset its steps since would need (adopted at the bound) */
     int64_t hk_us, hk_wc;                     /* T-481: the hole this stream kept alone (within its own silence) and when */
+    int64_t hk_sil;                           /* T-579: that silence (its wall evidence of the outage) */
     int     clk_ok;                           /* clk_ref is set */
     int64_t clk_ref;                          /* the source's own A/V label offset: its labels (less a big offset) minus the
                                                * video's path at the same arrival time, while it is on the program clock */
@@ -734,7 +735,7 @@ static void tl_pmap_decide(DemuxArgs *d, PtvTimeline *t, int64_t s_new, int64_t 
 static int close_window(DemuxArgs *d, PtvTimeline *t)
 {
     int si, vs = d->vstream, n_aud_cross = 0, n_aud_flow = 0, prog_event = 0, dmg = 0;
-    int64_t k_old = t->k_us, k_new = t->k_us, J = 0, W = 0, keep = 0, erase = 0, fd = 0, dspan = 0;
+    int64_t k_old = t->k_us, k_new = t->k_us, J = 0, W = 0, keep = 0, erase = 0, fd = 0, dspan = 0, hk_w = 0;
     int64_t va = AV_NOPTS_VALUE, vb = AV_NOPTS_VALUE, first_new_wc = INT64_MAX, nw = av_gettime_relative(), vref = 0;
     const char *cls = "outlier";
     /* T-431: a partner silent through the whole TL_WIN_SIL_US window no longer flows — no partner to wait for (a video
@@ -768,6 +769,19 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 n_aud_cross++;
         } else if (s->res == 1)
             n_aud_cross++;
+        else if (vs >= 0 && vs < t->nst && t->st[vs].res == 1 && s->hk_wc && t->open_wc - s->hk_wc <= 3000000) {
+            /* 2.3 T-579 (one hole, one behaviour: proposed 2026-12-11, owner "ok, continue" 2026-12-13): the audio kept this outage's hole alone before the
+             * window opened (its first packets after it, within its own silence) and flows on its new path — it does not
+             * cross here, but it is the video's partner all the same: one program event, as when the video crosses first.
+             * Taken as no partner, the video went out "single-stream step, labels as sent": no D decision, a deep queue
+             * waited the hole out behind the house (sync_gap_3 under a fast-source backlog: [PTV-FQBP] -> [PTV-FRAMEQ]) */
+            const TlStream *v = &t->st[vs];
+            int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
+            if (llabs(s->hk_us - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)) {
+                n_aud_cross++;
+                hk_w = FFMAX(hk_w, s->hk_sil);   /* its silence is wall evidence of the same outage (below) */
+            }
+        }
     }
     for (si = 0; si < t->nheld; si++)
         if (t->held[si].path == 1 && t->held[si].wc < first_new_wc)
@@ -852,6 +866,10 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         W  = (atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 || (int64_t)g_preroll_ms >= 4000) ? 0 :
              FFMAX(input_wall_gap(t, first_new_wc),
                    vlw && first_new_wc != INT64_MAX && first_new_wc - vlw >= g_gap_min_us ? first_new_wc - vlw : 0);
+        /* T-579: an audio partner that kept this hole alone carries its labels as sent: its silence counts as the outage's
+         * wall too, so the video keeps the same hole (W short of J by a picture erased one: the sound 40 ms off after) */
+        if (!(atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 || (int64_t)g_preroll_ms >= 4000))
+            W = FFMAX(W, hk_w);
         /* T-467: damage near the EVENT (the window's open), not its close — a big step's window waits up to 3 s for its
          * partner; counted from the close, the corrupt datagram at the step aged out and its lost picture was erased with
          * the step (an own-clock audio 40 ms late for good: vt-ap-ownp, the audio silent inside the window) */
@@ -1452,6 +1470,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         t->ev_n++;
         s->hk_us = s_us - (s->last_us + s->step_us);   /* T-481: part of the outage a later program event may complete */
         s->hk_wc = nw;
+        s->hk_sil = nw - s->last_wc;
         av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d event #%"PRId64" (stream %d): hole kept — J %+.3f s within its own silence of "
                "%.3f s, labels as sent, no window\n", d->rsync_slot, t->ev_n, si,
                (s_us - (s->last_us + s->step_us)) / 1e6, (nw - s->last_wc) / 1e6);
