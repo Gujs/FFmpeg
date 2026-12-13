@@ -1453,6 +1453,7 @@ void *output_thread(void *arg)
         int base_sp   = n_prime > 2 ? n_prime : 4;                    /* safety floor = the resolved preroll */
         int raised_sp = (v->tick_dur_us > 0) ? (int)(g_cp.cushion_raised_us / v->tick_dur_us) : base_sp;
         int64_t ep_last_us = 0, ep_prev_us = 0;                       /* starvation-episode wall times (grow gate) */
+        int64_t pd_s = 0, pd_e = 0;                                   /* T-589: the episode awaiting its hole check */
         int64_t rr_starve_since = 0, rr_last_rel = 0;                 /* 1.0.1-pre8 (b): ratchet-release detector state */
         int64_t sh_starve_since = 0, sh_last = 0;                     /* 1.0.1-pre8 (c): self-heal detector state */
         int64_t cr_starve_since = 0, cr_ok_since = 0, cr_last_rel = 0;/* 1.0.1-pre10 (e): cushion-release detector state */
@@ -1974,24 +1975,33 @@ void *output_thread(void *arg)
                      * its PCR jumped) is lost content played at its moment, not late delivery — a deeper cushion cannot
                      * bring it back and only adds delay (the frame synchronizer keeps ONE fixed delay). Counted, two such
                      * holes (TOLLY_TV glo-8: 2.5 s + 3.1 s, 4.6 min apart) raised the target 25 -> 100 frames and the servo
-                     * ran the house 0.6 % slow to fill it: +3 s of latency for good. The hole is seen when the source
-                     * resumes, inside the episode or up to 2 s before it began */
-                    if (ep > 0) {
-                        int64_t hw = atomic_load_explicit(&g_reg_hole_wc, memory_order_relaxed);
-                        if (hw && hw >= nw - ep - 2000000)
-                            ep = 0;
+                     * ran the house 0.6 % slow to fill it: +3 s of latency for good. An episode is judged 3 s after it ended
+                     * (the regulator may see the hole's PCR just after the first resumed pictures), against the windows the
+                     * holes play in on the release timeline (ptv_reg_hole_overlaps) */
+                    {
+                        int64_t ev_s = 0, ev_e = 0;
+                        if (pd_e && (ep > 0 || nw - pd_e >= 3000000)) {
+                            ev_s = pd_s; ev_e = pd_e; pd_e = 0;
+                        }
+                        if (ep > 0) {
+                            pd_s = nw - ep; pd_e = nw;
+                        }
+                        if (ev_e && ptv_reg_hole_overlaps(ev_s, ev_e))
+                            ev_e = 0;
+                        ep = ev_e ? ev_e - ev_s : 0;
+                        if (ep > 0) {                                 /* a >=200ms starvation episode, no hole */
+                            ep_prev_us = ep_last_us; ep_last_us = ev_e;
+                            /* 1.0.1-pre10 (e): 10min GROW suppression after a CUSHION_RELEASE —
+                             * under a persistent decode deficit the very next episode pair would
+                             * re-GROW seconds after the release and the pair would flap once a
+                             * minute; while the contradiction persists the tier belongs at base.
+                             * cr_last_rel stays 0 when PTV_NO_CUSHREL (condition unchanged). */
+                            if (g_curt.cur_sp < raised_sp && ep_prev_us && ev_e - ep_prev_us < 3600LL * 1000000 &&
+                                (!cr_last_rel || nw - cr_last_rel >= 600LL * 1000000))
+                                cushion_escalate(CUSHION_GROW, ev_e - ep_prev_us, ep);
+                        }
                     }
-                    if (ep > 0) {                                     /* a >=200ms starvation episode just ended */
-                        ep_prev_us = ep_last_us; ep_last_us = nw;
-                        /* 1.0.1-pre10 (e): 10min GROW suppression after a CUSHION_RELEASE —
-                         * under a persistent decode deficit the very next episode pair would
-                         * re-GROW seconds after the release and the pair would flap once a
-                         * minute; while the contradiction persists the tier belongs at base.
-                         * cr_last_rel stays 0 when PTV_NO_CUSHREL (condition unchanged). */
-                        if (g_curt.cur_sp < raised_sp && ep_prev_us && nw - ep_prev_us < 3600LL * 1000000 &&
-                            (!cr_last_rel || nw - cr_last_rel >= 600LL * 1000000))
-                            cushion_escalate(CUSHION_GROW, nw - ep_prev_us, ep);
-                    } else if (g_curt.cur_sp > base_sp && ep_last_us && nw - ep_last_us > 6LL * 3600 * 1000000) {
+                    if (!ep && !pd_e && g_curt.cur_sp > base_sp && ep_last_us && nw - ep_last_us > 6LL * 3600 * 1000000) {
                         cushion_escalate(CUSHION_SHRINK, 0, 0);
                     }
                 }

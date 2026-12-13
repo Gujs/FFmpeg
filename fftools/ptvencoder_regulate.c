@@ -229,6 +229,34 @@ static void reg_bursty(Regulator *r, int64_t now)
 /* the packet's 33-bit PCR base when it carries one on the regulated PID, else -1. 2.2 T-439: a PID that carries a PCR
  * after the regulated one has carried none for 1 s takes over (the provider moved the PCR with its video:
  * sync_vpidmove_30, 0x100 -> 0x1e1 — the schedule stopped and the input ran unregulated from the move on) */
+/* 2.3.0-pre6 T-589: the last holes the regulator measured, as the wall-time window their missing content PLAYS in
+ * (the release timeline: the hole's schedule, not its arrival). The output's cushion trigger asks whether a frame_q
+ * starvation lay in one: lost content played at its moment, no late delivery a deeper cushion could absorb. */
+static pthread_mutex_t hole_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t         hole_s[4], hole_e[4];
+static int             hole_n;
+
+static void hole_note(int64_t s, int64_t e)
+{
+    pthread_mutex_lock(&hole_lock);
+    hole_s[hole_n & 3] = s;
+    hole_e[hole_n & 3] = e;
+    hole_n++;
+    pthread_mutex_unlock(&hole_lock);
+}
+
+int ptv_reg_hole_overlaps(int64_t s, int64_t e)
+{
+    int i, hit = 0;
+    pthread_mutex_lock(&hole_lock);
+    for (i = 0; i < 4 && i < hole_n; i++)           /* the queue empties after the window opens (the pictures already
+                                                     * decoded play first) and refills just after it closes */
+        if (hole_e[i] && s <= hole_e[i] + 1000000 && e >= hole_s[i] - 500000)
+            hit = 1;
+    pthread_mutex_unlock(&hole_lock);
+    return hit;
+}
+
 static int64_t ts_pcr(Regulator *r, const uint8_t *p, int64_t now)
 {
     int pid = ((p[1] & 0x1f) << 8) | p[2];
@@ -480,7 +508,12 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
              * its schedule: the hole plays at its moment and the hold stays D. Continuing the schedule here ate the hold at
              * every hole (a Stingray replay: held 8 -> 163 s, FIFO drops, 13 freezes vs 3 unregulated) */
             r->acc += d;
-            atomic_store_explicit(&g_reg_hole_wc, now, memory_order_relaxed);   /* T-589: no cushion GROW for it */
+            /* T-589: its window on the release timeline, for the cushion trigger — only a hole the arrivals confirm
+             * (they stopped about as long), on a trusted clock and not the first PCR after a PID move */
+            if (!r->pid_moved && !r->untrusted && stop >= dus - FFMAX(500000, dus / 4)) {
+                int64_t rdue = r->anchor_t + av_rescale(r->acc, 1000000, 90000);
+                hole_note(rdue - dus, rdue);
+            }
             if (r->fe_on && !r->untrusted)          /* T-471: the clock ran on through the hole */
                 fe_feed(r, dus, now);
             if (!r->pid_moved && !r->untrusted && now - r->jump_log_wc >= 10000000) {   /* T-444: not the shadow's */

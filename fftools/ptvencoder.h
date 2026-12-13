@@ -1926,7 +1926,6 @@ extern int64_t g_cushion_max_ms;
 extern int64_t g_bank_decay_us;
 extern _Atomic int     g_bank_pkts;
 extern _Atomic int64_t g_bank_us;
-extern _Atomic int64_t g_reg_hole_wc;
 extern _Atomic int64_t g_bursty_until;
 int ptv_src_bursty(void);   /* 2.3.0-pre6 T-589: bank armed, or classified bursty with the auto-bank off */
 extern _Atomic int     g_bank_lone;
@@ -2241,6 +2240,8 @@ void dlv_video_cfg(DlvGate *g, int64_t band_us, int64_t cap_us, int vmaxq);   /*
 int  dlv_video_deliver(DlvGate *g, AVPacket *pkt, int64_t dts_us);            /* §7.5b: video output thread only */
 void dlv_video_drain(DlvGate *g);                                             /* §7.5b: video output thread only */
 void cushion_escalate(CushionEvent ev, int64_t a0, int64_t a1);
+/* 2.3.0-pre6 T-589: did a hole the regulator measured play out (release timeline, wall us) within [s, e]? */
+int ptv_reg_hole_overlaps(int64_t s, int64_t e);
 int  ptv_fq_startup_lossless(void);
 void ptv_startup_on_air(int64_t vo_us, int64_t tick_us);
 /* 2.0.0 [PTV-START] start-up timing (wall, av_gettime_relative): process start, source live (in0), set-up done
