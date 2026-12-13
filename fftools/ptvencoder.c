@@ -503,13 +503,21 @@ const char *ptv_hb_name(int pos)
  * (D 0.5 s): 225 pictures against a 160-picture frame queue, the rest queued as packets in front of the decoder ([PTV-FQBP]
  * after every hole), and a small burst then overflowed the full queue into a catch-up cut ([PTV-FRAMEQ], D -1.4 s on pre5,
  * -19.4 s in 48 h on pre4) = a delay grown and cut back, against the fixed-delay frame sync. A channel that needs depth
- * opts in with -regulate D (fixed); PTV_AUTOBANK=1 brings the old escalation back (A/B), PTV_NO_AUTOBANK is now the default. */
+ * opts in with -regulate D (fixed); PTV_AUTOBANK=1 brings the old escalation back (A/B; PTV_NO_AUTOBANK still wins). With the bank off the input is still
+ * classified bursty where the bank would have armed (g_bursty_until): the clock estimator stays barred there. */
 static int     g_autobank = 0;
 int64_t g_cushion_max_ms = 12000;      /* PTV_CUSHION_MAX_MS: bank ceiling (owner: >12s stalls are
                                                * upstream INCIDENTS to surface, not absorb; also = startup
                                                * darkness after every restart if baked into a preroll) */
 int64_t g_bank_decay_us = 3600 * 1000000LL;   /* PTV_BANK_DECAY_S: quiet time before the bank drops (pre20: 6 h -> 1 h) */
 _Atomic int     g_bank_pkts;           /* >0 = deep-bank semantics armed (master rung blocking push) */
+_Atomic int64_t g_bursty_until;        /* 2.3.0-pre6 T-589: auto-bank off = the input still CLASSIFIED bursty until
+                                         * this wall time (us): the clock estimator's guards key on it, not on a bank */
+int ptv_src_bursty(void)
+{
+    return atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 ||
+           av_gettime_relative() < atomic_load_explicit(&g_bursty_until, memory_order_relaxed);
+}
 _Atomic int64_t g_bank_us;             /* current bank TARGET (us) — stats/log readout */
 _Atomic int     g_bank_lone;           /* 2.0.0-pre20: armed by ONE stall — no top-up, retires after 10 min quiet */
 _Atomic int     g_vq_elems;            /* video_q depth (pkts), demux-updated — the bank ACTUAL readout */

@@ -1077,11 +1077,12 @@ static int64_t house_rate_corr_ppm(HouseRateState *hr, const RateEstimator *est,
          * estimator's smooth-delivery assumption — its clump windows alias into a bogus
          * offset (Unique TV latched cf=+28450ppm -> followed +2% fast -> drained the very
          * bank that absorbs the clumps). Never follow while the bank is armed. */
-        if (atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0) {
+        if (ptv_src_bursty()) {   /* 2.3.0-pre6 T-589: bank armed, or bursty with the bank off (as before: no follow) */
             if (hr->cf_following) {
                 hr->cf_following = 0;
                 av_log(NULL, AV_LOG_WARNING,
-                       "[PTV-CLOCK] BURSTY channel (bank armed) — follow released, estimator untrusted\n");
+                       "[PTV-CLOCK] BURSTY channel (%s) — follow released, estimator untrusted\n",
+                       atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 ? "bank armed" : "stalls");
             }
         } else
         /* 2.0.1 T-090 (measured on the fleet 2026-10-08): delivery jitter of ±80–100 ms makes the coarse estimator

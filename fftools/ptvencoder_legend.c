@@ -149,8 +149,9 @@ void show_help_default(const char *opt, const char *arg)
         "    PTV_VIDEOQ=N        demux->decode packet-queue depth (default 512; raise with deep preroll)\n"
         "    PTV_FRAMEQ=N        decode->output frame-buffer capacity (default 160, slots only)\n"
         "    PTV_CUSHION_MS=N    adaptive cushion RAISED tier (default 4000, grows on repeated starvation)\n"
-        "    PTV_CUSHION_MAX_MS  AUTO-BANK ceiling (default 12000): bursty channels self-escalate a\n"
-        "                        compressed video_q bank to 1.5x their worst stall — no env needed\n"
+        "    PTV_CUSHION_MAX_MS  AUTO-BANK ceiling (default 12000): with PTV_AUTOBANK=1 bursty channels\n"
+        "                        self-escalate a compressed video_q bank to 1.5x their worst stall\n"
+        "                        (2.3.0-pre6: off by default — the burst buffer is opt-in, -regulate D)\n"
         "    PTV_DELIVERY_CAP_MS / PTV_DELIVERY_MAXQ   audio delivery-gate sizing (auto-sized normally)\n"
         "    PTV_RSS_CAP_MB=N    process RSS ceiling (default 8192; 0 disables): [PTV-MEMCAP] warn at\n");
     av_log(NULL, AV_LOG_INFO,
@@ -531,7 +532,10 @@ void ptv_print_log_legend(int full)
     av_log(NULL, AV_LOG_INFO,
         "health events (always-on):\n"
         "  [PTV-BURSTY]   per-minute delivery-stall status (count + worst gap + bank state) while a\n"
-        "                 channel is bursty-classified; also the auto-bank escalation advisor.\n"
+        "                 channel is bursty-classified; also the advisor for the -regulate opt-in.\n"
+        "                 2.3.0-pre6: the auto-bank is off by default — an unregulated input says\n"
+        "                 '... — no bank (the burst buffer is opt-in: -regulate D)'; the clock\n"
+        "                 estimator stays frozen while the input is bursty, bank or not.\n"
         "                 A -regulate input reports it as 'inK ... at the input — regulated: A-B s\n"
         "                 held (D d s)', measured where the source arrives (its demuxer sees a paced\n"
         "                 stream); A near 0 = the delay barely covers the gaps. A mosaic slot\n"
@@ -715,7 +719,8 @@ void ptv_print_log_legend(int full)
         "  PTV_TEST_* / PTV_CCTEST_* / PTV_MUXTEST_* / PTV_MUXDIAG variables, never on fleet channels\n"
         "defaults (2.1): the program timeline (one classifier per input, 2.3: one program map D on single\n"
         "  input, mosaic frame synchronizers) + WUCR occupancy pacing + REPRIME fast refill + ADAPTIVE cushion + delivery\n"
-        "  gate (single & mosaic) + AUTO-BANK + clock-follow + cadence decimation are all ON — no env\n"
+        "  gate (single & mosaic) + clock-follow + cadence decimation are all ON — no env (2.3.0-pre6: AUTO-BANK\n"
+        "  is OFF, opt-in PTV_AUTOBANK=1; a channel that needs burst depth sets -regulate D)\n"
         "  needed for the production posture.\n"
         "  Reverts: PTV_NO_WUCR · PTV_NO_REPRIME · PTV_NO_ADAPTIVE ·\n"
         "  PTV_NO_DELIVERY_MV · PTV_AUTOBANK=1 · PTV_NO_CLOCKFOLLOW ·\n"
