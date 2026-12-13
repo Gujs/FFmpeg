@@ -233,14 +233,15 @@ static void reg_bursty(Regulator *r, int64_t now)
  * (the release timeline: the hole's schedule, not its arrival). The output's cushion trigger asks whether a frame_q
  * starvation lay in one: lost content played at its moment, no late delivery a deeper cushion could absorb. */
 static pthread_mutex_t hole_lock = PTHREAD_MUTEX_INITIALIZER;
-static int64_t         hole_s[4], hole_e[4];
+#define HOLE_RING 16                                /* holes are >= 1 s apart: 16 outlive any hold D + the 3 s verdict */
+static int64_t         hole_s[HOLE_RING], hole_e[HOLE_RING];
 static int             hole_n;
 
 static void hole_note(int64_t s, int64_t e)
 {
     pthread_mutex_lock(&hole_lock);
-    hole_s[hole_n & 3] = s;
-    hole_e[hole_n & 3] = e;
+    hole_s[hole_n % HOLE_RING] = s;
+    hole_e[hole_n % HOLE_RING] = e;
     hole_n++;
     pthread_mutex_unlock(&hole_lock);
 }
@@ -249,9 +250,10 @@ int ptv_reg_hole_overlaps(int64_t s, int64_t e)
 {
     int i, hit = 0;
     pthread_mutex_lock(&hole_lock);
-    for (i = 0; i < 4 && i < hole_n; i++)           /* the queue empties after the window opens (the pictures already
-                                                     * decoded play first) and refills just after it closes */
-        if (hole_e[i] && s <= hole_e[i] + 1000000 && e >= hole_s[i] - 500000)
+    for (i = 0; i < HOLE_RING && i < hole_n; i++)   /* the queue empties inside the window (after the pictures already
+                                                     * decoded have played) and refills just after it closes: an episode
+                                                     * that STARTS after the window is another one */
+        if (hole_e[i] && s <= hole_e[i] + 300000 && e >= hole_s[i])
             hit = 1;
     pthread_mutex_unlock(&hole_lock);
     return hit;
@@ -510,8 +512,9 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             r->acc += d;
             /* T-589: its window on the release timeline, for the cushion trigger — only a hole the arrivals confirm
              * (they stopped about as long), on a trusted clock and not the first PCR after a PID move */
-            if (!r->pid_moved && !r->untrusted && stop >= dus - FFMAX(500000, dus / 4)) {
-                int64_t rdue = r->anchor_t + av_rescale(r->acc, 1000000, 90000);
+            if (!r->pid_moved && !r->untrusted && stop < INT64_MAX / 4 &&       /* not the reopen sentinel */
+                stop >= dus - FFMAX(500000, dus / 4)) {
+                int64_t rdue = FFMAX(r->anchor_t + av_rescale(r->acc, 1000000, 90000), now);   /* overdue = sent now */
                 hole_note(rdue - dus, rdue);
             }
             if (r->fe_on && !r->untrusted)          /* T-471: the clock ran on through the hole */
