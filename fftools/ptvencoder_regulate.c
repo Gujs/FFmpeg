@@ -233,16 +233,19 @@ static void reg_bursty(Regulator *r, int64_t now)
  * (the release timeline: the hole's schedule, not its arrival). The output's cushion trigger asks whether a frame_q
  * starvation lay in one: lost content played at its moment, no late delivery a deeper cushion could absorb. */
 static pthread_mutex_t hole_lock = PTHREAD_MUTEX_INITIALIZER;
-#define HOLE_RING 16                                /* holes are >= 1 s apart: 16 outlive any hold D + the 3 s verdict */
+#define HOLE_RING 64                                /* a new hole replaces the one that played out first: 64 holes >= 0.6 s
+                                                     * apart outlive a hold of 35 s + the 3 s verdict */
 static int64_t         hole_s[HOLE_RING], hole_e[HOLE_RING];
-static int             hole_n;
 
 static void hole_note(int64_t s, int64_t e)
 {
+    int i, k = 0;
     pthread_mutex_lock(&hole_lock);
-    hole_s[hole_n % HOLE_RING] = s;
-    hole_e[hole_n % HOLE_RING] = e;
-    hole_n++;
+    for (i = 1; i < HOLE_RING; i++)
+        if (hole_e[i] < hole_e[k])
+            k = i;
+    hole_s[k] = s;
+    hole_e[k] = e;
     pthread_mutex_unlock(&hole_lock);
 }
 
@@ -250,10 +253,13 @@ int ptv_reg_hole_overlaps(int64_t s, int64_t e)
 {
     int i, hit = 0;
     pthread_mutex_lock(&hole_lock);
-    for (i = 0; i < HOLE_RING && i < hole_n; i++)   /* the queue empties inside the window (after the pictures already
-                                                     * decoded have played) and refills just after it closes: an episode
-                                                     * that STARTS after the window is another one */
-        if (hole_e[i] && s <= hole_e[i] + 300000 && e >= hole_s[i])
+    for (i = 0; i < HOLE_RING; i++)                 /* the queue empties inside the window (after the pictures already
+                                                     * decoded have played) and refills just after it closes. An episode
+                                                     * starting up to 1 s after the window still belongs to it (paced
+                                                     * backlog + decoded pictures can carry a short hole past its end):
+                                                     * wrongly exempting a stall right after a hole only delays a GROW to
+                                                     * the next episode, wrongly counting a hole adds delay for 6 h */
+        if (hole_e[i] && s <= hole_e[i] + 1000000 && e >= hole_s[i])
             hit = 1;
     pthread_mutex_unlock(&hole_lock);
     return hit;

@@ -1453,8 +1453,9 @@ void *output_thread(void *arg)
         int base_sp   = n_prime > 2 ? n_prime : 4;                    /* safety floor = the resolved preroll */
         int raised_sp = (v->tick_dur_us > 0) ? (int)(g_cp.cushion_raised_us / v->tick_dur_us) : base_sp;
         int64_t ep_last_us = 0, ep_prev_us = 0;                       /* starvation-episode wall times (grow gate) */
-        int64_t pd_s[5] = { 0 }, pd_e[5] = { 0 };                     /* T-589: episodes awaiting their hole check
-                                                                       * ([4] = one evicted for judging now) */
+        int64_t pd_s[17] = { 0 }, pd_e[17] = { 0 };                   /* T-589: episodes awaiting their hole check
+                                                                       * ([16] = one evicted for judging now; episodes
+                                                                       * are >= 200 ms: 16 cover the 3 s grace) */
         int64_t rr_starve_since = 0, rr_last_rel = 0;                 /* 1.0.1-pre8 (b): ratchet-release detector state */
         int64_t sh_starve_since = 0, sh_last = 0;                     /* 1.0.1-pre8 (c): self-heal detector state */
         int64_t cr_starve_since = 0, cr_ok_since = 0, cr_last_rel = 0;/* 1.0.1-pre10 (e): cushion-release detector state */
@@ -1983,12 +1984,12 @@ void *output_thread(void *arg)
                         int pi, pend = 0, force = -1;
                         if (ep > 0) {                                 /* park it in a free slot, else judge the oldest now */
                             int slot = 0;
-                            for (pi = 1; pi < 4; pi++)
+                            for (pi = 1; pi < 16; pi++)
                                 if (pd_e[pi] < pd_e[slot])
                                     slot = pi;
                             if (pd_e[slot])
                                 force = slot;
-                            pd_s[4] = pd_s[slot]; pd_e[4] = pd_e[slot];
+                            pd_s[16] = pd_s[slot]; pd_e[16] = pd_e[slot];
                             pd_s[slot] = nw - ep; pd_e[slot] = nw;
                         }
                         ep = 0;
@@ -1996,9 +1997,9 @@ void *output_thread(void *arg)
                             int64_t ev_s, ev_e;
                             int k = -1;
                             if (force >= 0) {
-                                k = 4; force = -1;
+                                k = 16; force = -1;
                             } else {
-                                for (pi = 0; pi < 4; pi++)
+                                for (pi = 0; pi < 16; pi++)
                                     if (pd_e[pi] && nw - pd_e[pi] >= 3000000 && (k < 0 || pd_e[pi] < pd_e[k]))
                                         k = pi;
                             }
@@ -2018,7 +2019,7 @@ void *output_thread(void *arg)
                                 (!cr_last_rel || ev_e - cr_last_rel >= 600LL * 1000000))
                                 cushion_escalate(CUSHION_GROW, ev_e - ep_prev_us, ep);
                         }
-                        for (pi = 0; pi < 4; pi++)
+                        for (pi = 0; pi < 16; pi++)
                             if (pd_e[pi])
                                 pend = 1;
                         if (pend)
