@@ -480,6 +480,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
              * its schedule: the hole plays at its moment and the hold stays D. Continuing the schedule here ate the hold at
              * every hole (a Stingray replay: held 8 -> 163 s, FIFO drops, 13 freezes vs 3 unregulated) */
             r->acc += d;
+            atomic_store_explicit(&g_reg_hole_wc, now, memory_order_relaxed);   /* T-589: no cushion GROW for it */
             if (r->fe_on && !r->untrusted)          /* T-471: the clock ran on through the hole */
                 fe_feed(r, dus, now);
             if (!r->pid_moved && !r->untrusted && now - r->jump_log_wc >= 10000000) {   /* T-444: not the shadow's */

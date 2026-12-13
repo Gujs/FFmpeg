@@ -511,6 +511,8 @@ int64_t g_cushion_max_ms = 12000;      /* PTV_CUSHION_MAX_MS: bank ceiling (owne
                                                * darkness after every restart if baked into a preroll) */
 int64_t g_bank_decay_us = 3600 * 1000000LL;   /* PTV_BANK_DECAY_S: quiet time before the bank drops (pre20: 6 h -> 1 h) */
 _Atomic int     g_bank_pkts;           /* >0 = deep-bank semantics armed (master rung blocking push) */
+_Atomic int64_t g_reg_hole_wc;         /* 2.3.0-pre6 T-589: wall time (us) the regulator last measured a hole (the source
+                                         * stopped as long as its PCR jumped): content lost, no delivery deficit */
 _Atomic int64_t g_bursty_until;        /* 2.3.0-pre6 T-589: auto-bank off = the input still CLASSIFIED bursty until
                                          * this wall time (us): the clock estimator's guards key on it, not on a bank */
 int ptv_src_bursty(void)

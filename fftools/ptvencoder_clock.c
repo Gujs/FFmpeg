@@ -1970,6 +1970,17 @@ void *output_thread(void *arg)
                         if (dw && dw >= nw - ep - 5000000)
                             ep = 0;
                     }
+                    /* 2.3.0-pre6 T-589: frame_q empty across a hole the regulator measured (the source stopped as long as
+                     * its PCR jumped) is lost content played at its moment, not late delivery — a deeper cushion cannot
+                     * bring it back and only adds delay (the frame synchronizer keeps ONE fixed delay). Counted, two such
+                     * holes (TOLLY_TV glo-8: 2.5 s + 3.1 s, 4.6 min apart) raised the target 25 -> 100 frames and the servo
+                     * ran the house 0.6 % slow to fill it: +3 s of latency for good. The hole is seen when the source
+                     * resumes, inside the episode or up to 2 s before it began */
+                    if (ep > 0) {
+                        int64_t hw = atomic_load_explicit(&g_reg_hole_wc, memory_order_relaxed);
+                        if (hw && hw >= nw - ep - 2000000)
+                            ep = 0;
+                    }
                     if (ep > 0) {                                     /* a >=200ms starvation episode just ended */
                         ep_prev_us = ep_last_us; ep_last_us = nw;
                         /* 1.0.1-pre10 (e): 10min GROW suppression after a CUSHION_RELEASE —

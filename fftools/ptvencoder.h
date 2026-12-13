@@ -1926,6 +1926,7 @@ extern int64_t g_cushion_max_ms;
 extern int64_t g_bank_decay_us;
 extern _Atomic int     g_bank_pkts;
 extern _Atomic int64_t g_bank_us;
+extern _Atomic int64_t g_reg_hole_wc;
 extern _Atomic int64_t g_bursty_until;
 int ptv_src_bursty(void);   /* 2.3.0-pre6 T-589: bank armed, or classified bursty with the auto-bank off */
 extern _Atomic int     g_bank_lone;
