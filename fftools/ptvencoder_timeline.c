@@ -61,6 +61,11 @@ typedef struct TlStream {
     int64_t old_end_us, new_first_us, new_last_us;
     int     new_n;
     int     win_passed;                       /* the video went on on its old path during this window (dispatched) */
+    int     wit_no;                           /* T-603: its step back went out as sent (the pictures did not run on past it) */
+    int     ret_n;                            /* T-603: its packets on its path since its last silence (capped) */
+    int     wit_n;                            /* T-603: ... at wit_us */
+    int64_t wit_us, wit_wc;                   /* T-603: its last old-path label dispatched in this window before a picture
+                                               * that ended a silence, and its arrival (AV_NOPTS_VALUE = none) */
     int64_t pass_wc;                          /* T-433: its last wall time before a stale old-path picture that ended a
                                                * silence in this window (0 = none) — W keeps the silence */
     int64_t rep_us, rep_new;                  /* label repair held on this stream (us) / this window's change of it */
@@ -220,6 +225,7 @@ static void path_take(TlStream *s, int64_t s_us, int64_t wc)
             s->step_us = s->step_us ? s->step_us + (dl - s->step_us) / 8 : dl;
     }
     s->gap1_wc = s->last_wc ? wc - s->last_wc : 0;
+    s->ret_n   = s->gap1_wc >= g_gap_min_us ? 1 : FFMIN(s->ret_n + 1, 1000);
     if (s->gap1_wc >= g_gap_min_us) {
         s->sil_us = s->gap1_wc;
         s->sil_wc = wc;
@@ -381,6 +387,51 @@ static void k_move(DemuxArgs *d, PtvTimeline *t, int64_t dk_us)
     }
     d->prog_off += av_rescale_q(dk_us, AV_TIME_BASE_Q, (AVRational){ 1, 90000 });
     t->k_us     += dk_us;
+}
+
+/* 2.3 T-603: the pictures ran on past an audio's step back: a picture of the video's old path, in this window (dispatched
+ * or held, on an established path), arrived at or after `from_wc` (the audio's step) and went past the crossing point by
+ * TL_PASS_US — on a run of >= 3 pictures since the video's last silence (one or two after it are an outage's stale
+ * tail, T-433; an HLS burst's pictures run on) and before a picture of it that ended a silence inside the window. Its
+ * last label before the window does not count: a mux that sends the pictures ahead put it past the point with no
+ * picture after the step */
+static int tl_witness(const PtvTimeline *t, int vs, int64_t cross_us, int64_t from_wc);
+
+/* T-603: when a stream's new run began arriving (its first held packet of it); the trigger's opened the window: 0 */
+static int64_t tl_run_wc(const PtvTimeline *t, int si)
+{
+    int i;
+    if (si == t->trig)
+        return 0;
+    for (i = 0; i < t->nheld; i++)
+        if (t->held[i].si == si && t->held[i].path == 1)
+            return t->held[i].wc;
+    return 0;
+}
+
+static int tl_witness(const PtvTimeline *t, int vs, int64_t cross_us, int64_t from_wc)
+{
+    const TlStream *v = &t->st[vs];
+    int64_t end = AV_NOPTS_VALUE, prev = v->last_wc;
+    int i, n = v->ret_n;
+    if (!v->ok)
+        return 0;
+    if (v->wit_us != AV_NOPTS_VALUE && v->wit_wc >= from_wc && v->wit_n >= 3 && v->wit_us > cross_us + TL_PASS_US)
+        return 1;
+    for (i = 0; i < t->nheld && !v->pass_wc; i++) {
+        const TlPkt *h = &t->held[i];
+        if (h->si != vs)
+            continue;
+        if (prev && h->wc - prev >= g_gap_min_us)
+            break;
+        prev = h->wc;
+        if (h->path == 0 && h->s_us != AV_NOPTS_VALUE) {
+            n++;
+            if (h->wc >= from_wc && n >= 3 && h->s_us > cross_us + TL_PASS_US)
+                end = h->s_us;
+        }
+    }
+    return end != AV_NOPTS_VALUE;
 }
 
 /* Walk one stream's held packets (arrival order) against its path: mark old / new (the run it ends on) / drop (runs
@@ -1065,8 +1116,24 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 s->rep_new = -js;
                 if (llabs(s->rep_big + s->rep_new) < 500000)
                     s->rep_new = -s->rep_big; /* the return leg: back to no repair, not a residue of the two PES grids */
-            } else if (js < -150000)
-                s->rep_new = -js;
+            } else if (js < -150000) {
+                /* 2.3 T-603: "its sound runs on" needs the pictures running on past it (tl_witness) when an audio opened
+                 * the window; else the step is no proven relabel: labels as sent (t583s: the sound back 12 s before its
+                 * pictures after an outage, its new run 221 ms under its old end — repaired, lip sync +243 ms for good).
+                 * No video, a video-opened window, or a step past the repair bound (2 s, labels as sent below): as before */
+                if (js <= -2000000 || vs < 0 || vs >= t->nst || t->trig == vs ||
+                    d->ifmt->streams[t->trig]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+                    tl_witness(t, vs, t->st[t->trig].old_end_us, tl_run_wc(t, si))) {
+                    s->rep_new = -js;
+                } else {
+                    int j, rep = 0;
+                    s->wit_no = 1;
+                    for (j = 0; j < t->nst; j++)
+                        rep |= t->st[j].dense && t->st[j].res == 1 && t->st[j].rep_new > 0;
+                    if (!rep)                 /* (another audio repaired: the headline stays its; the brackets tell) */
+                        cls = "single-stream step back without the pictures running on past it, labels as sent";
+                }
+            }
             else if (js > step && s->rep_us - s->rep_big > 0)
                 s->rep_new = -FFMIN(js, s->rep_us - s->rep_big);
             if (!big && llabs(s->rep_us - s->rep_big + s->rep_new) > 2000000)
@@ -1161,8 +1228,14 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                        J / 1e6, W / 1e6, dmg ? " (damaged)" : "", keep / 1e6, erase / 1e6, fd ? erase / fd : 0,
                        k_new / 1e6);
         for (si = 0; si < t->nst; si++)
-            if (t->st[si].dense && t->st[si].res == 1)
-                av_bprintf(&bp, " [s%d %+.3f s]", si, (t->st[si].new_first_us - t->st[si].old_end_us) / 1e6);
+            if (t->st[si].dense && t->st[si].res == 1) {
+                av_bprintf(&bp, " [s%d %+.3f s", si, (t->st[si].new_first_us - t->st[si].old_end_us) / 1e6);
+                if (t->st[si].rep_new)        /* T-603: each stream's own remedy (two audios can differ) */
+                    av_bprintf(&bp, ", repaired %+.3f s", t->st[si].rep_new / 1e6);
+                else if (t->st[si].wit_no)
+                    av_bprintf(&bp, ", the pictures did not run on past it");
+                av_bprintf(&bp, "]");
+            }
         av_bprintf(&bp, " window %.2f s, %d held", (av_gettime_relative() - t->open_wc) / 1e6, t->nheld);
         av_log(NULL, prog_event ? AV_LOG_WARNING : AV_LOG_INFO, "%s\n", bp.str);
         av_bprint_finalize(&bp, NULL);
@@ -1397,6 +1470,11 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
                 s->pass_wc = s->last_wc;      /* T-433: a stale picture after a silence is no flow — the wall keeps it */
             path_take(s, s_us, nw);
             s->win_passed = 1;
+            if (!s->pass_wc) {                /* T-603: a witness, until a picture ended a silence */
+                s->wit_us = s_us;
+                s->wit_wc = nw;
+                s->wit_n  = s->ret_n;
+            }
             if (window_over(d, t, nw) || window_resolved(d, t, 0)) {
                 ret = ptv_demux_dispatch(d, pkt);
                 return ret < 0 ? ret : close_window(d, t);
@@ -1513,6 +1591,10 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         for (int i = 0; i < t->nst; i++) {     /* a stream the window never classifies keeps its path */
             t->st[i].old_end_us = t->st[i].open_us = t->st[i].last_us;
             t->st[i].win_passed = 0;
+            t->st[i].wit_no     = 0;
+            t->st[i].wit_us     = AV_NOPTS_VALUE;
+            t->st[i].wit_wc     = 0;
+            t->st[i].wit_n      = 0;
             t->st[i].pass_wc    = 0;
         }
         if (d->disturb_epoch)
