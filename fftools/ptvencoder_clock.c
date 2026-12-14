@@ -1508,6 +1508,7 @@ void *output_thread(void *arg)
          * held picture repeats. The clock never changes D by itself except a slip (a picture late by <= PTV_SLIP_T
          * ticks: starvation, the source a hair slower) and the resync guard (the map left every picture unshowable). */
         int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
+        int64_t pm_late_hc = 0;                     /* T-600: content index of its first late picture */
         int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
         int64_t back_run = 0;                       /* T-582: pictures in a row more than PTV_SURPLUS_US behind the cursor */
         if (v->is_master)
@@ -1534,6 +1535,7 @@ void *output_thread(void *arg)
              * film path's own promotion). */
             av_frame_unref(held); av_frame_move_ref(held, nextf); av_frame_free(&nextf);
             next_have = 0; have = 1; fresh = 1; held_src_pts = held->pts; vgap_park = 0;
+            pm_late_wc = 0;                     /* T-600: a picture shown ends a late run */
         } else {
             /* v0.9.15.2 CADENCE DECIMATION (single-input mirror of the 0.9.13 mosaic multi-pop):
              * a frame whose content index does NOT advance past the last emitted tick is SURPLUS —
@@ -1649,11 +1651,24 @@ void *output_thread(void *arg)
                     if (hc != PTV_NO_CI && slot < last_vpts + 1) {     /* its slot has passed */
                         int64_t late = last_vpts + 1 - slot;
                         int64_t rwin = FFMAX(500000, 4 * v->tick_dur_us);
-                        if (!pm_late_wc)
+                        if (!pm_late_wc) {
                             pm_late_wc = nwp;
+                            pm_late_hc = hc;
+                        } else if (hc < pm_late_hc)
+                            pm_late_hc = hc;            /* the source's time stepped back inside the run: span from here */
+                        /* 2.3 T-600: every picture late = late pictures for rwin AND their content running on through
+                         * half of it (a late stream advances its content with the wall, at any picture rate, in bursts
+                         * too). The window alone timed the first late picture to the latest: the two or three
+                         * consecutive pre-hole pictures a source stall delivers late, one each side of the hole, passed
+                         * it — a resync by the hole's length on a straggler, then back down on the first post-hole
+                         * picture ("far ahead of the house"); an audio frame at the door took the passing D (+5 s) and
+                         * the resampler padding it left came out only when the sound returned (gate sync_storm_2
+                         * without the bank: 0x5ac dark 4.2 s; probe: 2-3 late pictures, 33-67 ms of content, over
+                         * 0.7-6.5 s at every hole of the storm) */
                         if (v->is_master && late <= PTV_SLIP_T) {
                             ptv_pmap_set(su, dt + late, "slip: the picture came late, no cushion");
-                        } else if (v->is_master && nwp - pm_late_wc >= rwin) {
+                        } else if (v->is_master && nwp - pm_late_wc >= rwin &&
+                                   (hc - pm_late_hc) * v->tick_dur_us >= rwin / 2) {
                             ptv_pmap_set(su, last_vpts + 1 - hc, "resync: every picture late");
                         } else {
                             v->late_drop++;
@@ -1757,6 +1772,7 @@ void *output_thread(void *arg)
                     av_frame_unref(held); av_frame_move_ref(held, f); av_frame_free(&f);
                     have = 1; fresh = 1; held_src_pts = held->pts;   /* capture before emit overwrites it */
                     pops++;
+                    pm_late_wc = 0;                     /* T-600: a picture shown ends a late run */
                     if (pops < 3) {
                         int64_t hc = content_index(v, held->pts);
                         /* v0.9.15.3: surplus = maps to already-PLAYED content (last_content_vpts), NOT to the
