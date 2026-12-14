@@ -455,6 +455,8 @@ typedef struct SyncChk {
     int64_t     log_wc;             /* PTV_DIAG: the last "undecided" line */
     int         rl_nov;             /* 2.2.1 T-480 step 5: an erase of this watch got NO relabel/repeat verdict */
     int         steps;              /* ... bounded corrections taken (the stats / end tally) */
+    int         reads;              /* 2.3.0-pre6 T-593: readings since the watch opened (the give-up line's 'last') */
+    int         rearm;              /* ... 0 = no give-up yet, 1 = gave up (re-open on clean pairing), 2 = re-opened */
 } SyncChk;
 
 /* 0.9.18 M3 — CushionRt: the runtime COORDINATION home for cushion escalation (map §1.3).

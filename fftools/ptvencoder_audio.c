@@ -891,7 +891,8 @@ static void ptv_sync_step(AudioState *a, int64_t step, int64_t now)
                                      * the 2 s agreement fit inside one phase of it and STEPPED -25 then +26 ms 4 s
                                      * apart, or a lone wrong -33 ms the averaged sensor then showed for 3 h). A real
                                      * small placement error on a clean source is still stepped, ~3 s later */
-#define PTV_SC_GIVEUP_US 60000000   /* T-593: no decision this long after the last event = said once, watch closed */
+#define PTV_SC_GIVEUP_US 60000000   /* T-593: no decision this long after the last event = said once, watch closed;
+                                     * re-opened once when the sound pairs on a clean source again (no event needed) */
 #define PTV_SC_TOL_US       10000   /* ... within +- this */
 #define PTV_SC_MIN_N           20   /* ... over at least this many paired frames */
 #define PTV_SC_BAND_US      25000   /* in sync within this (the golden rule's bound) */
@@ -982,7 +983,8 @@ static void synchk_update(AudioState *a, int64_t now)
     SyncChk *s = &a->sc;
     const char *ev, *bad;
     int64_t dmg, clean;
-    int paired = s->paired;
+    int paired = s->paired, small;
+    char lastb[24];
 
     s->paired = 0;
     if (!g_synchk || !g_rsync_sense || a->dbg_k < 0 || a->dbg_k >= PTV_MAX_AUDIO ||
@@ -1000,8 +1002,19 @@ static void synchk_update(AudioState *a, int64_t now)
         s->watch    = 1;
         s->dirty_wc = now;
         s->n        = 0;
+        s->reads    = 0;
+        s->rearm    = 0;
     }
     bad = synchk_unclean(a, now);
+    if (!s->watch && s->rearm == 1 && !bad && paired) {        /* T-593: a give-up is not the end of the check: the */
+        s->rearm    = 2;                                       /* first frame that pairs on a clean source re-opens */
+        s->watch    = 1;                                       /* the watch once (its event's id, the 60 s again) */
+        s->ev_why   = "clean again after a give-up";
+        s->ev_wc    = s->log_wc = now;
+        s->dirty_wc = now;
+        s->n        = 0;
+        s->reads    = 0;
+    }
     if (!s->watch)
         return;
     if (!bad && !paired)
@@ -1030,14 +1043,15 @@ static void synchk_update(AudioState *a, int64_t now)
         s->lo = FFMIN(s->lo, r);
         s->hi = FFMAX(s->hi, r);
         s->n++;
+        s->reads++;
         s->led  = led;
         s->own  = own;
         s->last = r;
     }
     clean = now - s->dirty_wc;
+    small = s->n && llabs((s->lo + s->hi) / 2) > PTV_SC_BAND_US && llabs((s->lo + s->hi) / 2) < PTV_SC_SMALL_US;
     if (!bad && s->n >= PTV_SC_MIN_N && clean >= PTV_SC_CLEAN_US &&
-        now - s->agree_wc >= (llabs((s->lo + s->hi) / 2) > PTV_SC_BAND_US &&
-                              llabs((s->lo + s->hi) / 2) < PTV_SC_SMALL_US ? PTV_SC_AGREE_SMALL_US : PTV_SC_AGREE_US)) {
+        now - s->agree_wc >= (small ? PTV_SC_AGREE_SMALL_US : PTV_SC_AGREE_US)) {
         int64_t mid = (s->lo + s->hi) / 2;
         char slow[32] = "--";
         const char *act = NULL;                                /* step 5: what was done (NULL = observe only) */
@@ -1090,7 +1104,8 @@ static void synchk_update(AudioState *a, int64_t now)
                (now - s->ev_wc) / 1e6, s->own / 1000, slow,
                act && strcmp(act, "STEPPED") ? " — " : "", act && strcmp(act, "STEPPED") ? act : "");
         s->watch = 0;
-    } else if (!bad && clean >= PTV_SC_BUDGET_US) {
+    } else if (!bad && clean >= PTV_SC_BUDGET_US +              /* T-590: a small reading's longer window fits in */
+               (small ? PTV_SC_AGREE_SMALL_US - PTV_SC_AGREE_US : 0)) {
         av_log(NULL, AV_LOG_INFO,
                "[PTV-SYNCCHK] a%d(in%d) after event %"PRId64" (%s, timeline #%"PRId64"): no steady reading in %.0f s of "
                "clean source (last %+"PRId64" ms, %d readings within %"PRId64" ms for %.1f s): not stepped  "
@@ -1098,14 +1113,18 @@ static void synchk_update(AudioState *a, int64_t now)
                a->dbg_k, a->dbg_in, s->ev_n, s->ev_why, s->tl_snap, clean / 1e6, s->last / 1000, s->n,
                (s->hi - s->lo) / 1000, (now - s->agree_wc) / 1e6);
         s->watch = 0;
-    } else if (now - s->ev_wc >= PTV_SC_GIVEUP_US) {             /* T-593: never open-ended (the next event re-opens) */
+    } else if (now - s->ev_wc >= PTV_SC_GIVEUP_US) {             /* T-593: never open-ended (re-opened once, below) */
+        snprintf(lastb, sizeof(lastb), "%+"PRId64" ms", s->last / 1000);
         av_log(NULL, AV_LOG_INFO,
                "[PTV-SYNCCHK] a%d(in%d) after event %"PRId64" (%s, timeline #%"PRId64"): gave up %.0f s after it — %s "
-               "(clean %.1f s, %d readings, last %+"PRId64" ms); not stepped, the corrector keeps watch  [+ = audio early]\n",
+               "(clean %.1f s, %d readings%s%s); not stepped, %s  [+ = audio early]\n",
                a->dbg_k, a->dbg_in, s->ev_n, s->ev_why, s->tl_snap, (now - s->ev_wc) / 1e6,
                bad ? bad : clean < PTV_SC_CLEAN_US ? "the source was never clean for 3 s" : "the readings never agreed",
-               clean / 1e6, s->n, s->last / 1000);
+               clean / 1e6, s->reads, s->reads ? ", last " : "", s->reads ? lastb : "",
+               s->rearm ? "the corrector keeps watch" : "checked again once the sound pairs on a clean source");
         s->watch = 0;
+        if (!s->rearm)
+            s->rearm = 1;
     } else if (g_diag && now - s->log_wc >= 10000000) {        /* the default log gets the decision only */
         s->log_wc = now;
         av_log(NULL, AV_LOG_INFO,
