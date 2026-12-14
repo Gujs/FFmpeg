@@ -15,7 +15,8 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   - **The auto-bank is off by default** (owner decision 2026-12-04, T-552 b: the burst buffer is a per-channel opt-in,
     `-regulate D`). It armed on the holes of a regulated input (9 s on TOLLY = 225 pictures against a 160-picture queue).
     `PTV_AUTOBANK=1` brings it back; `PTV_NO_AUTOBANK` still wins. Without the bank an input is still classified bursty
-    for the clock estimator (`[PTV-BURSTY] … — no bank (the burst buffer is opt-in: -regulate D)`).
+    for the clock estimator; an unregulated single input logs its stalls as `[PTV-BURSTY] … — no bank (the burst buffer
+    is opt-in: -regulate D)`, a regulated one keeps the regulator's `at the input` report.
   - **A hole the regulator measured is no starvation for the adaptive cushion.** Two holes within an hour raised the
     cushion 25 -> 100 pictures (`[PTV-CUSHION]`) and the servo ran the house 0.6 % slow to fill it: +3 s for 6 h. The
     regulator now keeps the window each hole plays in (release timeline); a frame-queue starvation is judged 3 s after
@@ -31,10 +32,11 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   (3.962 / 3.989 s); the check read that difference (+27..32 ms), and it flipped sign seconds later: `STEPPED` +32 then
   −35. A step under 60 ms now needs 5 s of agreeing readings (was 2 s), with 13 s (was 10 s) before `no steady reading`
   while the reading is 25-60 ms. Key t590key.sh (RaceCentral's own source, its last 4 s resent every 90 s).
-- **T-593: every lip-sync watch closes.** With a deep frame queue (an opt-in burst buffer) no picture shown pairs with the
-  sound and the watch stayed `undecided — no picture pairs with this sound` for minutes (glo-8 TOLLY_TV). An open watch
-  now gives up once, 60 s after its event (`[PTV-SYNCCHK] … gave up N s after it — …`), is re-opened once when the sound
-  pairs again on a clean source (`clean again after a give-up`), and is then left to the corrector. Key t593key.sh.
+- **T-593: a lip-sync watch with no decision gives up.** With a deep frame queue (an opt-in burst buffer) no picture shown
+  pairs with the sound and the watch stayed `undecided — no picture pairs with this sound` for minutes (glo-8 TOLLY_TV). A
+  watch with no decision 60 s after its event now gives up (`[PTV-SYNCCHK] … gave up N s after it — …`; a new event
+  starts a new watch and its own 60 s), is re-opened once when the sound pairs again on a clean source (`clean again
+  after a give-up`, at most a second give-up for the same event), and is then left to the corrector. Key t593key.sh.
 
 ## 2.3.0-pre5 — 2.3.0-pre4 + one hole, one behaviour (T-579)
 
