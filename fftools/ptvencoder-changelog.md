@@ -5,6 +5,34 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre7 — 2.3.0-pre6 (never published) + the fixes its gate and the reviews found (T-599, T-600, T-583, T-598, T-596)
+
+pre6's candidate gate found 4 regressions; pre6 was not published. pre7 = pre6's content + these fixes. **Fixes only.**
+- **T-599: a mosaic slot's sound is no longer dark 5 s after a source excursion.** At the second step of an excursion the
+  video stepped onto an audio that had stepped first, alone (muted); the T-591 rule (pre6) took that audio's own run for a
+  hiccup and awaited it, and its packets went out on the step it had already taken (−14 767 s into aresample, gate
+  mv04-t451/sync_excursion). T-591 now acts only when another audio crossed; otherwise the existing step rules decide.
+- **T-600: a storm of short source holes no longer darkens the audio.** Pictures from just before a hole, delivered late
+  across it, passed the "every picture late" resync: the delay jumped up by the hole and back on the next picture, and the
+  audio frame that took the passing delay left its PID dark 4.2 s (gate sync_storm_2; with the bank off since pre6). The
+  resync now needs late content spanning at least half its window, and a picture shown ends a late run.
+- **T-583: the sound is continuous after a source restart that labels its audio far ahead of its pictures.** Owner
+  decision 2026-12-14: labels stay as sent (lip sync may stay off by the source's own offset there) and the sound must not
+  chop. The delivery gate's FIFO (1024 entries, 21.8 s of AAC) filled on a 35 s lead; the demux then shed audio and
+  aresample padded it: ~0.1 s of sound per 1.7 s. It now holds 60 s of lead (sized per audio track; `PTV_DELIVERY_MAXQ`
+  still overrides). Keys t583 / t583m / t583r (continuous sound) + t583b.
+- **T-598: bursty classification without the bank lasts as long as the bank would.** An isolated stall while a cadence's
+  classification is still live now refreshes it as a pattern (bank decay), not as a lone stall (10 min). Unregulated
+  inputs only. Key t598key.sh.
+- **Log:** at start one line points to the legend (`log legend: ptvencoder -log-legend …`) instead of printing the compact
+  legend; `-log-legend` is unchanged and named in `-h` (owner 2026-12-14). T-596: the `[PTV-SYNCCHK]` legend says the 5 s
+  agreement applies at 25-60 ms.
+- **Not in pre7 (held for pre8):** T-603 (a step back after the audio's own silence repaired as a relabel, +243 ms; 2.2.7
+  too) — to be decided from the sound (T-087 content check); T-597 (a cushion GROW judged 3 s late can cut D at an event
+  inside the grace; rare).
+- **Kit / configs:** the bursty fixtures run with the `-regulate 12` opt-in a bursty channel needs, plus one fixture of the
+  default on bursty input (rich2997long-t361u); sandbox bursty channels got `SV_REGULATE` (owner 2026-12-14).
+
 ## 2.3.0-pre6 — 2.3.0-pre5 + fixes from the pre4/pre5 sandbox soak (T-589, T-591, T-590, T-593)
 
 **Fixes only** (no new feature).
