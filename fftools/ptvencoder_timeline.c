@@ -1118,6 +1118,28 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
         for (si = 0; si < t->nst; si++) {
             TlStream *s = &t->st[si];
+            /* 2.3 T-591: a run of its own here (a hiccup on its old path at the switch: a few frames lost to the corrupt
+             * datagram) is not this step — with another audio crossing with the video, the T-463 rule above (no audio
+             * crossed) did not take it, so it stayed "crossed" by its hiccup: its old-path packets went out on the NEW
+             * offset, a +12844 s jump into the resampler, the sound dead 9 min until a sync_check restart (cow-2
+             * PATRIOT-Racer_TV 2026-12-12 04:50, pre4: the video and the MP2 crossed together, the transcoded AC-3 lost
+             * 0.128 s and crossed 0.28 s later). Old content like any audio that did not cross: awaited on the new path.
+             * T-599: only with another audio crossing (n_aud_cross), as above; with none the T-463 sweep decides — it undoes
+             * the clock of its own of an audio that stepped first, alone (muted), when the video steps onto it. Taken here,
+             * that audio was awaited and its packets went out on the step it had already taken: -14768 s into the
+             * resampler, the slot's sound dark 5.3 s (gate sync_excursion) */
+            if (n_aud_cross && s->dense && si != vs && s->res == 1 && !s->await_more &&
+                d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                int64_t ja  = s->new_first_us - (s->old_end_us + (s->step_us ? s->step_us : 20000));
+                int64_t hk  = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
+                int64_t tol = FFMAX(TL_SAME_US, llabs(jv) / 1000);
+                /* T-481: the rest of a hole it kept alone (the partner count above took ja + hk) is its crossing */
+                if (llabs(ja) < TL_BIG_US && llabs(ja - jv) > tol && !(hk && llabs(ja + hk - jv) <= tol) &&
+                    !(own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US)) {
+                    s->res        = 0;
+                    s->old_end_us = s->new_last_us;   /* its old path ends after the hiccup's packets */
+                }
+            }
             if (!s->dense || si == vs || s->res == 1 || s->await_more || d->ifmt->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
                 !((flowing(t, s) && !sil_out) || has_held(t, si)))
                 continue;

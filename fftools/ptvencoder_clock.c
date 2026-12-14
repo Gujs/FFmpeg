@@ -1077,11 +1077,12 @@ static int64_t house_rate_corr_ppm(HouseRateState *hr, const RateEstimator *est,
          * estimator's smooth-delivery assumption — its clump windows alias into a bogus
          * offset (Unique TV latched cf=+28450ppm -> followed +2% fast -> drained the very
          * bank that absorbs the clumps). Never follow while the bank is armed. */
-        if (atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0) {
+        if (ptv_src_bursty()) {   /* 2.3.0-pre6 T-589: bank armed, or bursty with the bank off (as before: no follow) */
             if (hr->cf_following) {
                 hr->cf_following = 0;
                 av_log(NULL, AV_LOG_WARNING,
-                       "[PTV-CLOCK] BURSTY channel (bank armed) — follow released, estimator untrusted\n");
+                       "[PTV-CLOCK] BURSTY channel (%s) — follow released, estimator untrusted\n",
+                       atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 ? "bank armed" : "stalls");
             }
         } else
         /* 2.0.1 T-090 (measured on the fleet 2026-10-08): delivery jitter of ±80–100 ms makes the coarse estimator
@@ -1452,6 +1453,9 @@ void *output_thread(void *arg)
         int base_sp   = n_prime > 2 ? n_prime : 4;                    /* safety floor = the resolved preroll */
         int raised_sp = (v->tick_dur_us > 0) ? (int)(g_cp.cushion_raised_us / v->tick_dur_us) : base_sp;
         int64_t ep_last_us = 0, ep_prev_us = 0;                       /* starvation-episode wall times (grow gate) */
+        int64_t pd_s[17] = { 0 }, pd_e[17] = { 0 };                   /* T-589: episodes awaiting their hole check
+                                                                       * ([16] = one evicted for judging now; episodes
+                                                                       * are >= 200 ms: 16 cover the 3 s grace) */
         int64_t rr_starve_since = 0, rr_last_rel = 0;                 /* 1.0.1-pre8 (b): ratchet-release detector state */
         int64_t sh_starve_since = 0, sh_last = 0;                     /* 1.0.1-pre8 (c): self-heal detector state */
         int64_t cr_starve_since = 0, cr_ok_since = 0, cr_last_rel = 0;/* 1.0.1-pre10 (e): cushion-release detector state */
@@ -1504,6 +1508,7 @@ void *output_thread(void *arg)
          * held picture repeats. The clock never changes D by itself except a slip (a picture late by <= PTV_SLIP_T
          * ticks: starvation, the source a hair slower) and the resync guard (the map left every picture unshowable). */
         int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
+        int64_t pm_late_hc = 0;                     /* T-600: content index of its first late picture */
         int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
         int64_t back_run = 0;                       /* T-582: pictures in a row more than PTV_SURPLUS_US behind the cursor */
         if (v->is_master)
@@ -1530,6 +1535,7 @@ void *output_thread(void *arg)
              * film path's own promotion). */
             av_frame_unref(held); av_frame_move_ref(held, nextf); av_frame_free(&nextf);
             next_have = 0; have = 1; fresh = 1; held_src_pts = held->pts; vgap_park = 0;
+            pm_late_wc = 0;                     /* T-600: a picture shown ends a late run */
         } else {
             /* v0.9.15.2 CADENCE DECIMATION (single-input mirror of the 0.9.13 mosaic multi-pop):
              * a frame whose content index does NOT advance past the last emitted tick is SURPLUS —
@@ -1645,11 +1651,24 @@ void *output_thread(void *arg)
                     if (hc != PTV_NO_CI && slot < last_vpts + 1) {     /* its slot has passed */
                         int64_t late = last_vpts + 1 - slot;
                         int64_t rwin = FFMAX(500000, 4 * v->tick_dur_us);
-                        if (!pm_late_wc)
+                        if (!pm_late_wc) {
                             pm_late_wc = nwp;
+                            pm_late_hc = hc;
+                        } else if (hc < pm_late_hc)
+                            pm_late_hc = hc;            /* the source's time stepped back inside the run: span from here */
+                        /* 2.3 T-600: every picture late = late pictures for rwin AND their content running on through
+                         * half of it (a late stream advances its content with the wall, at any picture rate, in bursts
+                         * too). The window alone timed the first late picture to the latest: the two or three
+                         * consecutive pre-hole pictures a source stall delivers late, one each side of the hole, passed
+                         * it — a resync by the hole's length on a straggler, then back down on the first post-hole
+                         * picture ("far ahead of the house"); an audio frame at the door took the passing D (+5 s) and
+                         * the resampler padding it left came out only when the sound returned (gate sync_storm_2
+                         * without the bank: 0x5ac dark 4.2 s; probe: 2-3 late pictures, 33-67 ms of content, over
+                         * 0.7-6.5 s at every hole of the storm) */
                         if (v->is_master && late <= PTV_SLIP_T) {
                             ptv_pmap_set(su, dt + late, "slip: the picture came late, no cushion");
-                        } else if (v->is_master && nwp - pm_late_wc >= rwin) {
+                        } else if (v->is_master && nwp - pm_late_wc >= rwin &&
+                                   (hc - pm_late_hc) * v->tick_dur_us >= rwin / 2) {
                             ptv_pmap_set(su, last_vpts + 1 - hc, "resync: every picture late");
                         } else {
                             v->late_drop++;
@@ -1753,6 +1772,7 @@ void *output_thread(void *arg)
                     av_frame_unref(held); av_frame_move_ref(held, f); av_frame_free(&f);
                     have = 1; fresh = 1; held_src_pts = held->pts;   /* capture before emit overwrites it */
                     pops++;
+                    pm_late_wc = 0;                     /* T-600: a picture shown ends a late run */
                     if (pops < 3) {
                         int64_t hc = content_index(v, held->pts);
                         /* v0.9.15.3: surplus = maps to already-PLAYED content (last_content_vpts), NOT to the
@@ -1969,17 +1989,59 @@ void *output_thread(void *arg)
                         if (dw && dw >= nw - ep - 5000000)
                             ep = 0;
                     }
-                    if (ep > 0) {                                     /* a >=200ms starvation episode just ended */
-                        ep_prev_us = ep_last_us; ep_last_us = nw;
-                        /* 1.0.1-pre10 (e): 10min GROW suppression after a CUSHION_RELEASE —
-                         * under a persistent decode deficit the very next episode pair would
-                         * re-GROW seconds after the release and the pair would flap once a
-                         * minute; while the contradiction persists the tier belongs at base.
-                         * cr_last_rel stays 0 when PTV_NO_CUSHREL (condition unchanged). */
-                        if (g_curt.cur_sp < raised_sp && ep_prev_us && nw - ep_prev_us < 3600LL * 1000000 &&
-                            (!cr_last_rel || nw - cr_last_rel >= 600LL * 1000000))
-                            cushion_escalate(CUSHION_GROW, nw - ep_prev_us, ep);
-                    } else if (g_curt.cur_sp > base_sp && ep_last_us && nw - ep_last_us > 6LL * 3600 * 1000000) {
+                    /* 2.3.0-pre6 T-589: frame_q empty across a hole the regulator measured (the source stopped as long as
+                     * its PCR jumped) is lost content played at its moment, not late delivery — a deeper cushion cannot
+                     * bring it back and only adds delay (the frame synchronizer keeps ONE fixed delay). Counted, two such
+                     * holes (TOLLY_TV glo-8: 2.5 s + 3.1 s, 4.6 min apart) raised the target 25 -> 100 frames and the servo
+                     * ran the house 0.6 % slow to fill it: +3 s of latency for good. Each episode is parked and judged 3 s
+                     * after it ended (the regulator may see the hole's PCR just after the first resumed pictures), against
+                     * the windows the holes play in on the release timeline (ptv_reg_hole_overlaps) */
+                    {
+                        int pi, pend = 0, force = -1;
+                        if (ep > 0) {                                 /* park it in a free slot, else judge the oldest now */
+                            int slot = 0;
+                            for (pi = 1; pi < 16; pi++)
+                                if (pd_e[pi] < pd_e[slot])
+                                    slot = pi;
+                            if (pd_e[slot])
+                                force = slot;
+                            pd_s[16] = pd_s[slot]; pd_e[16] = pd_e[slot];
+                            pd_s[slot] = nw - ep; pd_e[slot] = nw;
+                        }
+                        ep = 0;
+                        for (;;) {                                    /* judge the due ones, oldest first */
+                            int64_t ev_s, ev_e;
+                            int k = -1;
+                            if (force >= 0) {
+                                k = 16; force = -1;
+                            } else {
+                                for (pi = 0; pi < 16; pi++)
+                                    if (pd_e[pi] && nw - pd_e[pi] >= 3000000 && (k < 0 || pd_e[pi] < pd_e[k]))
+                                        k = pi;
+                            }
+                            if (k < 0)
+                                break;
+                            ev_s = pd_s[k]; ev_e = pd_e[k]; pd_e[k] = 0;
+                            if (ptv_reg_hole_overlaps(ev_s, ev_e))
+                                continue;
+                            ep = ev_e - ev_s;                         /* a >=200ms starvation episode, no hole */
+                            ep_prev_us = ep_last_us; ep_last_us = ev_e;
+                            /* 1.0.1-pre10 (e): 10min GROW suppression after a CUSHION_RELEASE —
+                             * under a persistent decode deficit the very next episode pair would
+                             * re-GROW seconds after the release and the pair would flap once a
+                             * minute; while the contradiction persists the tier belongs at base.
+                             * cr_last_rel stays 0 when PTV_NO_CUSHREL (condition unchanged). */
+                            if (g_curt.cur_sp < raised_sp && ep_prev_us && ev_e - ep_prev_us < 3600LL * 1000000 &&
+                                (!cr_last_rel || ev_e - cr_last_rel >= 600LL * 1000000))
+                                cushion_escalate(CUSHION_GROW, ev_e - ep_prev_us, ep);
+                        }
+                        for (pi = 0; pi < 16; pi++)
+                            if (pd_e[pi])
+                                pend = 1;
+                        if (pend)
+                            ep = 1;                                   /* an unjudged episode is no quiet time */
+                    }
+                    if (!ep && g_curt.cur_sp > base_sp && ep_last_us && nw - ep_last_us > 6LL * 3600 * 1000000) {
                         cushion_escalate(CUSHION_SHRINK, 0, 0);
                     }
                 }

@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.3.0-pre5"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.3.0-pre7"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -498,12 +498,26 @@ const char *ptv_hb_name(int pos)
  * armed by ONE stall (g_bank_lone) does not top up and retires after 10 min unless a second comes within 30 min. PTV_NO_AUTOBANK reverts to advisor-only;
  * an explicit PTV_PREROLL_MS deep prime keeps working and pre-fills at startup as before.
  * Single-input live only (mosaic slots ride cadence-residence starvation-slip; mv bank later). */
-static int     g_autobank = 1;
+/* 2.3.0-pre6 (T-589 = T-552 b, owner 2026-12-04: the burst buffer is per-channel OPT-IN): OFF by default. On 2.3.0-pre4/pre5
+ * glo-8 SOFAST TOLLY_TV / ACE_TV every 2-5 s source hole counted as a stall, the bank grew to 9 s on a regulated input
+ * (D 0.5 s): 225 pictures against a 160-picture frame queue, the rest queued as packets in front of the decoder ([PTV-FQBP]
+ * after every hole), and a small burst then overflowed the full queue into a catch-up cut ([PTV-FRAMEQ], D -1.4 s on pre5,
+ * -19.4 s in 48 h on pre4) = a delay grown and cut back, against the fixed-delay frame sync. A channel that needs depth
+ * opts in with -regulate D (fixed); PTV_AUTOBANK=1 brings the old escalation back (A/B; PTV_NO_AUTOBANK still wins). With the bank off the input is still
+ * classified bursty where the bank would have armed (g_bursty_until): the clock estimator stays barred there. */
+static int     g_autobank = 0;
 int64_t g_cushion_max_ms = 12000;      /* PTV_CUSHION_MAX_MS: bank ceiling (owner: >12s stalls are
                                                * upstream INCIDENTS to surface, not absorb; also = startup
                                                * darkness after every restart if baked into a preroll) */
 int64_t g_bank_decay_us = 3600 * 1000000LL;   /* PTV_BANK_DECAY_S: quiet time before the bank drops (pre20: 6 h -> 1 h) */
 _Atomic int     g_bank_pkts;           /* >0 = deep-bank semantics armed (master rung blocking push) */
+_Atomic int64_t g_bursty_until;        /* 2.3.0-pre6 T-589: auto-bank off = the input still CLASSIFIED bursty until
+                                         * this wall time (us): the clock estimator's guards key on it, not on a bank */
+int ptv_src_bursty(void)
+{
+    return atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 ||
+           av_gettime_relative() < atomic_load_explicit(&g_bursty_until, memory_order_relaxed);
+}
 _Atomic int64_t g_bank_us;             /* current bank TARGET (us) — stats/log readout */
 _Atomic int     g_bank_lone;           /* 2.0.0-pre20: armed by ONE stall — no top-up, retires after 10 min quiet */
 _Atomic int     g_vq_elems;            /* video_q depth (pkts), demux-updated — the bank ACTUAL readout */
@@ -7687,6 +7701,7 @@ int main(int argc, char **argv)
     if (getenv("PTV_NO_AUDIO_FOLLOW")) g_audio_follow = 0;  /* A/B: multiview audio uses old floored/capped async skew */
     if (getenv("PTV_NO_H0_AT_DISPLAY")) g_h0_at_display = 0; /* A/B: multiview anchors h0 at first DECODE, not first DISPLAY */
     /* PTV_PREROLL_MS / PTV_VIDEOQ / PTV_CUSHION_MAX_MS / PTV_BANK_DECAY_S parses moved to resolve_cushions() (0.9.18 M1) */
+    if (getenv("PTV_AUTOBANK") && atoi(getenv("PTV_AUTOBANK")) > 0) g_autobank = 1;   /* 2.3.0-pre6 T-589: opt-in */
     if (getenv("PTV_NO_AUTOBANK")) g_autobank = 0;
     if (getenv("PTV_NO_MV_CCVMAP")) g_mv_ccvmap = 0;   /* 2.0.2 T-396 */
     if (getenv("PTV_NO_VMAP")) g_vmap = 0;            /* 2.0.0 T-100: copies + captions on the read-time skew again */
@@ -7816,7 +7831,7 @@ int main(int argc, char **argv)
         show_help_default(NULL, NULL); return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "-log-legend")) {   /* full description of every log field/line */
-        ptv_print_log_legend(1); return 0;
+        ptv_print_log_legend(); return 0;
     }
     if (getenv("PTV_PARSE_DEBUG"))   /* validate the ffmpeg-style parser, then exit */
         return ptv_parse_and_print(argc, argv) < 0 ? 1 : 0;
@@ -7951,7 +7966,8 @@ int main(int argc, char **argv)
     }
     if (!hide_banner) {
         ptv_show_banner();
-        ptv_print_log_legend(0);   /* v0.9.2: compact field legend at the top of every channel log */
+        /* 2.3 (owner 2026-12-14): one pointer line, not the 453-line / 42 KB legend at every start */
+        av_log(NULL, AV_LOG_INFO, "log legend: ptvencoder -log-legend (every status field and log line explained)\n");
     }
     if (octx.groups[1].nb_groups < 1 || octx.groups[0].nb_groups < 1) {
         av_log(NULL, AV_LOG_ERROR,

@@ -54,6 +54,7 @@ static _Atomic int64_t g_delivery_cap_us = 3000000;   /* PTV_DELIVERY_CAP_MS: fo
                                                 * so the old 2s default cap-saturated (dlvforced climbing); 3s lets the
                                                 * precise DTS-match win (dlvforced→0) with margin, harmless on low-hold
                                                 * channels (match wins well before 3s), still bounds a stuck encoder to 3s. */
+#define PTV_DLV_HOLD_S 60                       /* 2.3 T-583: seconds of audio-ahead the gate FIFO holds (labels as sent) */
 static int     g_delivery_maxq = 1024;        /* PTV_DELIVERY_MAXQ: hold-FIFO size backstop (total-stall back-pressure point).
                                                * v0.9.14.1: default 512->1024 and auto-sized for the AUTO-BANK ceiling like
                                                * the deep-preroll path sizes itself (Unique_TV: a 10s bank holds ~470 audio
@@ -1057,6 +1058,16 @@ void resolve_cushions(CushionPlan *cp, int live, int multiview,
      * backlog (packets ~= preroll_ms x out_fps + margin), bounded. Default 350ms -> no change. */
     if (g_preroll_ms > 1600) { int pps = out_fps.num > 0 && out_fps.den > 0 ? (int)((out_fps.num + out_fps.den - 1) / out_fps.den) : 60;  /* v0.9.18.4 M6: exact video pkt/s (was pessimistic 60/s) — mutually consistent with deep_prime_pkts' out_fps sizing */
         int need = (int)((int64_t)g_preroll_ms * pps / 1000) + 64; if (need > 2048) need = 2048; if (g_videoq < need) g_videoq = need; g_aq_cap = PTV_AQ_PREROLL; }  /* deep prime: also raise the pre-h0 audio ring (default stays 256 = byte-identical) */
+    /* 2.3 T-583: the gate holds what the source labels ahead of its pictures, as sent — the FIFO backstop must not be
+     * the limit first. At 1024 nodes (21.8 s of one AAC track) a source restart that left the audio labelled 35 s ahead
+     * filled it: the audio thread blocked on the full FIFO, the demux audio queue shed its oldest packets, and
+     * aresample padded every shed stretch with as much silence — the lead never drained, ~0.1 s of sound per 1.7 s to
+     * the end (the restartlate construct, labels 35 s apart). Sized for PTV_DLV_HOLD_S of lead at the file's
+     * packet rate: the file's Σ 256/s, or 50/s per audio track (AAC 48 kHz ~47/s) + 64/s for the rest when more tracks
+     * share the FIFO (a mosaic); nodes exist only while held, so a healthy channel (a hold of 2-3 s) is unchanged.
+     * PTV_DELIVERY_MAXQ still overrides. Limit (Codex 2026-12-14, accepted): 50/s covers the broadcast codecs (AAC ~47,
+     * MP2 ~42, AC-3 ~31); a PCM track (pcm_bluray 200/s) would fill it sooner */
+    g_delivery_maxq = FFMAX(g_delivery_maxq, PTV_DLV_HOLD_S * FFMAX(256, 64 + 50 * FFMAX(n_audio, 0)));
     { const char *dc = getenv("PTV_DELIVERY_CAP_MS"); if (dc && atoi(dc) > 0) g_delivery_cap_us = (int64_t)atoi(dc) * 1000; }  /* force-release ceiling (A0 ≈1.5–2s) */
     { const char *dq = getenv("PTV_DELIVERY_MAXQ");   if (dq && atoi(dq) > 0) g_delivery_maxq = atoi(dq); }                    /* hold-FIFO size backstop */
     /* v0.9.18.4 M6: video_q must be able to HOLD the auto-bank ceiling. Measured (59.94 fixture,

@@ -2577,6 +2577,16 @@ end:
  * 0.9.18 M3: the write body (target computation + ceiling advisory + stores + gate rewrite +
  * log) moved verbatim to cushion_escalate(BANK_ESCALATE); the demux-side decay bookkeeping
  * stays here. */
+/* 2.3.0-pre6 T-589: the auto-bank is opt-in; where it would have armed, the input is still classified bursty for as long as
+ * the bank would have lived (a lone stall 10 min, a pattern the bank decay) — the clock estimator's v0.9.15.3 guard
+ * (clump windows are not a clock measurement) keys on that, not on a bank (Codex review 2026-12-13) */
+static void ptv_bursty_mark(int64_t now, int64_t life_us)
+{
+    int64_t until = now + life_us;
+    if (until > atomic_load_explicit(&g_bursty_until, memory_order_relaxed))
+        atomic_store_explicit(&g_bursty_until, until, memory_order_relaxed);
+}
+
 static void ptv_autobank_escalate(DemuxArgs *d, int64_t worst_us, int64_t now)
 {
     d->by_bank_last_q = now;
@@ -2651,6 +2661,24 @@ static void by_count_gap(DemuxArgs *d, int64_t gap, int64_t now)
         }
         d->by_big_wc  = now;
         d->by_big_gap = gap;
+    } else if (!d->autobank && d->single && gap >= 3000000) {   /* 2.3.0-pre6 T-589: no bank, still bursty */
+        /* 2.3.0-pre7 T-598: a stall while a pattern's classification still lives refreshes it, as the armed pattern bank
+         * escalates on any stall (not only one within 30 min): a lone 3 s stall 40 min after a cadence got 10 min, the
+         * coarse estimator re-acquired 40 min before the bank would have retired (Codex review of pre6). Unregulated
+         * inputs only: a regulated one follows its regulator's PCR fit, which the classification would bar 60 min more
+         * (Codex review of the fix). The bank retired at a 60 s window close, the classification at its exact time: a
+         * stall in between is a pattern with the bank, lone here (accepted, LOW) */
+        int recent = (d->by_big_wc && now - d->by_big_wc <= 1800000000LL) ||
+                     (now < d->by_pat_until && !ptv_regulate_on(d->est ? d->est->reg_k : -1));
+        ptv_bursty_mark(now, recent ? g_cp.bank_decay_us : 600000000LL);
+        if (recent)
+            d->by_pat_until = now + g_cp.bank_decay_us;
+        if (g_diag)
+            av_log(NULL, AV_LOG_INFO, "[PTV-BURSTY] no bank: a %.1f s stall (%s) — classified bursty %.0f s more\n",
+                   gap / 1e6, recent ? "pattern" : "lone",
+                   (atomic_load_explicit(&g_bursty_until, memory_order_relaxed) - now) / 1e6);
+        d->by_big_wc  = now;
+        d->by_big_gap = gap;
     }
 }
 
@@ -2699,12 +2727,13 @@ static void rate_estimator_feed(RateEstimator *e, int64_t c_now, int64_t w_now,
                      * burst-poisoned ema must not survive into follow (Unique TV latched
                      * +28450ppm). The BURSTY classifier is exactly the "windows are garbage
                      * here" signal. Re-acquires from scratch if the bank ever decays away. */
-                    if (atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0) {
+                    if (ptv_src_bursty()) {   /* 2.3.0-pre6 T-589: bank armed, or bursty with the bank off */
                         if (!e->cf_frozen) {
                             e->cf_frozen = 1;
                             av_log(NULL, AV_LOG_WARNING,
-                                   "[PTV-CLOCK] estimator frozen+reset — BURSTY channel (bank armed), "
-                                   "clump windows are not a clock measurement\n");
+                                   "[PTV-CLOCK] estimator frozen+reset — BURSTY channel (%s), "
+                                   "clump windows are not a clock measurement\n",
+                                   atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 ? "bank armed" : "stalls");
                         }
                         e->cf_ema_q20 = (1 << 20); e->cf_chunks = 0; e->cf_la_acc = e->cf_la_tot = 0;
                         atomic_store_explicit(&e->cf_rate_q20, (int64_t)(1 << 20), memory_order_relaxed);
@@ -2938,6 +2967,12 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                             av_log(NULL, AV_LOG_INFO,
                                    "[PTV-BURSTY] %d stall%s >=1.5s in the last 60s (worst %.1fs) — below auto-bank threshold\n",
                                    d->by_gap_cnt, d->by_gap_cnt == 1 ? "" : "s", d->by_max_gap / 1e6);
+                    } else if (d->single && d->by_gap_cnt > 0 && !ptv_regulate_on(d->est ? d->est->reg_k : -1)) {
+                        /* 2.3.0-pre6 T-589: the auto-bank is opt-in — the minute is still said (a regulated input says it
+                         * at its regulator) */
+                        av_log(NULL, AV_LOG_INFO,
+                               "[PTV-BURSTY] %d stall%s >=1.5s in the last 60s (worst %.1fs) — no bank (the burst buffer is "
+                               "opt-in: -regulate D)\n", d->by_gap_cnt, d->by_gap_cnt == 1 ? "" : "s", d->by_max_gap / 1e6);
                     } else if (!d->single && d->by_gap_cnt > 0)  /* 2.2 T-438: a mosaic slot measured but never said */
                         av_log(NULL, AV_LOG_INFO, "[PTV-BURSTY] in%d %d stall%s >=1.5s in the last 60s (worst %.1fs) — "
                                "mosaic slot\n", d->rsync_slot, d->by_gap_cnt, d->by_gap_cnt == 1 ? "" : "s",
@@ -2948,7 +2983,8 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                                 av_log(NULL, AV_LOG_INFO, "[PTV-BURSTY] stalls in a cadence — a pattern: the bank stays and "
                                        "fills, retires after %llds of quiet\n", (long long)(g_cp.bank_decay_us / 1000000));
                             ptv_autobank_escalate(d, d->by_max_gap, bw);
-                        } else if (d->single && !ptv_regulate_on(d->est ? d->est->reg_k : -1) &&
+                        } else if (d->single && (ptv_bursty_mark(bw, g_cp.bank_decay_us), d->by_pat_until = bw + g_cp.bank_decay_us, 1) &&
+                                   !ptv_regulate_on(d->est ? d->est->reg_k : -1) &&
                                    (int64_t)g_preroll_ms < (d->by_max_gap * 12 / 10) / 1000) {
                             /* 2.3 T-552: the advice names the one opt-in, -regulate (was the v0.9 deep prime
                              * PTV_PREROLL_MS/PTV_VIDEOQ); a regulated input is advised by its regulator */

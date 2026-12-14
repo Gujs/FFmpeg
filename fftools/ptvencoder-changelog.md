@@ -5,6 +5,67 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre7 — 2.3.0-pre6 (never published) + the fixes its gate and the reviews found (T-599, T-600, T-583, T-598, T-596)
+
+pre6's candidate gate found 4 regressions; pre6 was not published. pre7 = pre6's content + these fixes. **Fixes only.**
+- **T-599: a mosaic slot's sound is no longer dark 5 s after a source excursion.** At the second step of an excursion the
+  video stepped onto an audio that had stepped first, alone (muted); the T-591 rule (pre6) took that audio's own run for a
+  hiccup and awaited it, and its packets went out on the step it had already taken (−14 767 s into aresample, gate
+  mv04-t451/sync_excursion). T-591 now acts only when another audio crossed; otherwise the existing step rules decide.
+- **T-600: a storm of short source holes no longer darkens the audio.** Pictures from just before a hole, delivered late
+  across it, passed the "every picture late" resync: the delay jumped up by the hole and back on the next picture, and the
+  audio frame that took the passing delay left its PID dark 4.2 s (gate sync_storm_2; with the bank off since pre6). The
+  resync now needs late content spanning at least half its window, and a picture shown ends a late run.
+- **T-583: the sound is continuous after a source restart that labels its audio far ahead of its pictures.** Owner
+  decision 2026-12-14: labels stay as sent (lip sync may stay off by the source's own offset there) and the sound must not
+  chop. The delivery gate's FIFO (1024 entries, 21.8 s of AAC) filled on a 35 s lead; the demux then shed audio and
+  aresample padded it: ~0.1 s of sound per 1.7 s. It now holds 60 s of lead (sized per audio track; `PTV_DELIVERY_MAXQ`
+  still overrides). Keys t583 / t583m / t583r (continuous sound) + t583b.
+- **T-598: bursty classification without the bank lasts as long as the bank would.** An isolated stall while a cadence's
+  classification is still live now refreshes it as a pattern (bank decay), not as a lone stall (10 min). Unregulated
+  inputs only. Key t598key.sh.
+- **Log:** at start one line points to the legend (`log legend: ptvencoder -log-legend …`) instead of printing the compact
+  legend; `-log-legend` is unchanged and named in `-h` (owner 2026-12-14). T-596: the `[PTV-SYNCCHK]` legend says the 5 s
+  agreement applies at 25-60 ms.
+- **Not in pre7 (held for pre8):** T-603 (a step back after the audio's own silence repaired as a relabel, +243 ms; 2.2.7
+  too) — to be decided from the sound (T-087 content check); T-597 (a cushion GROW judged 3 s late can cut D at an event
+  inside the grace; rare).
+- **Kit / configs:** the bursty fixtures run with the `-regulate 12` opt-in a bursty channel needs, plus one fixture of the
+  default on bursty input (rich2997long-t361u); sandbox bursty channels got `SV_REGULATE` (owner 2026-12-14).
+
+## 2.3.0-pre6 — 2.3.0-pre5 + fixes from the pre4/pre5 sandbox soak (T-589, T-591, T-590, T-593)
+
+**Fixes only** (no new feature).
+- **T-589: a source hole no longer adds delay for good.** On glo-8 SOFAST TOLLY_TV / ACE_TV every source hole (the source
+  stops 2-5 s and its clock resumes as far on) left the frame queue that much fuller, until the 160-picture cap turned the
+  next small burst into a catch-up cut (`[PTV-FRAMEQ]`, `D … catch-up cut`, ACE −19.4 s in 48 h on pre4). Two causes,
+  both against the frame synchronizer's one fixed delay:
+  - **The auto-bank is off by default** (owner decision 2026-12-04, T-552 b: the burst buffer is a per-channel opt-in,
+    `-regulate D`). It armed on the holes of a regulated input (9 s on TOLLY = 225 pictures against a 160-picture queue).
+    `PTV_AUTOBANK=1` brings it back; `PTV_NO_AUTOBANK` still wins. Without the bank an input is still classified bursty
+    for the clock estimator; an unregulated single input logs its stalls as `[PTV-BURSTY] … — no bank (the burst buffer
+    is opt-in: -regulate D)`, a regulated one keeps the regulator's `at the input` report.
+  - **A hole the regulator measured is no starvation for the adaptive cushion.** Two holes within an hour raised the
+    cushion 25 -> 100 pictures (`[PTV-CUSHION]`) and the servo ran the house 0.6 % slow to fill it: +3 s for 6 h. The
+    regulator now keeps the window each hole plays in (release timeline); a frame-queue starvation is judged 3 s after
+    it ends and is not counted when it lies in such a window. Genuine late delivery (a stall, then a burst, nothing lost)
+    still raises the cushion. Keys t589key.sh (TOLLY's own source: pre5 queue 23 -> 75, pre6 23 -> 27) +
+    `T589_EXPECT=grow` (late delivery: the cushion still grows).
+- **T-591: a second audio's hiccup at a clock step is not its crossing.** At a step back where the copied audio crossed
+  with the video and the transcoded one only had a short run of its own (0.128 s), that run counted as its crossing; its
+  old packets went out on the new offset (+12844 s into aresample, no sound until a restart; cow-2 Racer_TV). It is now
+  awaited on its new path like any audio that did not cross. Key t591key.sh.
+- **T-590: no lip-sync step inside a damaged source's wobble.** After a source resent its last 4 s (glo-8 RaceCentral_TV,
+  `PCR jump -4.0 s`) the step-back erase takes one jump off both streams whose labels had stepped a little differently
+  (3.962 / 3.989 s); the check read that difference (+27..32 ms), and it flipped sign seconds later: `STEPPED` +32 then
+  −35. A step under 60 ms now needs 5 s of agreeing readings (was 2 s), with 13 s (was 10 s) before `no steady reading`
+  while the reading is 25-60 ms. Key t590key.sh (RaceCentral's own source, its last 4 s resent every 90 s).
+- **T-593: a lip-sync watch with no decision gives up.** With a deep frame queue (an opt-in burst buffer) no picture shown
+  pairs with the sound and the watch stayed `undecided — no picture pairs with this sound` for minutes (glo-8 TOLLY_TV). A
+  watch with no decision 60 s after its event now gives up (`[PTV-SYNCCHK] … gave up N s after it — …`; a new event
+  starts a new watch and its own 60 s), is re-opened once when the sound pairs again on a clean source (`clean again
+  after a give-up`, at most a second give-up for the same event), and is then left to the corrector. Key t593key.sh.
+
 ## 2.3.0-pre5 — 2.3.0-pre4 + one hole, one behaviour (T-579)
 
 **Fixes only** (no new feature), from the pre4 sandbox soak and the T-578 investigation.

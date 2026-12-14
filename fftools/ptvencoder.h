@@ -455,6 +455,8 @@ typedef struct SyncChk {
     int64_t     log_wc;             /* PTV_DIAG: the last "undecided" line */
     int         rl_nov;             /* 2.2.1 T-480 step 5: an erase of this watch got NO relabel/repeat verdict */
     int         steps;              /* ... bounded corrections taken (the stats / end tally) */
+    int         reads;              /* 2.3.0-pre6 T-593: readings since the watch opened (the give-up line's 'last') */
+    int         rearm;              /* ... 0 = no give-up yet, 1 = gave up (re-open on clean pairing), 2 = re-opened */
 } SyncChk;
 
 /* 0.9.18 M3 — CushionRt: the runtime COORDINATION home for cushion escalation (map §1.3).
@@ -1703,6 +1705,7 @@ typedef struct DemuxArgs {
     int64_t               by_bank_last_q;   /* v0.9.14: wall time of the last QUALIFYING stall (decay reference) */
     int64_t               by_big_wc;        /* 2.0.0-pre20: wall time of the last >=3 s stall (a lone one does not arm) */
     int64_t               by_big_gap;       /* its length (us) */
+    int64_t               by_pat_until;     /* 2.3.0-pre7 T-598: bank off — a PATTERN classification lives until (wall us) */
                                             /* (by_bank_advise_us moved to CushionRt.bank_advise_us — 0.9.18 M3) */
     int64_t               vcorrupt;       /* video packets flagged AV_PKT_FLAG_CORRUPT (discarded if g_discardcorrupt) */
     pthread_mutex_t       pass_lock;        /* 2.0.0-pre6: copy state shared with the master's AC-3 fill */
@@ -1926,6 +1929,8 @@ extern int64_t g_cushion_max_ms;
 extern int64_t g_bank_decay_us;
 extern _Atomic int     g_bank_pkts;
 extern _Atomic int64_t g_bank_us;
+extern _Atomic int64_t g_bursty_until;
+int ptv_src_bursty(void);   /* 2.3.0-pre6 T-589: bank armed, or classified bursty with the auto-bank off */
 extern _Atomic int     g_bank_lone;
 extern _Atomic int     g_vq_elems;
 extern _Atomic int     g_fq_hw;
@@ -2238,6 +2243,8 @@ void dlv_video_cfg(DlvGate *g, int64_t band_us, int64_t cap_us, int vmaxq);   /*
 int  dlv_video_deliver(DlvGate *g, AVPacket *pkt, int64_t dts_us);            /* §7.5b: video output thread only */
 void dlv_video_drain(DlvGate *g);                                             /* §7.5b: video output thread only */
 void cushion_escalate(CushionEvent ev, int64_t a0, int64_t a1);
+/* 2.3.0-pre6 T-589: did a hole the regulator measured play out (release timeline, wall us) within [s, e]? */
+int ptv_reg_hole_overlaps(int64_t s, int64_t e);
 int  ptv_fq_startup_lossless(void);
 void ptv_startup_on_air(int64_t vo_us, int64_t tick_us);
 /* 2.0.0 [PTV-START] start-up timing (wall, av_gettime_relative): process start, source live (in0), set-up done
@@ -2280,7 +2287,7 @@ int ptv_slot_acquire(struct Input *in, int idx);   /* 2.0.2 T-386 */
 /* ptvencoder_mv.c */
 void *compositor_thread(void *arg);
 /* ptvencoder_legend.c */
-void ptv_print_log_legend(int full);
+void ptv_print_log_legend(void);
 /* 1.0.1-pre16 shared stats-line builders (single-input master printer in ptvencoder_clock.c
  * + the mv compositor printer in ptvencoder_mv.c). Byte-identical extraction of the pre9
  * lipsync= / pre14 corr= builders; the only semantic change is the per-slot video term

@@ -131,11 +131,11 @@ void show_help_default(const char *opt, const char *arg)
         "    -audio_dedup on|off  audio rules: collapse same-programme duplicates (default on)\n"
         "    -audio_dedup_chan_strict  audio rules: the channel count also splits duplicate groups\n"
         "    -init_hw_device cuda=cuda:N  bind decode, filters and encode to GPU N\n"
-        "    -nostats            no progress line · -hide_banner: no banner and start-up legend\n"
+        "    -nostats            no progress line · -hide_banner: no banner and legend pointer\n"
         "    -stats_period <s>   progress-line interval (default 1; the fleet uses 10)\n"
         "  accepted for ffmpeg compatibility, no effect: -y -n -v -loglevel -stats -filter_hw_device\n"
         "    -fps_mode -avoid_negative_ts -max_muxing_queue_size -abort_on (logging is always info)\n"
-        "    -log-legend         describe every log field/line (also printed once at startup), then exit\n"
+        "    -log-legend         describe every log field/line, then exit (startup prints a pointer)\n"
         "    -version, -h\n"
         "\n"
         "  Pacing is automatic: live (wall-clock) for net inputs, media-clock for files.\n"
@@ -149,8 +149,9 @@ void show_help_default(const char *opt, const char *arg)
         "    PTV_VIDEOQ=N        demux->decode packet-queue depth (default 512; raise with deep preroll)\n"
         "    PTV_FRAMEQ=N        decode->output frame-buffer capacity (default 160, slots only)\n"
         "    PTV_CUSHION_MS=N    adaptive cushion RAISED tier (default 4000, grows on repeated starvation)\n"
-        "    PTV_CUSHION_MAX_MS  AUTO-BANK ceiling (default 12000): bursty channels self-escalate a\n"
-        "                        compressed video_q bank to 1.5x their worst stall — no env needed\n"
+        "    PTV_CUSHION_MAX_MS  AUTO-BANK ceiling (default 12000): with PTV_AUTOBANK=1 bursty channels\n"
+        "                        self-escalate a compressed video_q bank to 1.5x their worst stall\n"
+        "                        (2.3.0-pre6: off by default — the burst buffer is opt-in, -regulate D)\n"
         "    PTV_DELIVERY_CAP_MS / PTV_DELIVERY_MAXQ   audio delivery-gate sizing (auto-sized normally)\n"
         "    PTV_RSS_CAP_MB=N    process RSS ceiling (default 8192; 0 disables): [PTV-MEMCAP] warn at\n");
     av_log(NULL, AV_LOG_INFO,
@@ -175,7 +176,9 @@ void show_help_default(const char *opt, const char *arg)
     av_log(NULL, AV_LOG_INFO,
         "    PTV_NO_DELIVERY     audio delivery-alignment gate     PTV_NO_DELIVERY_MV ungated mosaics (pre-0.9.12.1)\n"
         "    PTV_NO_VDELIVERY    symmetric EARLY-VIDEO hold (pre12; back to video-ahead wire under a buffering -af)\n"
-        "    PTV_NO_AUTOBANK     runtime bursty-channel bank escalation (back to advisor-only)\n"
+        "    PTV_AUTOBANK=1      2.3.0-pre6: bring back the runtime bursty-channel bank escalation (OFF by default:\n"
+        "                        the burst buffer is per-channel opt-in, -regulate D = a fixed depth); PTV_NO_AUTOBANK =\n"
+        "                        the default (kept for old configs)\n"
         "    PTV_NO_CLOCKFOLLOW  following a large verified source-clock offset (>0.5%%; e.g. a fast relay)\n"
         "    PTV_NO_QSHED        GOP-coherent video_q overflow shed (back to per-pkt tail-drop = the #32 wedge)\n"
         "    PTV_NO_RATCHREL     bank/dlvhold release on the starved-while-flowing contradiction\n"
@@ -187,12 +190,12 @@ void show_help_default(const char *opt, const char *arg)
         "   logging: PTV_DIAG=1 debug lines · PTV_LOG_TS=1 timestamp prefix · see -log-legend for probes\n");
 }
 
-/* v0.9.2 self-documenting log legend. full=0 (compact) describes the always-on `-stats` progress
- * line and is printed once at startup below the banner, so every channel log explains itself;
- * full=1 (via `-log-legend`, exits after) also documents the PTV_DIAG debug lines + env switches.
+/* v0.9.2 self-documenting log legend (`-log-legend`, exits after): the always-on `-stats` progress line, the
+ * event lines, the PTV_DIAG debug lines + env switches. 2.3: no longer printed at startup — the banner is
+ * followed by one pointer line to it (owner 2026-12-14: 453 lines / 42 KB at every start).
  * Every av_log call stays under 2 KiB: the PTV_LOG_TS callback formats one call into a 2048-byte buffer
  * (ptvencoder.c) — a longer chunk lost its tail AND its newline, gluing the next log line onto the legend. */
-void ptv_print_log_legend(int full)
+void ptv_print_log_legend(void)
 {
     av_log(NULL, AV_LOG_INFO,
         "log legend — the always-on `-stats` progress line (one per -stats_period, default 1s):\n"
@@ -373,12 +376,16 @@ void ptv_print_log_legend(int full)
         "                 2.3 (single input): 'D a -> b s from content X s (why)' = the program delay D (one\n"
         "                 program map for every stream: out = label - start + D) changes for content from\n"
         "                 label X on; hs= on the status line prints D\n"
-        "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s of agreeing\n"
-        "                 readings: the A/V offset (ledger + vring, + = audio early) — in sync (within 25 ms)\n"
+        "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s (5 s at 25-60 ms) of\n"
+        "                 agreeing readings: the A/V offset (ledger + vring, + = audio early) — in sync (within 25 ms)\n"
         "                 | STEPPED (25 ms .. 5 s stepped out of the audio labels once) | would step ... not\n"
         "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1) | beyond the 5 s\n");
     av_log(NULL, AV_LOG_INFO,
-        "                 cap | no steady reading. Prints the lipsync= sensor's value to compare.\n"
+        "                 cap | no steady reading | gave up N s after it (2.3.0-pre6 T-593: no decision 60 s after\n"
+        "                 the event — said with the reason, not stepped; re-opened ONCE as 'clean again after a\n"
+        "                 give-up' when the sound pairs on a clean source). A step of 25-60 ms needs 5 s of agreeing\n"
+        "                 readings, its budget 13 s (2.3.0-pre6 T-590: not a damaged source's label wobble). Prints the\n"
+        "                 lipsync= sensor's value to compare.\n"
         "                 A mosaic slot (2.2.3 T-515): vring = the slot's realized picture lag against the place\n"
         "                 its sound went to, its delay line counted (the paired picture's own lag only when it\n"
         "                 is off the realized lag by more than 100 ms)\n"
@@ -529,7 +536,10 @@ void ptv_print_log_legend(int full)
     av_log(NULL, AV_LOG_INFO,
         "health events (always-on):\n"
         "  [PTV-BURSTY]   per-minute delivery-stall status (count + worst gap + bank state) while a\n"
-        "                 channel is bursty-classified; also the auto-bank escalation advisor.\n"
+        "                 channel is bursty-classified; also the advisor for the -regulate opt-in.\n"
+        "                 2.3.0-pre6: the auto-bank is off by default — an unregulated input says\n"
+        "                 '... — no bank (the burst buffer is opt-in: -regulate D)'; the clock\n"
+        "                 estimator stays frozen while the input is bursty, bank or not.\n"
         "                 A -regulate input reports it as 'inK ... at the input — regulated: A-B s\n"
         "                 held (D d s)', measured where the source arrives (its demuxer sees a paced\n"
         "                 stream); A near 0 = the delay barely covers the gaps. A mosaic slot\n"
@@ -674,8 +684,6 @@ void ptv_print_log_legend(int full)
         "  inK:skres    (0.9.18.7) slot LAYERA erase-residue ledger (ms) — 2.1: always 0; kept for parsers\n"
         "  inK:cc       (only on slots with -cc_extract) that slot's captions/a53 (as the single-input cc=)\n"
         "  not on the mosaic line: src= (except the start-up waiting heartbeat), hs=, cf=, unreg=, dlvdrop=\n");
-    if (!full)
-        return;
     av_log(NULL, AV_LOG_INFO,
         "\ndebug lines — set PTV_DIAG=1 to enable. These are internal CONTROLLER estimates: useful for\n"
         "debugging the pipeline, but they do NOT track on-wire lip-sync (measure that with the oracle):\n"
@@ -713,10 +721,11 @@ void ptv_print_log_legend(int full)
         "  PTV_TEST_* / PTV_CCTEST_* / PTV_MUXTEST_* / PTV_MUXDIAG variables, never on fleet channels\n"
         "defaults (2.1): the program timeline (one classifier per input, 2.3: one program map D on single\n"
         "  input, mosaic frame synchronizers) + WUCR occupancy pacing + REPRIME fast refill + ADAPTIVE cushion + delivery\n"
-        "  gate (single & mosaic) + AUTO-BANK + clock-follow + cadence decimation are all ON — no env\n"
+        "  gate (single & mosaic) + clock-follow + cadence decimation are all ON — no env (2.3.0-pre6: AUTO-BANK\n"
+        "  is OFF, opt-in PTV_AUTOBANK=1; a channel that needs burst depth sets -regulate D)\n"
         "  needed for the production posture.\n"
         "  Reverts: PTV_NO_WUCR · PTV_NO_REPRIME · PTV_NO_ADAPTIVE ·\n"
-        "  PTV_NO_DELIVERY_MV · PTV_NO_AUTOBANK · PTV_NO_CLOCKFOLLOW ·\n"
+        "  PTV_NO_DELIVERY_MV · PTV_AUTOBANK=1 · PTV_NO_CLOCKFOLLOW ·\n"
         "  PTV_NO_EXACTTICK (re-enables the integer-tick ~10ppm NTSC lip-sync drift; A/B only) ·\n"
         "  PTV_NO_PULLDOWN (revert telecine-aware emit: film segments back to dup-fill + hs sawtooth) ·\n"
         "  PTV_NO_RSYNC_CORR (residual-sync corrector off; 1.0.1-pre14, DEFAULT ON — parked and\n"
