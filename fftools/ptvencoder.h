@@ -2286,7 +2286,7 @@ int ptv_slot_acquire(struct Input *in, int idx);   /* 2.0.2 T-386 */
 /* ptvencoder_mv.c */
 void *compositor_thread(void *arg);
 /* ptvencoder_legend.c */
-void ptv_print_log_legend(int full);
+void ptv_print_log_legend(void);
 /* 1.0.1-pre16 shared stats-line builders (single-input master printer in ptvencoder_clock.c
  * + the mv compositor printer in ptvencoder_mv.c). Byte-identical extraction of the pre9
  * lipsync= / pre14 corr= builders; the only semantic change is the per-slot video term

@@ -131,11 +131,11 @@ void show_help_default(const char *opt, const char *arg)
         "    -audio_dedup on|off  audio rules: collapse same-programme duplicates (default on)\n"
         "    -audio_dedup_chan_strict  audio rules: the channel count also splits duplicate groups\n"
         "    -init_hw_device cuda=cuda:N  bind decode, filters and encode to GPU N\n"
-        "    -nostats            no progress line · -hide_banner: no banner and start-up legend\n"
+        "    -nostats            no progress line · -hide_banner: no banner and legend pointer\n"
         "    -stats_period <s>   progress-line interval (default 1; the fleet uses 10)\n"
         "  accepted for ffmpeg compatibility, no effect: -y -n -v -loglevel -stats -filter_hw_device\n"
         "    -fps_mode -avoid_negative_ts -max_muxing_queue_size -abort_on (logging is always info)\n"
-        "    -log-legend         describe every log field/line (also printed once at startup), then exit\n"
+        "    -log-legend         describe every log field/line, then exit (startup prints a pointer)\n"
         "    -version, -h\n"
         "\n"
         "  Pacing is automatic: live (wall-clock) for net inputs, media-clock for files.\n"
@@ -190,12 +190,12 @@ void show_help_default(const char *opt, const char *arg)
         "   logging: PTV_DIAG=1 debug lines · PTV_LOG_TS=1 timestamp prefix · see -log-legend for probes\n");
 }
 
-/* v0.9.2 self-documenting log legend. full=0 (compact) describes the always-on `-stats` progress
- * line and is printed once at startup below the banner, so every channel log explains itself;
- * full=1 (via `-log-legend`, exits after) also documents the PTV_DIAG debug lines + env switches.
+/* v0.9.2 self-documenting log legend (`-log-legend`, exits after): the always-on `-stats` progress line, the
+ * event lines, the PTV_DIAG debug lines + env switches. 2.3: no longer printed at startup — the banner is
+ * followed by one pointer line to it (owner 2026-12-14: 453 lines / 42 KB at every start).
  * Every av_log call stays under 2 KiB: the PTV_LOG_TS callback formats one call into a 2048-byte buffer
  * (ptvencoder.c) — a longer chunk lost its tail AND its newline, gluing the next log line onto the legend. */
-void ptv_print_log_legend(int full)
+void ptv_print_log_legend(void)
 {
     av_log(NULL, AV_LOG_INFO,
         "log legend — the always-on `-stats` progress line (one per -stats_period, default 1s):\n"
@@ -376,14 +376,14 @@ void ptv_print_log_legend(int full)
         "                 2.3 (single input): 'D a -> b s from content X s (why)' = the program delay D (one\n"
         "                 program map for every stream: out = label - start + D) changes for content from\n"
         "                 label X on; hs= on the status line prints D\n"
-        "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s (5 s under 60 ms) of\n"
+        "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s (5 s at 25-60 ms) of\n"
         "                 agreeing readings: the A/V offset (ledger + vring, + = audio early) — in sync (within 25 ms)\n"
         "                 | STEPPED (25 ms .. 5 s stepped out of the audio labels once) | would step ... not\n"
         "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1) | beyond the 5 s\n");
     av_log(NULL, AV_LOG_INFO,
         "                 cap | no steady reading | gave up N s after it (2.3.0-pre6 T-593: no decision 60 s after\n"
         "                 the event — said with the reason, not stepped; re-opened ONCE as 'clean again after a\n"
-        "                 give-up' when the sound pairs on a clean source). A step under 60 ms needs 5 s of agreeing\n"
+        "                 give-up' when the sound pairs on a clean source). A step of 25-60 ms needs 5 s of agreeing\n"
         "                 readings, its budget 13 s (2.3.0-pre6 T-590: not a damaged source's label wobble). Prints the\n"
         "                 lipsync= sensor's value to compare.\n"
         "                 A mosaic slot (2.2.3 T-515): vring = the slot's realized picture lag against the place\n"
@@ -684,8 +684,6 @@ void ptv_print_log_legend(int full)
         "  inK:skres    (0.9.18.7) slot LAYERA erase-residue ledger (ms) — 2.1: always 0; kept for parsers\n"
         "  inK:cc       (only on slots with -cc_extract) that slot's captions/a53 (as the single-input cc=)\n"
         "  not on the mosaic line: src= (except the start-up waiting heartbeat), hs=, cf=, unreg=, dlvdrop=\n");
-    if (!full)
-        return;
     av_log(NULL, AV_LOG_INFO,
         "\ndebug lines — set PTV_DIAG=1 to enable. These are internal CONTROLLER estimates: useful for\n"
         "debugging the pipeline, but they do NOT track on-wire lip-sync (measure that with the oracle):\n"

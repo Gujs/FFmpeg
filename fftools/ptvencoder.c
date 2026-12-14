@@ -7831,7 +7831,7 @@ int main(int argc, char **argv)
         show_help_default(NULL, NULL); return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "-log-legend")) {   /* full description of every log field/line */
-        ptv_print_log_legend(1); return 0;
+        ptv_print_log_legend(); return 0;
     }
     if (getenv("PTV_PARSE_DEBUG"))   /* validate the ffmpeg-style parser, then exit */
         return ptv_parse_and_print(argc, argv) < 0 ? 1 : 0;
@@ -7966,7 +7966,8 @@ int main(int argc, char **argv)
     }
     if (!hide_banner) {
         ptv_show_banner();
-        ptv_print_log_legend(0);   /* v0.9.2: compact field legend at the top of every channel log */
+        /* 2.3 (owner 2026-12-14): one pointer line, not the 453-line / 42 KB legend at every start */
+        av_log(NULL, AV_LOG_INFO, "log legend: ptvencoder -log-legend (every status field and log line explained)\n");
     }
     if (octx.groups[1].nb_groups < 1 || octx.groups[0].nb_groups < 1) {
         av_log(NULL, AV_LOG_ERROR,
