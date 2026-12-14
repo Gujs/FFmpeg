@@ -1123,8 +1123,12 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
              * crossed) did not take it, so it stayed "crossed" by its hiccup: its old-path packets went out on the NEW
              * offset, a +12844 s jump into the resampler, the sound dead 9 min until a sync_check restart (cow-2
              * PATRIOT-Racer_TV 2026-12-12 04:50, pre4: the video and the MP2 crossed together, the transcoded AC-3 lost
-             * 0.128 s and crossed 0.28 s later). Old content like any audio that did not cross: awaited on the new path */
-            if (s->dense && si != vs && s->res == 1 && !s->await_more &&
+             * 0.128 s and crossed 0.28 s later). Old content like any audio that did not cross: awaited on the new path.
+             * T-599: not an audio muted off the program clock before this window (mute_old): it stepped first, alone, and
+             * the video has now stepped onto it — unmuted above, its own offset already cleared, so own_off() no longer
+             * shows it; its small run is its own clock, not a hiccup. Awaited, its packets went out on the step it had
+             * already taken: a -14768 s jump into the resampler, the slot's sound dark 5.3 s (gate sync_excursion) */
+            if (s->dense && si != vs && s->res == 1 && !s->await_more && !s->mute_old &&
                 d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
                 int64_t ja  = s->new_first_us - (s->old_end_us + (s->step_us ? s->step_us : 20000));
                 int64_t hk  = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
