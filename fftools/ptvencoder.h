@@ -1603,6 +1603,18 @@ typedef struct DemuxArgs {
     int                   aac_rate[PTV_AAC_LBL]; /* the ADTS rate last logged */
     int                   aac_rate_cand[PTV_AAC_LBL], aac_rate_n[PTV_AAC_LBL], aac_rate_stable[PTV_AAC_LBL]; /* header rate, 3 in a row */
     int64_t               aac_fixed;             /* labels re-derived (differed from lavf's) */
+    /* 2.3 T-608: a taken-over audio PID (T-484) is a late-born stream lavf never probed: no rate in its own context, so
+     * lavf gives its frames duration 0 and labels only the first ADTS frame of each PES (cap-wbint: 3 of 4 frames
+     * unlabelled after the move). The demux labels them as lavf does for a probed stream: the previous label + the
+     * frame's duration, in the raw source domain, chained per bound stream from the physical stream it rides on */
+    int64_t               tko_next[PTV_AAC_LBL]; /* last label + its duration (stream tb, raw) */
+    int                   tko_phys[PTV_AAC_LBL]; /* the physical stream the chain follows */
+    uint8_t               tko_ok[PTV_AAC_LBL], tko_n[PTV_AAC_LBL];   /* chain set / labels filled since its last label */
+    int64_t               tko_fill;              /* labels filled */
+    int                   tko_syn, tko_syn_si;   /* the packet in hand got its label here: demux_unwrap offsets it but
+                                                  * learns nothing from it (wrap evidence, normal step, T-320 undo);
+                                                  * cleared for every packet at the remap, demux_unwrap's one call
+                                                  * site sees the same packet */
     int                   single;           /* 2.0.0-pre5: single-input run (strict reshape check, exit 4) */
     int                   tail_flushed;     /* 2.0.0-pre5: PES tails mpegts flushed at a read error, dropped */
     int64_t               src_last_vdts_raw; /* 2.0.0-pre3: last video DTS, raw 33-bit (stream tb) */
