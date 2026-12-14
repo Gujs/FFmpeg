@@ -2662,8 +2662,21 @@ static void by_count_gap(DemuxArgs *d, int64_t gap, int64_t now)
         d->by_big_wc  = now;
         d->by_big_gap = gap;
     } else if (!d->autobank && d->single && gap >= 3000000) {   /* 2.3.0-pre6 T-589: no bank, still bursty */
-        int recent = d->by_big_wc && now - d->by_big_wc <= 1800000000LL;
+        /* 2.3.0-pre7 T-598: a stall while a pattern's classification still lives refreshes it, as the armed pattern bank
+         * escalates on any stall (not only one within 30 min): a lone 3 s stall 40 min after a cadence got 10 min, the
+         * coarse estimator re-acquired 40 min before the bank would have retired (Codex review of pre6). Unregulated
+         * inputs only: a regulated one follows its regulator's PCR fit, which the classification would bar 60 min more
+         * (Codex review of the fix). The bank retired at a 60 s window close, the classification at its exact time: a
+         * stall in between is a pattern with the bank, lone here (accepted, LOW) */
+        int recent = (d->by_big_wc && now - d->by_big_wc <= 1800000000LL) ||
+                     (now < d->by_pat_until && !ptv_regulate_on(d->est ? d->est->reg_k : -1));
         ptv_bursty_mark(now, recent ? g_cp.bank_decay_us : 600000000LL);
+        if (recent)
+            d->by_pat_until = now + g_cp.bank_decay_us;
+        if (g_diag)
+            av_log(NULL, AV_LOG_INFO, "[PTV-BURSTY] no bank: a %.1f s stall (%s) — classified bursty %.0f s more\n",
+                   gap / 1e6, recent ? "pattern" : "lone",
+                   (atomic_load_explicit(&g_bursty_until, memory_order_relaxed) - now) / 1e6);
         d->by_big_wc  = now;
         d->by_big_gap = gap;
     }
@@ -2970,7 +2983,8 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                                 av_log(NULL, AV_LOG_INFO, "[PTV-BURSTY] stalls in a cadence — a pattern: the bank stays and "
                                        "fills, retires after %llds of quiet\n", (long long)(g_cp.bank_decay_us / 1000000));
                             ptv_autobank_escalate(d, d->by_max_gap, bw);
-                        } else if (d->single && (ptv_bursty_mark(bw, g_cp.bank_decay_us), 1) && !ptv_regulate_on(d->est ? d->est->reg_k : -1) &&
+                        } else if (d->single && (ptv_bursty_mark(bw, g_cp.bank_decay_us), d->by_pat_until = bw + g_cp.bank_decay_us, 1) &&
+                                   !ptv_regulate_on(d->est ? d->est->reg_k : -1) &&
                                    (int64_t)g_preroll_ms < (d->by_max_gap * 12 / 10) / 1000) {
                             /* 2.3 T-552: the advice names the one opt-in, -regulate (was the v0.9 deep prime
                              * PTV_PREROLL_MS/PTV_VIDEOQ); a regulated input is advised by its regulator */

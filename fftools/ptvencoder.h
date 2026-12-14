@@ -1705,6 +1705,7 @@ typedef struct DemuxArgs {
     int64_t               by_bank_last_q;   /* v0.9.14: wall time of the last QUALIFYING stall (decay reference) */
     int64_t               by_big_wc;        /* 2.0.0-pre20: wall time of the last >=3 s stall (a lone one does not arm) */
     int64_t               by_big_gap;       /* its length (us) */
+    int64_t               by_pat_until;     /* 2.3.0-pre7 T-598: bank off — a PATTERN classification lives until (wall us) */
                                             /* (by_bank_advise_us moved to CushionRt.bank_advise_us — 0.9.18 M3) */
     int64_t               vcorrupt;       /* video packets flagged AV_PKT_FLAG_CORRUPT (discarded if g_discardcorrupt) */
     pthread_mutex_t       pass_lock;        /* 2.0.0-pre6: copy state shared with the master's AC-3 fill */
