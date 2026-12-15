@@ -12,8 +12,9 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   stepping back by the same few hundred ms on running pictures, the second track (fewer PES, its first frames arriving
   after the first track's) could close the event before a picture arrived after it and went out as sent, |step| out of
   lip sync against the first, repaired track. A track whose new run began with the first one's, or that has the same
-  step (within 150 ms) while the pictures still run, now shares its evidence. A track that restarts on its own later,
-  after the pictures paused for 0.7 s or more, still needs pictures of its own. Key t603akey (two AAC tracks
+  step (within 150 ms) while the pictures still run, now shares its evidence. A track that restarts on its own later
+  (the pictures paused for more than 0.3 s first), or next to a first track that came back, still needs pictures of its
+  own. Key t603akey (two AAC tracks
   −303 ms).
 - **An HE-AAC stream keeps its re-timing across one damaged packet** (follow-up of T-608 in pre8). A packet without
   an ADTS header on an AAC stream read from its own PID reset the stream's learnt ADTS rate, so for the next 3 frames
