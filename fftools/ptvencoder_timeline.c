@@ -397,15 +397,36 @@ static void k_move(DemuxArgs *d, PtvTimeline *t, int64_t dk_us)
  * picture after the step */
 static int tl_witness(const PtvTimeline *t, int vs, int64_t cross_us, int64_t from_wc);
 
-/* T-603: when a stream's new run began arriving (its first held packet of it); the trigger's opened the window: 0 */
-static int64_t tl_run_wc(const PtvTimeline *t, int si)
+/* T-603: when a stream's new run began arriving (its first held packet of it); the trigger's opened the window: 0. A run
+ * that began with the trigger's (within TL_PASS_US of the window opening: the tracks of a multi-audio channel relabelled
+ * together, their PES interleaved) is the same event: the trigger's witness (Fable review of pre8: the 2nd track's
+ * frames closed the window before a picture arrived after them, and it went out as sent, the tracks |js| apart) */
+static int64_t tl_js(const TlStream *s)
+{
+    return s->new_first_us - (s->old_end_us + (s->step_us ? s->step_us : 20000));
+}
+
+static int64_t tl_run_wc(const PtvTimeline *t, int si, int vs)
 {
     int i;
     if (si == t->trig)
         return 0;
     for (i = 0; i < t->nheld; i++)
-        if (t->held[i].si == si && t->held[i].path == 1)
-            return t->held[i].wc;
+        if (t->held[i].si == si && t->held[i].path == 1) {
+            int64_t wc = t->held[i].wc;
+            /* ... or the same label step as the trigger's crossed run (a low-bitrate track's first PES can arrive
+             * later than TL_PASS_US), begun while the pictures still ran: within TL_PASS_US of a dispatched old-path
+             * picture of this window, before a picture that ended a silence. Either way only when the trigger's run
+             * crossed (Fable review of aeaeb86207; Codex reviews of 3a8cb9f37d and pre9: a rejected trigger run, or a
+             * restart of its own during a video pause, is not the event) */
+            if (t->st[t->trig].res == 1 &&
+                (wc - t->open_wc <= TL_PASS_US ||
+                 (vs >= 0 && llabs(tl_js(&t->st[si]) - tl_js(&t->st[t->trig])) <= 150000 &&
+                  t->st[vs].wit_us != AV_NOPTS_VALUE && wc - t->st[vs].wit_wc <= TL_PASS_US &&
+                  (!t->st[vs].pass_wc || wc <= t->st[vs].pass_wc))))
+                return 0;
+            return wc;
+        }
     return 0;
 }
 
@@ -1123,7 +1144,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                  * No video, a video-opened window, or a step past the repair bound (2 s, labels as sent below): as before */
                 if (js <= -2000000 || vs < 0 || vs >= t->nst || t->trig == vs ||
                     d->ifmt->streams[t->trig]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
-                    tl_witness(t, vs, t->st[t->trig].old_end_us, tl_run_wc(t, si))) {
+                    tl_witness(t, vs, t->st[t->trig].old_end_us, tl_run_wc(t, si, vs))) {
                     s->rep_new = -js;
                 } else {
                     int j, rep = 0;
