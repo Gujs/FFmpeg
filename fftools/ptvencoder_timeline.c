@@ -415,14 +415,15 @@ static int64_t tl_run_wc(const PtvTimeline *t, int si, int vs)
         if (t->held[i].si == si && t->held[i].path == 1) {
             int64_t wc = t->held[i].wc;
             /* ... or the same label step as the trigger's crossed run (a low-bitrate track's first PES can arrive
-             * later than TL_PASS_US), begun while the pictures still ran: within g_gap_min_us of a dispatched old-path
-             * picture of this window, before a picture that ended a silence (Fable review of aeaeb86207; Codex review
-             * of 3a8cb9f37d: a rejected trigger run, or a restart of its own during a video pause, is not the event) */
-            if (wc - t->open_wc <= TL_PASS_US ||
-                (t->st[t->trig].res == 1 && vs >= 0 &&
-                 llabs(tl_js(&t->st[si]) - tl_js(&t->st[t->trig])) <= 150000 &&
-                 t->st[vs].wit_us != AV_NOPTS_VALUE && wc - t->st[vs].wit_wc < g_gap_min_us &&
-                 (!t->st[vs].pass_wc || wc <= t->st[vs].pass_wc)))
+             * later than TL_PASS_US), begun while the pictures still ran: within TL_PASS_US of a dispatched old-path
+             * picture of this window, before a picture that ended a silence. Either way only when the trigger's run
+             * crossed (Fable review of aeaeb86207; Codex reviews of 3a8cb9f37d and pre9: a rejected trigger run, or a
+             * restart of its own during a video pause, is not the event) */
+            if (t->st[t->trig].res == 1 &&
+                (wc - t->open_wc <= TL_PASS_US ||
+                 (vs >= 0 && llabs(tl_js(&t->st[si]) - tl_js(&t->st[t->trig])) <= 150000 &&
+                  t->st[vs].wit_us != AV_NOPTS_VALUE && wc - t->st[vs].wit_wc <= TL_PASS_US &&
+                  (!t->st[vs].pass_wc || wc <= t->st[vs].pass_wc))))
                 return 0;
             return wc;
         }
