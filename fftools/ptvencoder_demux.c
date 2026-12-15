@@ -2158,8 +2158,9 @@ void *demux_thread(void *arg)
             } else
                 d->aac_ok[si] = 0;                 /* lavf's timing is right: nothing to chain */
         } else if (pkt->stream_index < PTV_AAC_LBL) {
-            d->tko_ok[pkt->stream_index]   = 0;    /* 2.3 T-608: no ADTS frame: no label chain across it, and the next */
-            d->tko_phys[pkt->stream_index] = -1;   /* ADTS frame starts afresh (rate, take-over line) */
+            d->tko_ok[pkt->stream_index] = 0;      /* 2.3 T-608: no ADTS frame: no label chain across it, and on a */
+            if (phys != pkt->stream_index)         /* taken-over PID the next ADTS frame starts afresh (rate, take-over */
+                d->tko_phys[pkt->stream_index] = -1;   /* line); a bound stream keeps its rate (Fable review of pre8) */
         }
         if (g_diag) {
             int64_t now = av_gettime_relative();
