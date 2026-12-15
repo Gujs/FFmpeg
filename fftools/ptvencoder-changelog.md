@@ -5,6 +5,30 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre8 — 2.3.0-pre7 + T-608 and T-603 (sandbox soak + kit keys)
+
+**Fixes only.**
+- **T-608: a source that moves its audio to a new PID during an ad break keeps its lip sync.** On cow-1
+  Nothing_But_Sportz (Amagi break cycle: video + audio to PIDs 0x1e1/0x1e2 with clock jumps, and back) the audio taken
+  over onto the new, never-probed PID had only the first AAC frame of each PES labelled; the timeline read every PES as
+  an outlier, pictures after the jump went out on the old program offset and the delay re-locked about 120 s off (status
+  line lipsync -116 s for ~100 s, 47 episodes in a day). On an audio taken over from another PID, a frame inside a PES
+  without its own label now gets the previous label + its ADTS frame duration once two headers agree on the rate (what
+  lavf does on a probed stream); those derived labels teach the clock-wrap logic nothing.
+  New log line: `[PTV-DEMUX] input '…': stream #N now from pid 0x… (never probed) — labels of its frames inside a PES
+  derived from their ADTS headers`. Key t608key.sh.
+- **T-603: a source restart no longer shifts the sound by its small clock step for good.** When the audio came back
+  after an outage a few hundred ms "behind" its old end (its own new clock) and the pictures followed later on the same
+  new timeline, the step was repaired as a relabel and lip sync stayed +243 ms off (2.2.7 too). In an event the audio
+  opened on an input with video, a small step back on an audio (−0.15…−2 s) is now repaired only when the pictures ran on
+  past it on their old timeline (a run of pictures, not the stale tail of an outage); otherwise its labels go out as
+  sent. Audio-only inputs and events the video opened keep the old rule. Genuine relabels on running pictures,
+  also inside HLS-burst delivery and on two audio tracks at once, are still repaired. The event line names each stream's
+  remedy: `[s1 -0.280 s, repaired +0.301 s]` or `[s1 -0.221 s, the pictures did not run on past it]`, headline
+  `single-stream step back without the pictures running on past it, labels as sent`. Rare packet orders where a genuine
+  relabel goes out as sent are accepted (T-614). Keys t583skey, t603key (two audios), t603hkey (HLS bursts).
+- **Not in pre8:** T-597 (backlog, owner 2026-12-14).
+
 ## 2.3.0-pre7 — 2.3.0-pre6 (never published) + the fixes its gate and the reviews found (T-599, T-600, T-583, T-598, T-596)
 
 pre6's candidate gate found 4 regressions; pre6 was not published. pre7 = pre6's content + these fixes. **Fixes only.**

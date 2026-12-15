@@ -925,6 +925,10 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
     mask = 1LL << bits;
     half = mask >> 1;
     raw  = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;   /* DTS = decode order = monotonic (B-frame-safe) */
+    if (d->tko_syn && pkt->stream_index == d->tko_syn_si) {
+        d->tko_syn = 0;                       /* 2.3 T-608: a label derived from its PES head is no evidence of its own */
+        raw = AV_NOPTS_VALUE;                 /* (it gets the offset below, as an unlabelled packet did) */
+    }
     if (raw != AV_NOPTS_VALUE) {
         int64_t wall_now = av_gettime_relative();
         int64_t last = d->wrap_last[pkt->stream_index];
@@ -1272,6 +1276,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     memset(d->amove_to, 0, sizeof(d->amove_to));     /* 2.2.1 T-484: new demuxer, new stream indices */
     memset(d->amove_from, 0, sizeof(d->amove_from));
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
+    memset(d->tko_ok, 0, sizeof(d->tko_ok));         /* 2.3 T-608: a new demuxer's labels are a new domain */
+    memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
     av_log(NULL, AV_LOG_WARNING,
            "[PTV-REOPEN] input '%s' re-opened after read failure (#%"PRId64") — resuming as a "
            "fresh join (slate/recovery machinery downstream)\n", d->url, d->reopen_cnt);
@@ -1744,6 +1750,7 @@ void *demux_thread(void *arg)
     DemuxArgs *d = arg;
     AVPacket *pkt = av_packet_alloc();
     int64_t diag_last = av_gettime_relative();
+    int phys = -1;                         /* 2.3 T-608: the packet's stream before a T-484 take-over remap */
     int ret = 0;
     int rd_ret = 0, rd_force = 0;   /* 2.0.0-pre5: read result / forced reopen */
 
@@ -1895,6 +1902,7 @@ void *demux_thread(void *arg)
          * 19 h outage; the slot re-locked +1801 s and its audio never came back) */
         if (d->reopen && d->ifmt->pb && d->ifmt->pb->error) {
             d->tail_flushed++;
+            memset(d->tko_ok, 0, sizeof(d->tko_ok));   /* 2.3 T-608: a dropped packet ends every label chain */
             av_packet_unref(pkt);
             continue;
         }
@@ -1905,6 +1913,8 @@ void *demux_thread(void *arg)
          * before any bookkeeping indexes them (was a heap overflow in demux_unwrap). */
         /* 2.2.1 T-484: a moved audio PID's packets go on as the bound stream's (taken over below); the bound PID itself
          * flowing again ends it (the source moved back) */
+        phys = pkt->stream_index;                  /* 2.3 T-608: the stream lavf read it from */
+        d->tko_syn = 0;
         if (pkt->stream_index < PTV_AMOVE_MAX) {
             int si = pkt->stream_index;
             if (d->amove_from[si]) {
@@ -1912,6 +1922,8 @@ void *demux_thread(void *arg)
                 d->amove_to[ni] = 0;
                 d->amove_from[si] = 0;
                 d->amove_seen[ni] = 0;
+                if (si < PTV_AAC_LBL)
+                    d->tko_ok[si] = 0;                 /* T-608: the bound PID's own labels from here */
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
             } else if (d->amove_to[si])
@@ -2065,12 +2077,26 @@ void *demux_thread(void *arg)
             static const int adts_rate[16] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
                                                16000, 12000, 11025, 8000, 7350 };
             const AVStream *ast = d->ifmt->streams[pkt->stream_index];
-            int si = pkt->stream_index, rate = adts_rate[(pkt->data[2] >> 2) & 0xF];
+            int si = pkt->stream_index, rate = adts_rate[(pkt->data[2] >> 2) & 0xF], hdr = rate;
+            if (d->tko_phys[si] != phys) {
+                /* 2.3 T-608: another physical stream (a take-over starts or ends): its header rate is learned afresh
+                 * (the old PID's stable rate re-timed the new PID's first PES) and no label chain crosses */
+                if (phys != si)
+                    av_log(NULL, AV_LOG_INFO, "[PTV-DEMUX] input '%s': stream #%d now from pid 0x%x (never probed) — "
+                           "labels of its frames inside a PES derived from their ADTS headers\n", d->url, si,
+                           d->ifmt->streams[phys]->id);
+                d->tko_phys[si]        = phys;
+                d->tko_ok[si]          = 0;
+                d->aac_rate_cand[si]   = d->aac_rate_n[si] = d->aac_rate_stable[si] = 0;
+                d->aac_ok[si]          = 0;
+            }
             /* only a STABLE header rate (3 frames in a row) counts, and only while it differs from the rate lavf times
              * the frames with: one damaged header (bit flips, loss) must never re-time a PES — it did (+405 ms for
              * good after sync_bitflip_100, -555 ms after loss_100: a forward re-time padded, the next PES label then
              * read as a backward relabel and was erased). An unswitched stream is left exactly as lavf labels it. */
-            if (rate == d->aac_rate_cand[si]) {
+            if (phys != si && (pkt->flags & AV_PKT_FLAG_CORRUPT))
+                ;                                  /* 2.3 T-608: a corrupt taken-over frame's header teaches no rate */
+            else if (rate == d->aac_rate_cand[si]) {
                 if (d->aac_rate_n[si] < 3 && ++d->aac_rate_n[si] == 3)
                     d->aac_rate_stable[si] = rate;
             } else {
@@ -2078,12 +2104,42 @@ void *demux_thread(void *arg)
                 d->aac_rate_n[si]    = 1;
             }
             rate = d->aac_rate_stable[si];
+            if (phys != si) {
+                /* 2.3 T-608 (see tko_next): a taken-over PID's frame without a label gets the previous label + the
+                 * frame's duration, 1024 / the ADTS rate (the core rate for HE-AAC): the stable header rate (T-348, 3 in a
+                 * row: one damaged header does not re-time a PES); before there is one, its own header's only when the
+                 * header before it said the same (else no chain: the frames stay unlabelled, as before). A corrupt
+                 * packet or another physical stream ends the chain; at most 64 in a row (longer than any PES). A label
+                 * derived here is this chain's alone: T-348 below leaves it be */
+                int     fr = rate > 0 ? rate : d->aac_rate_n[si] >= 2 && hdr == d->aac_rate_cand[si] ? hdr : 0;
+                int64_t fd = fr > 0 ? av_rescale_q(1024, (AVRational){ 1, fr }, ast->time_base) : 0;
+                int     lab;
+                if ((pkt->flags & AV_PKT_FLAG_CORRUPT) || fd <= 0)
+                    d->tko_ok[si] = 0;
+                if (pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE && d->tko_ok[si] && d->tko_n[si] < 64) {
+                    pkt->pts = pkt->dts = d->tko_next[si];
+                    d->tko_n[si]++;
+                    d->tko_fill++;
+                    d->tko_syn    = 1;
+                    d->tko_syn_si = si;
+                }
+                lab = pkt->pts != AV_NOPTS_VALUE || pkt->dts != AV_NOPTS_VALUE;
+                if (lab && !d->tko_syn)
+                    d->tko_n[si] = 0;
+                if (lab && !(pkt->flags & AV_PKT_FLAG_CORRUPT) && fd > 0) {
+                    d->tko_next[si] = (pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts) + fd;
+                    d->tko_ok[si]   = 1;
+                    if (pkt->duration <= 0)
+                        pkt->duration = fd;
+                } else
+                    d->tko_ok[si] = 0;
+            }
             if (rate > 0 && ast->codecpar->sample_rate > 0 &&     /* lavf: frame_size / sample_rate (2048 for HE-AAC) */
                 av_rescale_q(ast->codecpar->frame_size > 0 ? ast->codecpar->frame_size : 1024,
                              (AVRational){ 1, ast->codecpar->sample_rate }, ast->time_base) !=
                 av_rescale_q(1024, (AVRational){ 1, rate }, ast->time_base)) {
                 int64_t dur = av_rescale_q(1024, (AVRational){ 1, rate }, ast->time_base);
-                if (pkt->pos < 0 && d->aac_ok[si] && pkt->pts != AV_NOPTS_VALUE && pkt->pts != d->aac_next[si] &&
+                if (!d->tko_syn && pkt->pos < 0 && d->aac_ok[si] && pkt->pts != AV_NOPTS_VALUE && pkt->pts != d->aac_next[si] &&
                     !(pkt->flags & AV_PKT_FLAG_CORRUPT)) {
                     if (rate != d->aac_rate[si]) {
                         d->aac_rate[si] = rate;
@@ -2101,6 +2157,9 @@ void *demux_thread(void *arg)
                 }
             } else
                 d->aac_ok[si] = 0;                 /* lavf's timing is right: nothing to chain */
+        } else if (pkt->stream_index < PTV_AAC_LBL) {
+            d->tko_ok[pkt->stream_index]   = 0;    /* 2.3 T-608: no ADTS frame: no label chain across it, and the next */
+            d->tko_phys[pkt->stream_index] = -1;   /* ADTS frame starts afresh (rate, take-over line) */
         }
         if (g_diag) {
             int64_t now = av_gettime_relative();
