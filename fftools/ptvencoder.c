@@ -5180,8 +5180,10 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
             nocc++;
         }
     for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
-        if (!strcmp(argv[i], "-map") && i + 1 < argc &&
-            (strstr(argv[i + 1], ",decl=") || !strncmp(argv[i + 1], "decl=", 5))) {   /* the option, not a title text */
+        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=") &&
+            (strstr(argv[i + 1], "a:lang=") || strstr(argv[i + 1], "a:main") || strstr(argv[i + 1], "a:langs") ||
+             strstr(argv[i + 1], "a:multich") || strstr(argv[i + 1], "a:pid=") || strstr(argv[i + 1], "a:index="))) {
+                                                     /* an audio rule's option (not a metadata selector / title text) */
             av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
             return AVERROR(EINVAL);
         }
@@ -5931,7 +5933,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                inputs[k].vdec->active_thread_type & FF_THREAD_FRAME ? "frame" :
                inputs[k].vdec->active_thread_type & FF_THREAD_SLICE ? "slice" : "none", "");
         vdecs[k] = inputs[k].vdec;
-        const int ncap = inputs[k].ifmt->nb_streams + (g_decl_on ? PTV_STREAM_SLACK_DECL : PTV_STREAM_SLACK);   /* 2.2: room for a stream born later */
+        /* 2.2: room for a stream born later; 2.3 T-543 (review): a declared channel the whole 64-index selection window too
+         * (its languages may move to new PIDs more often than 8 times — no T-484 take-over there) */
+        const int ncap = g_decl_on ? FFMAX((int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK_DECL, 64)
+                                   : (int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK;
         inputs[k].wrap_off  = av_calloc(ncap, sizeof(*inputs[k].wrap_off));
         inputs[k].wrap_last = av_malloc_array(ncap, sizeof(*inputs[k].wrap_last));
         inputs[k].wrap_wall_last = av_calloc(ncap, sizeof(*inputs[k].wrap_wall_last)); /* 0 = no prev packet yet */

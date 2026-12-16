@@ -1599,6 +1599,7 @@ typedef struct DemuxArgs {
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
                                            * yet (their wrap_wall_last is the video's: not evidence of arrival) */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
+    int64_t               a_bind_wc[64];   /* 2.3 T-543 review: when track j was bound to its stream at run time (wall) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
      * + 1024 / codecpar->sample_rate, the rate probed at open: after a 96 -> 48 kHz switch every frame read
