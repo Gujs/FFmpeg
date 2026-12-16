@@ -21,7 +21,9 @@ The PMT never changes with the source.
   track has no source of its own; never two tracks on one stream), or a declared language appears while it fills from
   another language. A bound stream flagged audio description / commentary or moved to a codec with no decoder by a
   PMT update is let go too. A let-go track takes an unclaimed `und` stream, else is silent until its language appears.
-  A T-427 re-bind of a declared track never takes a stream another track feeds.
+  A T-427 re-bind of a declared track never takes a stream another track feeds. A track without a source takes an
+  `und` stream that starts flowing (also one born after the start). No T-484 PID take-over on a declared channel: a
+  moved language is adopted on its new PID instead.
 - After an in-process reopen the tracks are assigned again by the same rule, on every audio stream of the new open
   (also one added after the old streams): an audio-set change is not RESHAPED; a language that left goes silent
   (hold-fill silence on the house clock), one that moved PID follows.
@@ -40,11 +42,13 @@ The PMT never changes with the source.
   set, which it reads as "every stream" — a gone stream could be kept or picked; now the track goes silent ("pid … gone
   and no other … track"), as designed.
 - **A reopen accepted with fewer streams** (a declared SCTE-35 or declared-audio source missing at the tail) shrinks the
-  program timeline to the new layout; it walked the old stream count over the shorter context. An input with more than
-  64 streams at the open checked only its first 64 on a reopen: a shorter return past that window kept the old count.
+  program timeline to the new layout; it walked the old stream count over the shorter context. A reopen validated only the
+  first 64 streams of the open layout; now every one. A declared SCTE-35 that appeared inside a stream range adopted
+  together with a later audio stream lost its cues for good; now taken with it. The PMT membership list holds 128 PIDs
+  (was 32).
 
 Keys: t543key cases late, undfill, handover, reopen, reopenfra, oneund, ad, adlate, twolate, alias, phold, relabel,
-dstpop, fraspa, adgain, reopenund (these judge which output track carries sound); t543parse. Known limit
+dstpop, fraspa, adgain, reopenund, undlate (these judge which output track carries sound); t543parse. Known limit
 T-620 (pre-existing): a reopen whose fresh probe orders the streams differently from a stream adopted after the start
 can still read as RESHAPED (exit 4).
 

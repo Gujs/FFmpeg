@@ -1489,8 +1489,8 @@ typedef struct PassStream {
 
 typedef struct PtvTimeline PtvTimeline;   /* 2.1 T-409: the program timeline, source stage (ptvencoder_timeline.c) */
 
-#define PTV_SRC_PIDS 64   /* T-003: PIDs remembered per program for the PMT diff (2.3 T-543: the membership test of every
-                           * selectable stream — was 32, re-review M) */
+#define PTV_SRC_PIDS 128  /* T-003: PIDs remembered per program for the PMT diff = the membership test (2.3 T-543 review:
+                           * every PID of a program — lavf mpegts reads up to 128; was 32) */
 #define PTV_STREAM_SLACK_DECL 8   /* 2.3 T-543: a declared channel (-audio_langs) — its languages may come late */
 #define PTV_STREAM_SLACK 4   /* 2.2: spare per-stream slots past the open count — a stream born later can be adopted */
 
