@@ -1681,6 +1681,53 @@ static int decl_adopt(DemuxArgs *d, int si)
     return 0;
 }
 
+/* 2.3 T-543 (T-559 audio part, decision 6 = alarm only): the declared layout against the source, once a second. ok =
+ * every declared track on its own language; degraded = a track silent (its language absent) or filled (und, or a fallback
+ * beside a matched language); mismatch = no declared language in the source at all while it carries other audio. The
+ * state goes to the status line (decl=); not ok = one [PTV-DECL] WARNING a minute naming each track. Never a restart */
+static void decl_watch(DemuxArgs *d, int64_t now)
+{
+    char want[4], nl[4], buf[256];
+    int j, si, dk, nd = 0, own = 0, other = 0, st, n = 0;
+    for (j = 0; j < d->n_audio; j++)
+        if ((dk = decl_lang(d, j, want))) {
+            nd++;
+            own += dk == 1 && d->astream[j] >= 0;
+        }
+    if (!nd)
+        return;
+    for (si = 0; si < d->nb_streams_open; si++) {
+        const AVStream *s = d->ifmt->streams[si];
+        const AVDictionaryEntry *lg = av_dict_get(s->metadata, "language", NULL, 0);
+        if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && lg && ptv_lang_norm(lg->value, nl) >= 0 && strcmp(nl, "und"))
+            other = 1;
+    }
+    st = own == nd ? 1 : !own && other ? 3 : 2;
+    atomic_store_explicit(&g_decl_state, st, memory_order_relaxed);
+    if (st == 1) {
+        if (d->decl_warn_wc)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d every declared track on its own language again\n",
+                   d->rsync_slot > 0 ? d->rsync_slot : 0);
+        d->decl_warn_wc = 0;
+        return;
+    }
+    if (d->decl_warn_wc && now - d->decl_warn_wc < 60000000)
+        return;
+    d->decl_warn_wc = now;
+    buf[0] = 0;
+    for (j = 0; j < d->n_audio; j++) {
+        if (!(dk = decl_lang(d, j, want)))
+            continue;
+        si = d->astream[j];
+        n += snprintf(buf + n, n < (int)sizeof buf ? sizeof buf - n : 0, "%sa:%d %s %s", n ? ", " : "", j, want,
+                      si < 0 ? "silent" : dk == 2 ? "filled" : "ok");
+        if (si >= 0 && dk == 2 && n < (int)sizeof buf)
+            n += snprintf(buf + n, sizeof buf - n, " from pid 0x%x", d->ifmt->streams[si]->id);
+    }
+    av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d %s: %s\n", d->rsync_slot > 0 ? d->rsync_slot : 0,
+           st == 3 ? "MISMATCH — no declared language in the source" : "DEGRADED", buf);
+}
+
 /* 2.2 T-427 (spec §7.3, D36): a rule's track follows its source inside its language + role. Its stream gone from the PMT
  * or silent past -lost_after → the rule runs again on what is there now, limited to the track's identity; the original
  * back and ranking first again → back to it. Nothing in the group → the track stays silent (strict across languages).
@@ -1835,6 +1882,7 @@ static void ptv_src_check(DemuxArgs *d, int64_t now)
     }
     if (d->pmt_seen && now - d->v_last_wc < 1000000)   /* 2.2 T-427: not during a whole-source outage (the hold's) */
         rule_rebind(d, now);
+    decl_watch(d, now);
 }
 
 void *demux_thread(void *arg)

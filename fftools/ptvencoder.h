@@ -1592,6 +1592,7 @@ typedef struct DemuxArgs {
     int                   pmt_n;          /* ... its streams: count and PIDs */
     int                   pmt_pid[PTV_SRC_PIDS];
     unsigned              a_silent;       /* mapped audio track j (bit j) logged silent while the video flows */
+    int64_t               decl_warn_wc;   /* 2.3 T-543: last [PTV-DECL] DEGRADED/MISMATCH line (once a minute; 0 = ok) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
      * + 1024 / codecpar->sample_rate, the rate probed at open: after a 96 -> 48 kHz switch every frame read
@@ -2003,6 +2004,7 @@ extern _Atomic int64_t g_v_arrive_wc;    /* wall us of the last video pkt at the
  * STALLED = no fresh frame AND video_q empty AND no video arrival, all for max(-stall_min, bank target);
  * the master output thread owns the transition, the demux thread classifies the rejoin. Single input only. */
 extern int             g_src_watch;      /* detection armed (single live input, !PTV_NO_HOLD) */
+extern atomic_int      g_decl_state;     /* 2.3 T-543: declared audio (-audio_langs): 0 = none, 1 ok, 2 degraded, 3 mismatch */
 extern int64_t         g_stall_min_us;   /* -stall_min (default 3 s, fleet-measured) */
 extern int             g_hold_black;     /* 2.0.0-pre6: -hold black */
 /* 2.0.0-pre9 (T-078/T-079): while input 0 holds, the decode thread feeds a picture through the filter graph once per

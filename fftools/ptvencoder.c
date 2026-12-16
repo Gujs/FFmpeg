@@ -738,6 +738,7 @@ int     g_selfheal = 1;
 _Atomic int     g_selfheal_req;
 _Atomic int64_t g_v_arrive_wc;
 int             g_src_watch;                       /* 2.0.0-pre3: see ptvencoder.h */
+atomic_int      g_decl_state;                      /* 2.3 T-543: see ptvencoder.h */
 int64_t         g_stall_min_us  = 3000000;
 int             g_hold_black    = 0;          /* 2.0.0-pre6: -hold black (default freeze) */
 int64_t         g_freeze_max_us = 5000000;    /* 2.0.0-pre6: -freeze_max (0 = inf); pre9.1: 30 s -> 5 s */
