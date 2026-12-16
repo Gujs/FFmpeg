@@ -184,6 +184,9 @@ int ptv_bind_parse(const char *spec, PtvBindRule *r)
         else if (!strcmp(tok, "decl"))    r->decl = atoi(v);
         else return AVERROR(EINVAL);
     }
+    /* 2.3 T-543 (Codex merged review M3): decl= exists only on the rules -audio_langs writes (a:lang=xxx, 1 or 2) */
+    if (r->decl && (r->kind != PTV_BIND_LANG || !r->arg || (r->decl != 1 && r->decl != 2)))
+        return AVERROR(EINVAL);
     return 1;
 }
 
@@ -283,6 +286,7 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
             const char *want = r->kind == PTV_BIND_LANG ? r->arg : r->lang;
             if (c[i].ad && ((st->disposition & AV_DISPOSITION_DEPENDENT) || mosaic)) continue;
             if (r->decl && (c[i].ad || (st->disposition & AV_DISPOSITION_COMMENT))) continue;   /* 2.3 T-543: programme */
+            if (r->decl && !avcodec_find_decoder(st->codecpar->codec_id)) continue;   /* ... decodable (merged review M1) */
             if (want && (r->decl ? !lang_same(c[i].lang, want) : !!strcmp(c[i].lang, want))) continue;
             if (present && (c[i].si >= 64 || !(present >> c[i].si & 1))) continue;   /* a re-bind: what is there now */
             if (id_lang && !r->decl && (strcmp(c[i].lang, id_lang) || c[i].role != id_role)) continue;   /* ... in its group

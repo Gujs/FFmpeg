@@ -17,10 +17,18 @@ The PMT never changes with the source.
   (the T-386 placeholder, silent from the first picture and through holds).
 - Its own language takes the track over in-process when it appears (a PMT update, a new PID; an orphaned track's
   language on a new PID); a fallback is handed over, or promoted when its own PID gets the language. No restart.
-- After an in-process reopen the tracks are assigned again by the same rule: an audio-set change is not RESHAPED; a
-  language that left goes silent (hold-fill silence on the house clock), one that moved PID follows.
+- A fill is let go when it stops being one: its PID gets another declared language (it moves to that track when that
+  track has no source of its own; never two tracks on one stream), or a declared language appears while it fills from
+  another language. A bound stream flagged audio description / commentary or moved to a codec with no decoder by a
+  PMT update is let go too. A let-go track takes an unclaimed `und` stream, else is silent until its language appears.
+  A T-427 re-bind of a declared track never takes a stream another track feeds.
+- After an in-process reopen the tracks are assigned again by the same rule, on every audio stream of the new open
+  (also one added after the old streams): an audio-set change is not RESHAPED; a language that left goes silent
+  (hold-fill silence on the house clock), one that moved PID follows.
 - Status token ` decl=ok|degraded|mismatch`; `[PTV-DECL]` lines at start, at every change and once a minute while not
   ok (alarm only, never a restart). A pick without a decoder stays a silent declared track.
+- `decl=` in a hand-written `-map` is refused (it is `-audio_langs`'s own), and so is any other map of audio beside
+  `-audio_langs` (`-map 0:1`, `-map 0`).
 - Channels without `-audio_langs` run as before.
 
 **Fixes.**
@@ -32,9 +40,11 @@ The PMT never changes with the source.
   set, which it reads as "every stream" — a gone stream could be kept or picked; now the track goes silent ("pid … gone
   and no other … track"), as designed.
 - **A reopen accepted with fewer streams** (a declared SCTE-35 or declared-audio source missing at the tail) shrinks the
-  program timeline to the new layout; it walked the old stream count over the shorter context.
+  program timeline to the new layout; it walked the old stream count over the shorter context. An input with more than
+  64 streams at the open checked only its first 64 on a reopen: a shorter return past that window kept the old count.
 
-Keys: t543key cases late, undfill, handover, reopen, reopenfra, oneund, ad, adlate, twolate, alias, phold, relabel. Known limit
+Keys: t543key cases late, undfill, handover, reopen, reopenfra, oneund, ad, adlate, twolate, alias, phold, relabel,
+dstpop, fraspa, adgain, reopenund (these judge which output track carries sound); t543parse. Known limit
 T-620 (pre-existing): a reopen whose fresh probe orders the streams differently from a stream adopted after the start
 can still read as RESHAPED (exit 4).
 

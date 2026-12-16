@@ -1189,7 +1189,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     AVFormatContext *nf = NULL;
     AVDictionary *o2 = NULL;
     int r;
-    unsigned i, nb, extra = 0;
+    unsigned i, nb, nb_all, extra = 0;
     int renum = 0, resized = 0, dcl = d->single && decl_any(d);
     if (!(nf = avformat_alloc_context()))
         return AVERROR(ENOMEM);
@@ -1212,6 +1212,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     nb = nf->nb_streams;
     while (nb > old_nb && nf->streams[nb - 1]->codecpar->codec_id == AV_CODEC_ID_EPG)
         nb--;
+    nb_all = nb;
     /* 2.2.1 T-476 (owner 2026-11-15: a reshaped return rejoins in-process, like a professional encoder keeping its
      * configured outputs): streams beyond the open layout are ignored like any stream born after the open (T-064 drops
      * their packets) — the mapped ones carry on. Only when the ones there before keep their PIDs: a renumber AND new
@@ -1219,7 +1220,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     if (nb > old_nb) {
         if (!d->single)                      /* rc8 (rc7 review): a mosaic slot checks type only (no PID / language) — an */
             goto bad;                        /* inserted audio could put another language on the slot: retried, as rc6 */
-        extra = nb - old_nb;
+        /* Codex merged review M4: old_nb is the validation window (<= 64); the open count may be larger */
+        extra = nb > (unsigned)d->nb_streams_open ? nb - d->nb_streams_open : 0;
         nb = old_nb;
     }
     if (nb < old_nb && !d->single)
@@ -1245,6 +1247,27 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     }
     if (extra && renum)
         goto bad;
+    /* Codex merged review M4: more than 64 streams at the open — a return shorter than the open count but not than the
+     * window: the streams past its end are gone. A mapped one there = reshaped (a declared track or SCTE-35: assigned
+     * again / empty until it comes back, as in the shorter return below) */
+    if (d->single && nb_all >= old_nb && nb_all < (unsigned)d->nb_streams_open) {
+        int j, pi;
+        if (d->vstream >= (int)nb_all)
+            goto bad;
+        for (j = 0; j < d->n_audio; j++)
+            if (d->astream[j] >= (int)nb_all && !dcl)
+                goto bad;
+        for (pi = 0; pi < d->n_pass; pi++)
+            if (d->pass[pi].in_index >= (int)nb_all) {
+                if (!d->pass[pi].declared)
+                    goto bad;
+                d->pass[pi].in_index = -1;
+            }
+        d->nb_streams_open = nb_all;
+        ptv_tl_shrink(d->tl, nb_all, d->vstream);
+        for (i = nb_all; i < (unsigned)d->nb_streams_cap; i++)
+            d->wrap_last[i] = AV_NOPTS_VALUE;   /* an adoption there seeds it */
+    }
     /* 2.1 T-424: fewer streams, the ones there as before = the source is not complete yet, not reshaped. A provider's
      * encoder restart came back with video + audio and its SCTE-35 PID a moment later (cor-3 Fintech_247, ~1/day): read
      * as RESHAPED, exit 4, the wrapper's re-probe found the same three streams — ~40 s dark for nothing. Retried as a
@@ -1312,6 +1335,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->tko_ok, 0, sizeof(d->tko_ok));         /* 2.3 T-608: a new demuxer's labels are a new domain */
     memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
+    memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
+    d->a_seeded = 0;
     if (dcl)
         decl_reconcile(d);                     /* 2.3 T-543 (design step 7): before any packet of the new open */
     av_log(NULL, AV_LOG_WARNING,
@@ -1663,6 +1688,8 @@ static int decl_is_declared(const DemuxArgs *d, const char *nl)
     return 0;
 }
 
+static void audio_seed(DemuxArgs *d, int si);
+
 /* 2.3 T-543 (design step 7): after an in-process reopen the declared tracks are assigned again on the new layout by the
  * start's rule — each its own language first; an unfilled one an unclaimed und stream, or (no declared language there at
  * all) the first unclaimed labelled one; else silent until its language appears. A track whose stream or codec changed
@@ -1673,7 +1700,10 @@ static void decl_reconcile(DemuxArgs *d)
     char want[PTV_MAX_AUDIO][4], nl[4];
     int dk[PTV_MAX_AUDIO], pick[PTV_MAX_AUDIO], kind[PTV_MAX_AUDIO];
     uint64_t claimed = 0;
-    int j, si, nexact = 0, pass, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int j, si, nexact = 0, pass, slot = d->rsync_slot > 0 ? d->rsync_slot : 0, top = -1;
+    /* Codex merged review H3: the new open's audio past the old open count (the same streams plus a trailing one) is in
+     * the window too — a pick there grows the open count below */
+    int lim = FFMIN3((int)f->nb_streams, d->nb_streams_cap, 64);
     d->decl_pending = 0;
     for (j = 0; j < d->n_audio && j < PTV_MAX_AUDIO; j++) {
         pick[j] = -1; kind[j] = 1;
@@ -1682,7 +1712,7 @@ static void decl_reconcile(DemuxArgs *d)
         uint64_t avail = 0;
         if (!(dk[j] = decl_lang(d, j, want[j])) || ptv_bind_parse(d->abind[j], &r) <= 0)
             continue;
-        for (si = 0; si < d->nb_streams_open && si < 64; si++)
+        for (si = 0; si < lim; si++)
             if (!(claimed >> si & 1))
                 avail |= 1ULL << si;
         /* the start's selection (language override, codec ranking, default flag), on what is there now */
@@ -1695,7 +1725,7 @@ static void decl_reconcile(DemuxArgs *d)
         for (j = 0; j < d->n_audio && j < PTV_MAX_AUDIO; j++) {
             if (!dk[j] || pick[j] >= 0 || (pass && nexact))
                 continue;
-            for (si = 0; si < d->nb_streams_open && si < 64 && pick[j] < 0; si++) {
+            for (si = 0; si < lim && pick[j] < 0; si++) {
                 /* pass 0 = an und stream; pass 1 = a labelled one, only while no declared language is there at all */
                 if ((claimed >> si & 1) || !decl_eligible(d, si, nl) || !strcmp(nl, "und") != !pass)
                     continue;
@@ -1704,6 +1734,16 @@ static void decl_reconcile(DemuxArgs *d)
                 pick[j] = si; kind[j] = 2; claimed |= 1ULL << si;
             }
         }
+    for (j = 0; j < d->n_audio && j < PTV_MAX_AUDIO; j++)
+        top = FFMAX(top, pick[j]);
+    if (top >= d->nb_streams_open) {               /* followed from here on, on the program clock (as an adoption) */
+        int os = d->nb_streams_open;
+        d->nb_streams_open = top + 1;
+        ptv_tl_grow(d->tl, d->nb_streams_open);
+        for (si = os; si <= top; si++)
+            if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && d->wrap_last[si] == AV_NOPTS_VALUE)
+                audio_seed(d, si);
+    }
     for (j = 0; j < d->n_audio && j < PTV_MAX_AUDIO; j++) {
         char *dp;
         int was = d->astream[j];
@@ -1816,6 +1856,32 @@ static int decl_adopt(DemuxArgs *d, int si)
     return 0;
 }
 
+/* 2.3 T-543 (Codex merged review H1/H2/H4): declared track j gives up its source (why) — an und stream that feeds no
+ * track and is in the PMT fills it (decl=2), else it is silent on its PID until its language appears (decl=1) */
+static void decl_release(DemuxArgs *d, int j, const char *want, const char *why)
+{
+    int si, k, b, was = d->astream[j], slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    char nl[4], *dp = strstr(d->abind[j], ",decl=");
+    d->astream[j] = -1;
+    if (j < 32) {
+        d->aid_set &= ~(1u << j); d->a_orphan &= ~(1u << j); d->a_silent &= ~(1u << j);
+    }
+    for (si = 0; si < d->nb_streams_open && si < 64; si++) {
+        if (si == was || !decl_eligible(d, si, nl) || strcmp(nl, "und"))
+            continue;
+        for (k = 0; k < d->n_audio && d->astream[k] != si; k++) ;
+        for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
+        if (k < d->n_audio || (d->pmt_seen && b == d->pmt_n) || audio_bind_send(d, d->ifmt, j, si) < 0)
+            continue;
+        if (dp) dp[6] = '2';
+        av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: %s — filled from pid 0x%x (und) until %s appears\n",
+               slot, j, want, why, d->ifmt->streams[si]->id, want);
+        return;
+    }
+    if (dp) dp[6] = '1';
+    av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: %s — silent on its PID until it appears\n", slot, j, want, why);
+}
+
 /* 2.3 T-543 (T-559 audio part, decision 6 = alarm only): the declared layout against the source, once a second. ok =
  * every declared track on its own language; degraded = a track silent (its language absent) or filled (und, or a fallback
  * beside a matched language); mismatch = no declared language in the source at all while it carries other audio. The
@@ -1825,14 +1891,28 @@ static void decl_watch(DemuxArgs *d, int64_t now)
     AVBPrint bp;
     char want[4], nl[4];
     int j, si, b, dk, nd = 0, own = 0, other = 0, st, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    char why[96];
+    /* Codex merged review H4: a bound declared track's stream that stopped being programme audio (a PMT update flagged it
+     * audio description / commentary, or moved it to a codec with no decoder here) is let go */
+    for (j = 0; j < d->n_audio; j++) {
+        int sj = d->astream[j];
+        if (!decl_lang(d, j, want) || sj < 0 || sj >= (int)d->ifmt->nb_streams || decl_eligible(d, sj, nl))
+            continue;
+        snprintf(why, sizeof why, "pid 0x%x is no longer programme audio (audio description, commentary or no decoder)",
+                 d->ifmt->streams[sj]->id);
+        decl_release(d, j, want, why);
+    }
     /* Codex re-review H3: a fallback's stream now carries ANOTHER declared language (a PMT update labelled it) — it goes
-     * to that language's track when that one has no source of its own; the displaced track goes silent (a later stream
-     * in its language is adopted as usual) */
+     * to that language's track when that one has no source of its own; the displaced track is released (an und fill, or
+     * silent until its language appears). Merged review H1: released also when that track has its own — never two
+     * tracks in one language, one stream on one track */
     for (j = 0; j < d->n_audio; j++) {
         int k, sj = d->astream[j];
         char wk[4];
-        if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, want) || !strcmp(nl, "und"))
-            continue;
+        if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, want) || !strcmp(nl, "und") ||
+            !decl_is_declared(d, nl))
+            continue;                    /* a labelled fill in an undeclared language: H2 below */
+        snprintf(why, sizeof why, "pid 0x%x (its fill) now carries %s", d->ifmt->streams[sj]->id, nl);
         for (k = 0; k < d->n_audio; k++) {
             int dkk = decl_lang(d, k, wk);
             char *dp;
@@ -1846,13 +1926,26 @@ static void decl_watch(DemuxArgs *d, int64_t now)
             if (k < 32) {
                 d->aid_set &= ~(1u << k); d->a_orphan &= ~(1u << k); d->a_silent &= ~(1u << k);
             }
-            d->astream[j] = -1;
             av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d pid 0x%x now carries %s — moved from a:%d %s (filled) to its "
-                   "declared track a:%d; a:%d %s silent until it appears\n", slot, d->ifmt->streams[sj]->id, nl, j, want,
-                   k, j, want);
+                   "declared track a:%d\n", slot, d->ifmt->streams[sj]->id, nl, j, want, k);
             break;
         }
+        if (d->astream[j] == sj)
+            decl_release(d, j, want, why);
     }
+    /* Codex merged review H2: a labelled fill is only for a source with no declared language at all — once a declared
+     * track has its own, a track filled from another language's stream gives it up (und fills stay) */
+    for (j = 0, own = 0; j < d->n_audio && j < 32; j++)
+        own |= decl_lang(d, j, want) == 1 && d->astream[j] >= 0 && !((d->a_orphan | d->a_silent) >> j & 1);
+    for (j = 0; own && j < d->n_audio; j++) {
+        int sj = d->astream[j];
+        if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, "und") || !strcmp(nl, want))
+            continue;
+        snprintf(why, sizeof why, "a declared language is in the source now — pid 0x%x (%s) is not its fill any more",
+                 d->ifmt->streams[sj]->id, nl);
+        decl_release(d, j, want, why);
+    }
+    own = 0;
     for (j = 0; j < d->n_audio; j++)
         if ((dk = decl_lang(d, j, want))) {
             char *dp;
@@ -1937,6 +2030,12 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         }
         for (si = 0; si < d->nb_streams_open && si < 64; si++) {
             int64_t last = d->wrap_wall_last ? d->wrap_wall_last[si] : 0;
+            int k;
+            if (r.decl) {   /* 2.3 T-543 (merged review H1): a stream another track feeds is that track's */
+                for (k = 0; k < d->n_audio && (k == j || d->astream[k] != si); k++) ;
+                if (k < d->n_audio)
+                    continue;
+            }
             for (b = 0; b < d->pmt_n && d->pmt_pid[b] != f->streams[si]->id; b++) ;
             if (b < d->pmt_n && (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
                                            : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
@@ -2316,8 +2415,8 @@ void *demux_thread(void *arg)
                             os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
                             !d->wrap_wall_last || !d->wrap_wall_last[oi] || now - d->wrap_wall_last[oi] < 2000000 ||
                             d->amove_seen[ni] < d->wrap_wall_last[oi] ||
-                            (nl && ol && strcmp(nl->value, ol->value)))
-                            continue;
+                            (!decl_any(d) && nl && ol && strcmp(nl->value, ol->value)))
+                            continue;   /* merged review M2: a declared channel compares the effective languages below */
                         if (decl_any(d)) {       /* 2.3 T-543 (Codex re-review M2): the languages the selection reads */
                             char ln[4], lo[4];
                             if (!decl_eligible(d, ni, ln) || !decl_eligible(d, oi, lo) || strcmp(ln, lo))
@@ -3051,6 +3150,8 @@ static void door_arrived(DemuxArgs *d, int si, int64_t nw)
 {
     if (d->wrap_wall_last && si >= 0 && (unsigned)si < d->nb_streams_open)
         d->wrap_wall_last[si] = nw;
+    if (si >= 0 && si < 64)
+        d->a_seeded &= ~(1ULL << si);              /* 2.3 T-543 (merged review L1): a real arrival */
 }
 
 /* count one completed >=1.5 s video arrival stall toward [PTV-BURSTY] / AUTO-BANK */

@@ -5179,6 +5179,11 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
             list = argv[i + 1];
             nocc++;
         }
+    for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
+        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], "decl=")) {
+            av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
+            return AVERROR(EINVAL);
+        }
     if (!list)
         return 0;
     for (i = 1; i < argc; i++)
@@ -7662,6 +7667,11 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
              * writes no metadata/disposition for DATA streams, and nothing in the fleet
              * uses d:N output specifiers. -b:d:N is never read for data at all. */
             if (data_copy_refused(kfmt->streams[si], fidx, si, targeted, verbose)) continue;
+            if (g_decl_on && mt == AVMEDIA_TYPE_AUDIO) {   /* 2.3 T-543 (merged review L2): -map 0:1, -map 0 */
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs declares the audio: -map %s maps audio stream #%d beside it — "
+                       "not allowed\n", mv, si);
+                return AVERROR(EINVAL);
+            }
             if (codec && !strcmp(codec, "copy")) {
                 if (s->n_copy < PTV_MAX_PASS) { s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si; }
             } else if (mt == AVMEDIA_TYPE_VIDEO && s->vstream < 0 && fidx == 0) {
