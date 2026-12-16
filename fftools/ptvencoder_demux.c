@@ -31,6 +31,16 @@
 #include "ptvencoder.h"
 
 int64_t g_gap_min_us = 700000;            /* min wall-absence (us) to call a forward audio jump a real GAP when video did not also cross (internalized 0.9.18.7; was PTV_GAP_MIN_MS) */
+/* 2.3 T-543: the first audio track bound to a source stream (a declared track may be a placeholder: no stream yet), -1 */
+static int first_bound_audio(const DemuxArgs *d)
+{
+    int j;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] >= 0)
+            return d->astream[j];
+    return -1;
+}
+
 static int64_t g_dukf_escape_us = 5000000;   /* force-resume if no IDR within this (internalized 0.9.18.7; was PTV_DUKF_ESCAPE_MS) */
 /* v0.9.5 phase-2a — LONG-BASELINE rate. The guard (below) only CAPS a fooled estimate; the actual cure
  * is to make the estimate ACCURATE so house_skew never accumulates. The 3s sub-window aliases bursty
@@ -595,14 +605,16 @@ static int demux_pass(DemuxArgs *d, AVPacket *out)
             if (ps->nvwait == PTV_VWAIT_MAX)
                 vwait_drain(d, 1);
             if (d->ifmt->streams[ps->in_index]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 &&
-                out->dts != AV_NOPTS_VALUE && d->n_audio > 0 && d->wrap_last[d->astream[0]] != AV_NOPTS_VALUE) {
+                out->dts != AV_NOPTS_VALUE && first_bound_audio(d) >= 0 &&   /* 2.3 T-543: track 0 may be a placeholder */
+                d->wrap_last[first_bound_audio(d)] != AV_NOPTS_VALUE) {
+                int ab = first_bound_audio(d);
                 /* 2.0.0 T-345: a cue's time comes from the PCR, which rides the video PID: while only the video is gone
                  * it stays at the last PCR (every cue of a 20 s video outage read 30.700 s), so the cue was placed with
                  * the offset the video had before the outage — 2.07 s off its splice once the video came back on
                  * another one (rich sync_vnull_20, marker 50). More than 1 s behind the audio, which flows on: no
                  * time of its own — it waits for the video's offset like a cue without one (T-335) */
-                const AVStream *as = d->ifmt->streams[d->astream[0]];
-                int64_t at = av_rescale_q(d->wrap_last[d->astream[0]] + d->wrap_off[d->astream[0]], as->time_base, AV_TIME_BASE_Q);
+                const AVStream *as = d->ifmt->streams[ab];
+                int64_t at = av_rescale_q(d->wrap_last[ab] + d->wrap_off[ab], as->time_base, AV_TIME_BASE_Q);
                 if (av_rescale_q(out->dts, ps->in_tb, AV_TIME_BASE_Q) < at - 1000000)
                     out->dts = out->pts = AV_NOPTS_VALUE;
             }
@@ -1589,6 +1601,75 @@ static int audio_bind_send(DemuxArgs *d, AVFormatContext *f, int j, int si)
     return 0;
 }
 
+/* 2.3 T-543: is track j declared (-audio_langs)? Its declared language in lang (4 bytes) */
+static int decl_lang(const DemuxArgs *d, int j, char *lang)
+{
+    PtvBindRule r;
+    if (!d->abind[j][0] || ptv_bind_parse(d->abind[j], &r) <= 0 || !r.decl || !r.arg)
+        return 0;
+    av_strlcpy(lang, r.arg, 4);
+    return 1;
+}
+
+/* 2.3 T-543: stream si joins the program clock — a stream born after the open starts from zero, so it takes the video's
+ * program offset, wrap and wall references and edit ledger (what video_follow moves for the video; here a copy, the video
+ * keeps its own). Its timeline slot stays a stream that has not started: its first packet is an ordinary start */
+static void audio_seed(DemuxArgs *d, int si)
+{
+    int vs = d->vstream;
+    AVRational tf, tt;
+    if (vs < 0 || vs == si)
+        return;
+    tf = d->ifmt->streams[vs]->time_base; tt = d->ifmt->streams[si]->time_base;
+    d->wrap_off[si]  = av_rescale_q(d->wrap_off[vs], tf, tt);
+    d->wrap_last[si] = d->wrap_last[vs] == AV_NOPTS_VALUE ? AV_NOPTS_VALUE : av_rescale_q(d->wrap_last[vs], tf, tt);
+    if (d->ts_outl) d->ts_outl[si] = d->ts_outl[vs];
+    if (d->edit_us) d->edit_us[si] = d->edit_us[vs];
+    d->wrap_wall_last[si] = d->wrap_wall_last[vs];
+}
+
+/* 2.3 T-543: late-born audio stream si may still be adopted by a waiting declared track — its language is not known yet
+ * (the stream comes with the PMT update, its first packets ahead of the descriptor): not "ignored" yet */
+static int decl_waits(const DemuxArgs *d, int si)
+{
+    const AVStream *ls = d->ifmt->streams[si];
+    char want[4];
+    int j;
+    if (!d->single || ls->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+        av_dict_get(ls->metadata, "language", NULL, 0))
+        return 0;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] < 0 && decl_lang(d, j, want))
+            return 1;
+    return 0;
+}
+
+/* 2.3 T-543: a late-born audio stream si in the language of a declared track that has no source yet → that track's
+ * (exact language, aliases folded). 1 = adopted */
+static int decl_adopt(DemuxArgs *d, int si)
+{
+    const AVStream *ls = d->ifmt->streams[si];
+    const AVDictionaryEntry *lg = av_dict_get(ls->metadata, "language", NULL, 0);
+    char want[4], got[4];
+    int j;
+    if (!d->single || si >= d->nb_streams_cap || ls->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+        !lg || ptv_lang_norm(lg->value, got) < 0)
+        return 0;
+    for (j = 0; j < d->n_audio; j++) {
+        if (d->astream[j] >= 0 || !decl_lang(d, j, want) || strcmp(want, got))
+            continue;
+        ptv_tl_grow(d->tl, si + 1);
+        audio_seed(d, si);
+        if (audio_bind_send(d, d->ifmt, j, si) < 0)
+            return 0;
+        av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s appeared on pid 0x%x (%s) — adopted on its declared track, "
+               "no restart\n", d->rsync_slot > 0 ? d->rsync_slot : 0, j, want, ls->id,
+               avcodec_get_name(ls->codecpar->codec_id));
+        return 1;
+    }
+    return 0;
+}
+
 /* 2.2 T-427 (spec §7.3, D36): a rule's track follows its source inside its language + role. Its stream gone from the PMT
  * or silent past -lost_after → the rule runs again on what is there now, limited to the track's identity; the original
  * back and ranking first again → back to it. Nothing in the group → the track stays silent (strict across languages).
@@ -1954,6 +2035,11 @@ void *demux_thread(void *arg)
              * the picture ~2 s ahead of the sound). No spare slot left: the reopen, as before */
             if (!adopt && video_take_over(d, pkt->stream_index))
                 adopt = 1;
+            /* 2.3 T-543: a declared track still waiting for its language adopts the first audio stream that appears in it
+             * (a PMT update, a new PID): followed from here on, on the program clock, its decoder opened ahead of its
+             * next packet — the same track and output PID, no restart */
+            if (!adopt && decl_adopt(d, pkt->stream_index))
+                adopt = 1;
             /* 2.2.1 T-484: the source renumbered its audio (renumber_return: 0x101 -> 0x201 with the video's move; the
              * video was taken over above, the sound stayed dark for good — "audio track 0 silent for 10 s"). A late-born
              * AUDIO stream that delivers for 1 s while a bound audio stream of the same codec is silent >= 2 s (the same
@@ -1999,7 +2085,7 @@ void *demux_thread(void *arg)
             }
         }
         if (pkt->stream_index >= d->nb_streams_open) {
-            if (pkt->stream_index > d->late_stream_max) {
+            if (pkt->stream_index > d->late_stream_max && !decl_waits(d, pkt->stream_index)) {
                 const AVStream *ls = d->ifmt->streams[pkt->stream_index];
                 d->late_stream_max = pkt->stream_index;
                 /* 2.2: a SCTE-35 the output has no PID for (the source started without one) — its cues are lost until a
@@ -2170,8 +2256,8 @@ void *demux_thread(void *arg)
                  * persistent jump that accumulates over splices is the per-stream-rebase divergence we're
                  * chasing; a value that returns to baseline after a straddle is only a transient. */
                 int64_t avoff_ms = 0;
-                if (d->n_audio > 0) {
-                    int va = d->vstream, aa = d->astream[0];
+                if (first_bound_audio(d) >= 0 && d->vstream >= 0) {
+                    int va = d->vstream, aa = first_bound_audio(d);
                     avoff_ms = av_rescale_q(d->wrap_off[aa], d->ifmt->streams[aa]->time_base, (AVRational){1,1000})
                              - av_rescale_q(d->wrap_off[va], d->ifmt->streams[va]->time_base, (AVRational){1,1000});
                 }
@@ -3122,9 +3208,12 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                      * hours): the track is born silent on the house axis (the T-386 deferred-slot pump: encoder-only, no
                      * graph) so the output carries audio from the start; real audio joins on its content time. Keyed on
                      * "never decoded", not "no packets": a source whose audio arrives but never decodes is the same */
-                    if (d->single && g_born_silent_us > 0 && d->aglobal[k] >= 0 && d->aglobal[k] < PTV_MAX_AUDIO &&
+                    /* 2.3 T-543: a declared track with no source yet (a placeholder) — silence from the first picture,
+                     * not after 3 s: its PID is declared, it must carry sound from the start */
+                    if (d->single && d->aglobal[k] >= 0 && d->aglobal[k] < PTV_MAX_AUDIO &&
                         !atomic_load_explicit(&g_adec_frame_wc[d->aglobal[k]], memory_order_relaxed) &&
-                        nw - d->v_flow_since_us >= g_born_silent_us) {
+                        (d->astream[k] < 0 ||
+                         (g_born_silent_us > 0 && nw - d->v_flow_since_us >= g_born_silent_us))) {
                         if (nw - d->nbs_last_fill_us[k] >= g_nbs_quantum_us) {
                             d->nbs_last_fill_us[k] = nw;
                             if ((fs = av_packet_alloc())) {

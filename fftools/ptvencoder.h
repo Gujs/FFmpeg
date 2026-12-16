@@ -1416,7 +1416,7 @@ typedef struct AudioState {
                                                   * carries silence on the house axis until the slot binds */
     int64_t          pump_next;                   /* 2.0.2 T-386: next silent sample of a deferred track (output
                                                   * samples, the house axis: 0 = the first tick) */
-    char             bind_spec[32];               /* 2.0.2 T-386: a deferred slot's -map specifier */
+    char             bind_spec[128];              /* 2.0.2 T-386: a deferred slot's -map specifier (2.3 T-543: was 32 — a longer rule was cut and never re-bound) */
     int64_t          res_step_seen;               /* ... the part already followed (us) */
     int              res_follow_n;                /* 2.0.2 T-343: [PTV-RESFOLLOW] lines logged */
     _Atomic int64_t *tl_lag;                      /* 2.1 T-409: its slot's realized picture lag (mosaic frame sync), */
@@ -1490,7 +1490,7 @@ typedef struct PassStream {
 typedef struct PtvTimeline PtvTimeline;   /* 2.1 T-409: the program timeline, source stage (ptvencoder_timeline.c) */
 
 #define PTV_SRC_PIDS 32   /* T-003: PIDs remembered per program for the PMT diff */
-#define PTV_STREAM_SLACK 4   /* 2.2: spare per-stream slots past the open count — a stream born later can be adopted */
+#define PTV_STREAM_SLACK 8   /* 2.2: spare per-stream slots past the open count — a stream born later can be adopted */
 
 typedef struct DemuxArgs {
     AVFormatContext      *ifmt;
@@ -2075,6 +2075,8 @@ typedef struct PtvBindRule {
     const char *arg;                         /* lang= / pid= / index= value */
     const char *c, *b, *ac, *af, *lang, *label, *title;   /* track options (lang = a filter on the source language) */
     int         dflt;                        /* default=1 */
+    int         decl;                        /* 2.3 T-543 decl=1: a declared track (-audio_langs): exists from the start
+                                              * (a placeholder when nothing matches), its language and PID are arg= */
     char        buf[128];                    /* the strings above point in here */
 } PtvBindRule;
 typedef struct PtvBindPick {
@@ -2086,6 +2088,9 @@ typedef struct PtvBindPick {
 /* 1 = an audio rule (filled), 0 = a classic stream specifier, <0 = a malformed rule */
 int ptv_bind_parse(const char *spec, PtvBindRule *r);
 int lang_to_g0_subset(const char *lang);                  /* ISO 639-2 -> teletext G0 subset, -1 = none */
+/* 2.3 T-543: a language tag normalised the way the v2 PID rule reads it (aliases folded to the /B code: ger = deu);
+ * returns its rank (>= 0) or < 0 for a malformed tag */
+int ptv_lang_norm(const char *tag, char norm[4]);
 /* the rule's source streams on input f (index fidx), at most max; mosaic = never audio description */
 int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
                    PtvBindPick *out, int max, int verbose);

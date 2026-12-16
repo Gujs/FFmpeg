@@ -180,9 +180,19 @@ int ptv_bind_parse(const char *spec, PtvBindRule *r)
         else if (!strcmp(tok, "label"))   r->label = v;
         else if (!strcmp(tok, "title"))   r->title = v;
         else if (!strcmp(tok, "default")) r->dflt = atoi(v);
+        else if (!strcmp(tok, "decl"))    r->decl = atoi(v);
         else return AVERROR(EINVAL);
     }
     return 1;
+}
+
+/* 2.3 T-543: a declared language matches its aliases (ger = deu, fre = fra), as the v2 PID rule reads them */
+static int lang_same(const char *a, const char *b)
+{
+    char na[4], nb[4];
+    if (ptv_lang_norm(a, na) < 0 || ptv_lang_norm(b, nb) < 0)
+        return !strcmp(a, b);
+    return !strcmp(na, nb);
 }
 
 static const char *kind_name(int k)
@@ -254,7 +264,7 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
             const AVStream *st = f->streams[c[i].si];
             const char *want = r->kind == PTV_BIND_LANG ? r->arg : r->lang;
             if (c[i].ad && ((st->disposition & AV_DISPOSITION_DEPENDENT) || mosaic)) continue;
-            if (want && strcmp(c[i].lang, want)) continue;
+            if (want && (r->decl ? !lang_same(c[i].lang, want) : !!strcmp(c[i].lang, want))) continue;
             if (present && (c[i].si >= 64 || !(present >> c[i].si & 1))) continue;   /* a re-bind: what is there now */
             if (id_lang && (strcmp(c[i].lang, id_lang) || c[i].role != id_role)) continue;   /* ... in its group */
             c[m++] = c[i];
