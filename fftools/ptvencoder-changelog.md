@@ -28,8 +28,13 @@ The PMT never changes with the source.
   a deferred mosaic slot's bind parsed a broken rule. Every `SV_AUDIO_RULES` mosaic map (`K:a:main,label=…,title=View
   N,default=1`) was affected; no channel sets `SV_AUDIO_RULES` today. Now 128 characters; T-427 re-binding now acts on
   such rules (as designed).
+- **T-427 re-bind:** with no stream in the track's language + role present at all, the selector was asked with an empty
+  set, which it reads as "every stream" — a gone stream could be kept or picked; now the track goes silent ("pid … gone
+  and no other … track"), as designed.
+- **A reopen accepted with fewer streams** (a declared SCTE-35 or declared-audio source missing at the tail) shrinks the
+  program timeline to the new layout; it walked the old stream count over the shorter context.
 
-Keys: t543key cases late, undfill, handover, reopen, reopenfra, oneund, ad, adlate, twolate, alias, phold. Known limit
+Keys: t543key cases late, undfill, handover, reopen, reopenfra, oneund, ad, adlate, twolate, alias, phold, relabel. Known limit
 T-620 (pre-existing): a reopen whose fresh probe orders the streams differently from a stream adopted after the start
 can still read as RESHAPED (exit 4).
 
