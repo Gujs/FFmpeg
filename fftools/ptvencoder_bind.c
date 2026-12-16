@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
 #include "libavutil/avstring.h"
 #include "libavutil/dict.h"
@@ -240,7 +241,8 @@ int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *
     return AVERROR(EINVAL);
 }
 
-/* 2.3 T-543: may stream si feed a declared track (audio; never audio description or commentary)? Its language as the
+/* 2.3 T-543: may stream si feed a declared track (audio with a decoder here; never audio description or commentary)? Its
+ * language as the
  * selection reads it — relabelled by -audio_lang_override, normalised (aliases folded; "und" when it has none) — in nl */
 int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4])
 {
@@ -248,7 +250,8 @@ int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4])
     char l[8];
     int role;
     if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
-        (s->disposition & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_COMMENT)))
+        (s->disposition & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_COMMENT)) ||
+        !avcodec_find_decoder(s->codecpar->codec_id))   /* Codex re-review H2: an undecodable stream never feeds one */
         return 0;
     if (ptv_bind_ident(f, fidx, si, l, &role) < 0 || ptv_lang_norm(l, nl) < 0)
         memcpy(nl, "und", 4);

@@ -1063,6 +1063,8 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
             d->ts_outl[pkt->stream_index].last2 = d->wrap_last[pkt->stream_index];   /* 2.0.0-pre9.2 */
         d->wrap_last[pkt->stream_index] = raw;
         d->wrap_wall_last[pkt->stream_index] = wall_now;   /* gap-fix: per-stream packet arrival wall-clock */
+        if (pkt->stream_index < 64)
+            d->a_seeded &= ~(1ULL << pkt->stream_index);    /* 2.3 T-543: a real arrival */
     }
     off = d->wrap_off[pkt->stream_index];   /* 33-bit mask + per-stream discontinuity self-rebase (dense V/A) */
     /* P2 §7.1: sparse copied streams (DVB-sub/teletext, data, SCTE-35) skip the per-stream absorber (their
@@ -1271,6 +1273,10 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
                    miss_a ? "the declared tracks are assigned again, their PIDs stay" :
                             "the PID stays, empty until the source sends it again");
             d->nb_streams_open = nb;
+            ptv_tl_shrink(d->tl, nb, d->vstream);   /* its slots past nb = streams that have not started */
+            for (m = nb; m < old_nb && m < 64; m++)   /* ... a missing audio's clock state: an adoption there seeds it */
+                if (old[m].type == AVMEDIA_TYPE_AUDIO)
+                    d->wrap_last[m] = AV_NOPTS_VALUE;
             old_nb = nb;
         }
     }
@@ -1680,7 +1686,8 @@ static void decl_reconcile(DemuxArgs *d)
             if (!(claimed >> si & 1))
                 avail |= 1ULL << si;
         /* the start's selection (language override, codec ranking, default flag), on what is there now */
-        if (avail && ptv_bind_audio_in(f, slot, &r, 0, avail, NULL, 0, &pk, 1, 0) == 1 && pk.stream >= 0) {
+        if (avail && ptv_bind_audio_in(f, slot, &r, 0, avail, NULL, 0, &pk, 1, 0) == 1 && pk.stream >= 0 &&
+            pk.stream < 64 && avcodec_find_decoder(f->streams[pk.stream]->codecpar->codec_id)) {
             pick[j] = pk.stream; claimed |= 1ULL << pk.stream; nexact++;
         }
     }
@@ -1744,6 +1751,8 @@ static void audio_seed(DemuxArgs *d, int si)
     if (d->ts_outl) d->ts_outl[si] = d->ts_outl[vs];
     if (d->edit_us) d->edit_us[si] = d->edit_us[vs];
     d->wrap_wall_last[si] = d->wrap_wall_last[vs];
+    if (si < 64)
+        d->a_seeded |= 1ULL << si;
 }
 
 /* 2.3 T-543: late-born audio stream si may still be adopted by a waiting declared track — its language is not known yet
@@ -1816,6 +1825,34 @@ static void decl_watch(DemuxArgs *d, int64_t now)
     AVBPrint bp;
     char want[4], nl[4];
     int j, si, b, dk, nd = 0, own = 0, other = 0, st, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    /* Codex re-review H3: a fallback's stream now carries ANOTHER declared language (a PMT update labelled it) — it goes
+     * to that language's track when that one has no source of its own; the displaced track goes silent (a later stream
+     * in its language is adopted as usual) */
+    for (j = 0; j < d->n_audio; j++) {
+        int k, sj = d->astream[j];
+        char wk[4];
+        if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, want) || !strcmp(nl, "und"))
+            continue;
+        for (k = 0; k < d->n_audio; k++) {
+            int dkk = decl_lang(d, k, wk);
+            char *dp;
+            if (k == j || !dkk || strcmp(wk, nl) ||
+                !(d->astream[k] < 0 || dkk == 2 || (k < 32 && (d->a_orphan >> k & 1))))
+                continue;
+            if (audio_bind_send(d, d->ifmt, k, sj) < 0)
+                break;
+            if ((dp = strstr(d->abind[k], ",decl=2")))
+                dp[6] = '1';
+            if (k < 32) {
+                d->aid_set &= ~(1u << k); d->a_orphan &= ~(1u << k); d->a_silent &= ~(1u << k);
+            }
+            d->astream[j] = -1;
+            av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d pid 0x%x now carries %s — moved from a:%d %s (filled) to its "
+                   "declared track a:%d; a:%d %s silent until it appears\n", slot, d->ifmt->streams[sj]->id, nl, j, want,
+                   k, j, want);
+            break;
+        }
+    }
     for (j = 0; j < d->n_audio; j++)
         if ((dk = decl_lang(d, j, want))) {
             char *dp;
@@ -1835,16 +1872,17 @@ static void decl_watch(DemuxArgs *d, int64_t now)
     d->decl_pending = pend;
     if (!nd)
         return;
-    /* mismatch needs other audio the source carries NOW: an undeclared language, in the PMT, flowing (a stream past the
-     * open count is never read: its PMT entry counts) — a declared language present but silent is degraded */
+    /* mismatch needs other audio the source carries NOW: an undeclared language, in the PMT, with a packet in the last
+     * second (a stream past the open count: its ignored packets) — a declared language present but silent is degraded */
     for (si = 0; si < (int)d->ifmt->nb_streams && si < d->nb_streams_cap && !other; si++) {
-        int64_t last = si < d->nb_streams_open && d->wrap_wall_last ? d->wrap_wall_last[si] : 0;
+        int64_t last = si >= 64 ? 0 : si >= d->nb_streams_open ? d->late_wc[si] :
+                       d->wrap_wall_last && !(d->a_seeded >> si & 1) ? d->wrap_wall_last[si] : 0;
         if (!decl_eligible(d, si, nl) || !strcmp(nl, "und") || decl_is_declared(d, nl))
             continue;
         for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
         if (d->pmt_seen && b == d->pmt_n)
             continue;
-        if (si < d->nb_streams_open && !(last && now - last < 1000000))
+        if (!(last && now - last < 1000000))
             continue;
         other = 1;
     }
@@ -1901,12 +1939,17 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             int64_t last = d->wrap_wall_last ? d->wrap_wall_last[si] : 0;
             for (b = 0; b < d->pmt_n && d->pmt_pid[b] != f->streams[si]->id; b++) ;
             if (b < d->pmt_n && (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
-                                           : last && now - last < 1000000))
-                present |= 1ULL << si;
+                                           : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
+                present |= 1ULL << si;   /* 2.3 T-543: a seeded stream's wall stamp is the video's, not an arrival */
         }
-        if (ptv_bind_audio_in(f, slot, &r, !d->single, present, d->aid_lang[j], d->aid_role[j],
-                              &pk, 1, 0) != 1) {
-            if (!(present >> cur & 1) && !(d->a_orphan & (1u << j))) {
+        if (!d->pmt_seen)
+            continue;                    /* the PMT not read yet (start, a reopen): nothing to judge against */
+        /* Codex re-review (T-543) M4: present = 0 means "all" to the selector — here it means nothing qualifies; a pick
+         * past the 64-stream window or (a declared track) one without a decoder is no pick either */
+        if (!present || ptv_bind_audio_in(f, slot, &r, !d->single, present, d->aid_lang[j], d->aid_role[j],
+                                          &pk, 1, 0) != 1 || pk.stream < 0 || pk.stream >= 64 ||
+            (r.decl && !avcodec_find_decoder(f->streams[pk.stream]->codecpar->codec_id))) {
+            if ((cur >= 64 || !(present >> cur & 1)) && !(d->a_orphan & (1u << j))) {
                 d->a_orphan |= 1u << j;
                 av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d a:%d %s: pid 0x%x gone and no other %s track — silent until "
                        "one comes (the output track stays)\n", slot, j, d->abind[j], f->streams[cur]->id, d->aid_lang[j]);
@@ -1920,7 +1963,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
                d->abind[j], f->streams[cur]->id, f->streams[pk.stream]->id,
                avcodec_get_name(f->streams[pk.stream]->codecpar->codec_id),
                f->streams[pk.stream]->codecpar->ch_layout.nb_channels, d->aid_lang[j],
-               present >> cur & 1 ? "ranks first again" : "its stream is gone; same language + role");
+               cur < 64 && (present >> cur & 1) ? "ranks first again" : "its stream is gone; same language + role");
     }
 }
 
@@ -2275,6 +2318,11 @@ void *demux_thread(void *arg)
                             d->amove_seen[ni] < d->wrap_wall_last[oi] ||
                             (nl && ol && strcmp(nl->value, ol->value)))
                             continue;
+                        if (decl_any(d)) {       /* 2.3 T-543 (Codex re-review M2): the languages the selection reads */
+                            char ln[4], lo[4];
+                            if (!decl_eligible(d, ni, ln) || !decl_eligible(d, oi, lo) || strcmp(ln, lo))
+                                continue;
+                        }
                         best = oi;
                     }
                     if (best >= 0) {
@@ -2300,6 +2348,8 @@ void *demux_thread(void *arg)
             }
         }
         if (pkt->stream_index >= d->nb_streams_open) {
+            if (pkt->stream_index < 64)
+                d->late_wc[pkt->stream_index] = av_gettime_relative();   /* 2.3 T-543: decl_watch's evidence */
             if (pkt->stream_index > d->late_stream_max && !decl_waits(d, pkt->stream_index)) {
                 const AVStream *ls = d->ifmt->streams[pkt->stream_index];
                 d->late_stream_max = pkt->stream_index;
@@ -2500,7 +2550,7 @@ void *demux_thread(void *arg)
         if (out->pts != AV_NOPTS_VALUE) {
             if (out->stream_index == d->vstream)
                 atomic_store_explicit(&g_ch_vsrc_raw, av_rescale_q(out->pts, d->ifmt->streams[d->vstream]->time_base, AV_TIME_BASE_Q), memory_order_relaxed);
-            else if (d->n_audio > 0 && out->stream_index == first_bound_audio(d))
+            else if (d->n_audio > 0 && out->stream_index == d->astream[0])
                 atomic_store_explicit(&g_ch_asrc_raw, av_rescale_q(out->pts, d->ifmt->streams[out->stream_index]->time_base, AV_TIME_BASE_Q), memory_order_relaxed);
         }
         /* 1.0.1-pre17 fix round (R3b, THE Fashion load-bearing fix): discard corrupt-flagged
@@ -3687,7 +3737,7 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
              * frees it, whether or not it's a copy stream). demux_unwrap ran ONCE
              * above, so every clone carries the same unwrapped ts (load-bearing:
              * never unwrap per-clone — the per-stream wrap state is stateful). */
-            if (d->n_audio > 0 && out->stream_index == first_bound_audio(d) && out->pts != AV_NOPTS_VALUE)  /* [PTV-CHAIN] primary-audio source-content at demux (us) */
+            if (d->n_audio > 0 && out->stream_index == d->astream[0] && out->pts != AV_NOPTS_VALUE)  /* [PTV-CHAIN] primary-audio source-content at demux (us) */
                 atomic_store_explicit(&g_ch_asrc, av_rescale_q(out->pts, d->ifmt->streams[out->stream_index]->time_base, AV_TIME_BASE_Q), memory_order_relaxed);
             if (d->n_audio > 0 && out->stream_index == first_bound_audio(d) && out->pts != AV_NOPTS_VALUE) {
                 /* 2.0.0 T-378: the read head follows the audio too — a video-only outage stops the video reads while the

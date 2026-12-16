@@ -1595,6 +1595,9 @@ typedef struct DemuxArgs {
     unsigned              a_silent;       /* mapped audio track j (bit j) logged silent while the video flows */
     int64_t               decl_warn_wc;   /* 2.3 T-543: last [PTV-DECL] DEGRADED/MISMATCH line (once a minute; 0 = ok) */
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
+    uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
+                                           * yet (their wrap_wall_last is the video's: not evidence of arrival) */
+    int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
      * + 1024 / codecpar->sample_rate, the rate probed at open: after a 96 -> 48 kHz switch every frame read
@@ -2297,6 +2300,7 @@ extern int64_t g_tl_open_us;             /* a dense packet this far off its path
 PtvTimeline *ptv_tl_alloc(int nb_streams, int cap);
 void ptv_tl_grow(PtvTimeline *t, int nb_streams);   /* 2.2: an adopted stream joins (up to cap) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to); /* 2.2.3 T-533: a moved video continues the old stream's path */
+void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs); /* 2.3 T-543: a reopen accepted with fewer streams */
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);

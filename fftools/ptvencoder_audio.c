@@ -4151,7 +4151,7 @@ void *audio_thread(void *arg)
             av_packet_free(&pkt);
             /* 2.3 T-543: a placeholder (no source yet) gets no video packets to pump it while the source holds — its
              * silence follows the house output here, not in one catch-up at the return */
-            if (a->slot_deferred && !a->pts_set) {
+            if (g_decl_on && a->slot_deferred && !a->pts_set) {   /* declared channels only (Codex re-review M1) */
                 if ((ret = slot_pump(a)) < 0)
                     break;
                 continue;
