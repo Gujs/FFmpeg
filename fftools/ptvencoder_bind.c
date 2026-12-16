@@ -240,6 +240,21 @@ int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *
     return AVERROR(EINVAL);
 }
 
+/* 2.3 T-543: may stream si feed a declared track (audio; never audio description or commentary)? Its language as the
+ * selection reads it — relabelled by -audio_lang_override, normalised (aliases folded; "und" when it has none) — in nl */
+int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4])
+{
+    const AVStream *s = f->streams[si];
+    char l[8];
+    int role;
+    if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+        (s->disposition & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_COMMENT)))
+        return 0;
+    if (ptv_bind_ident(f, fidx, si, l, &role) < 0 || ptv_lang_norm(l, nl) < 0)
+        memcpy(nl, "und", 4);
+    return 1;
+}
+
 int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
                    PtvBindPick *out, int max, int verbose)
 {

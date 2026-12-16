@@ -2105,6 +2105,8 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
                       const char *id_lang, int id_role, PtvBindPick *out, int max, int verbose);
 /* stream si's relabelled language (8 bytes) and role flags: a rule track's identity, taken at its first bind */
 int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *role);
+/* 2.3 T-543: stream si may feed a declared track (1); its relabelled, normalised language in nl ("und" = none) */
+int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4]);
 /* 2.2: -ladder (ptvencoder_ladder.c, spec §16 step 4a): the one output block written out per rung before parsing;
  * after the input opens, -max_res trims and the video graph is built (when no -filter_complex was given) */
 struct OptionGroupList;
