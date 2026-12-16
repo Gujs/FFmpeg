@@ -739,6 +739,7 @@ _Atomic int     g_selfheal_req;
 _Atomic int64_t g_v_arrive_wc;
 int             g_src_watch;                       /* 2.0.0-pre3: see ptvencoder.h */
 atomic_int      g_decl_state;                      /* 2.3 T-543: see ptvencoder.h */
+int             g_decl_on;                         /* 2.3 T-543: -audio_langs given */
 int64_t         g_stall_min_us  = 3000000;
 int             g_hold_black    = 0;          /* 2.0.0-pre6: -hold black (default freeze) */
 int64_t         g_freeze_max_us = 5000000;    /* 2.0.0-pre6: -freeze_max (0 = inf); pre9.1: 30 s -> 5 s */
@@ -5162,20 +5163,22 @@ int ptv_lang_norm(const char *tag, char norm[4])
  * ladder expands it (the maps then go to every rung like any other output option). */
 static int ptv_decl_expand(int *pargc, char ***pargv)
 {
-    int argc = *pargc, i, n = 0, nl = 0, at = -1;
+    int argc = *pargc, i, n = 0, nl = 0, nocc = 0;
     char **argv = *pargv, **out;
     const char *list = NULL;
-    char seen[PTV_MAX_AUDIO][4];
+    char seen[PTV_MAX_AUDIO][4], *maps[PTV_MAX_AUDIO];
 
-    for (i = 1; i < argc; i++) {
+    /* once per output block (the wrapper writes one block per rung; -ladder copies one): the same list everywhere */
+    for (i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-audio_langs") && i + 1 < argc) {
-            if (list) {
-                av_log(NULL, AV_LOG_ERROR, "-audio_langs: given twice\n");
+            if (list && strcmp(list, argv[i + 1])) {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs: '%s' and '%s' — one declared layout per channel\n",
+                       list, argv[i + 1]);
                 return AVERROR(EINVAL);
             }
-            list = argv[i + 1]; at = i;
+            list = argv[i + 1];
+            nocc++;
         }
-    }
     if (!list)
         return 0;
     for (i = 1; i < argc; i++)
@@ -5188,15 +5191,11 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
                 return AVERROR(EINVAL);
             }
         }
-    if (!(out = av_calloc(argc + 2 * PTV_MAX_AUDIO, sizeof(*out))))
-        return AVERROR(ENOMEM);
-    for (i = 0; i < at; i++)
-        out[n++] = argv[i];
     {
         char buf[256], *w, *sp = NULL;
         av_strlcpy(buf, list, sizeof buf);
         for (w = av_strtok(buf, ",", &sp); w; w = av_strtok(NULL, ",", &sp)) {
-            char norm[4], *m;
+            char norm[4];
             int j;
             if (ptv_lang_norm(w, norm) < 0 || !strcmp(norm, "und") || strlen(w) != 3) {
                 av_log(NULL, AV_LOG_ERROR, "-audio_langs %s: '%s' is not an ISO 639-2 language (und is not declarable)\n",
@@ -5212,19 +5211,31 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
                 av_log(NULL, AV_LOG_ERROR, "-audio_langs %s: at most %d languages\n", list, PTV_MAX_AUDIO);
                 return AVERROR(EINVAL);
             }
-            memcpy(seen[nl++], norm, 4);
-            if (!(m = av_asprintf("0:a:lang=%s,decl=1,label=%s%s", norm, norm, nl == 1 ? ",default=1" : "")))
+            memcpy(seen[nl], norm, 4);
+            if (!(maps[nl] = av_asprintf("0:a:lang=%s,decl=1,label=%s%s", norm, norm, !nl ? ",default=1" : "")))
                 return AVERROR(ENOMEM);
-            out[n++] = (char *)"-map";
-            out[n++] = m;
+            nl++;
         }
     }
     if (!nl) {
         av_log(NULL, AV_LOG_ERROR, "-audio_langs: empty\n");
         return AVERROR(EINVAL);
     }
-    for (i = at + 2; i < argc; i++)
+    g_decl_on = 1;
+    if (!(out = av_calloc(argc + nocc * 2 * nl + 1, sizeof(*out))))
+        return AVERROR(ENOMEM);
+    for (i = 0; i < argc; i++) {
+        int j;
+        if (!strcmp(argv[i], "-audio_langs") && i + 1 < argc) {
+            for (j = 0; j < nl; j++) {
+                out[n++] = (char *)"-map";
+                out[n++] = maps[j];
+            }
+            i++;
+            continue;
+        }
         out[n++] = argv[i];
+    }
     *pargc = n;
     *pargv = out;
     return 0;
@@ -5914,7 +5925,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                inputs[k].vdec->active_thread_type & FF_THREAD_FRAME ? "frame" :
                inputs[k].vdec->active_thread_type & FF_THREAD_SLICE ? "slice" : "none", "");
         vdecs[k] = inputs[k].vdec;
-        const int ncap = inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK;   /* 2.2: room for a stream born later */
+        const int ncap = inputs[k].ifmt->nb_streams + (g_decl_on ? PTV_STREAM_SLACK_DECL : PTV_STREAM_SLACK);   /* 2.2: room for a stream born later */
         inputs[k].wrap_off  = av_calloc(ncap, sizeof(*inputs[k].wrap_off));
         inputs[k].wrap_last = av_malloc_array(ncap, sizeof(*inputs[k].wrap_last));
         inputs[k].wrap_wall_last = av_calloc(ncap, sizeof(*inputs[k].wrap_wall_last)); /* 0 = no prev packet yet */
@@ -7407,7 +7418,7 @@ static int decl_fallback(const AVFormatContext *f, const OptionGroup *outg, uint
                 exact = 1;
                 continue;
             }
-            if (pass == 0 ? !und : (exact || und) || (*claimed >> si & 1))
+            if ((*claimed >> si & 1) || (pass == 0 ? !und : (exact || und)))
                 continue;
             *claimed |= 1ULL << si;
             *mis = pass;

@@ -264,9 +264,11 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
             const AVStream *st = f->streams[c[i].si];
             const char *want = r->kind == PTV_BIND_LANG ? r->arg : r->lang;
             if (c[i].ad && ((st->disposition & AV_DISPOSITION_DEPENDENT) || mosaic)) continue;
+            if (r->decl && (c[i].ad || (st->disposition & AV_DISPOSITION_COMMENT))) continue;   /* 2.3 T-543: programme */
             if (want && (r->decl ? !lang_same(c[i].lang, want) : !!strcmp(c[i].lang, want))) continue;
             if (present && (c[i].si >= 64 || !(present >> c[i].si & 1))) continue;   /* a re-bind: what is there now */
-            if (id_lang && (strcmp(c[i].lang, id_lang) || c[i].role != id_role)) continue;   /* ... in its group */
+            if (id_lang && !r->decl && (strcmp(c[i].lang, id_lang) || c[i].role != id_role)) continue;   /* ... in its group
+                                                  * (2.3 T-543: a declared track's group is its declared language) */
             c[m++] = c[i];
         }
         n = m;

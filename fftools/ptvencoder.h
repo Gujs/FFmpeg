@@ -1490,7 +1490,8 @@ typedef struct PassStream {
 typedef struct PtvTimeline PtvTimeline;   /* 2.1 T-409: the program timeline, source stage (ptvencoder_timeline.c) */
 
 #define PTV_SRC_PIDS 32   /* T-003: PIDs remembered per program for the PMT diff */
-#define PTV_STREAM_SLACK 8   /* 2.2: spare per-stream slots past the open count — a stream born later can be adopted */
+#define PTV_STREAM_SLACK_DECL 8   /* 2.3 T-543: a declared channel (-audio_langs) — its languages may come late */
+#define PTV_STREAM_SLACK 4   /* 2.2: spare per-stream slots past the open count — a stream born later can be adopted */
 
 typedef struct DemuxArgs {
     AVFormatContext      *ifmt;
@@ -1593,6 +1594,7 @@ typedef struct DemuxArgs {
     int                   pmt_pid[PTV_SRC_PIDS];
     unsigned              a_silent;       /* mapped audio track j (bit j) logged silent while the video flows */
     int64_t               decl_warn_wc;   /* 2.3 T-543: last [PTV-DECL] DEGRADED/MISMATCH line (once a minute; 0 = ok) */
+    int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
      * + 1024 / codecpar->sample_rate, the rate probed at open: after a 96 -> 48 kHz switch every frame read
@@ -2004,6 +2006,7 @@ extern _Atomic int64_t g_v_arrive_wc;    /* wall us of the last video pkt at the
  * STALLED = no fresh frame AND video_q empty AND no video arrival, all for max(-stall_min, bank target);
  * the master output thread owns the transition, the demux thread classifies the rejoin. Single input only. */
 extern int             g_src_watch;      /* detection armed (single live input, !PTV_NO_HOLD) */
+extern int             g_decl_on;        /* 2.3 T-543: -audio_langs given (the stream slack is PTV_STREAM_SLACK_DECL) */
 extern atomic_int      g_decl_state;     /* 2.3 T-543: declared audio (-audio_langs): 0 = none, 1 ok, 2 degraded, 3 mismatch */
 extern int64_t         g_stall_min_us;   /* -stall_min (default 3 s, fleet-measured) */
 extern int             g_hold_black;     /* 2.0.0-pre6: -hold black */
