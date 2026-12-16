@@ -1299,7 +1299,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     if (extra || resized)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back reshaped%s%s — rejoined in-process: the mapped streams carry "
                "on%s\n", d->rsync_slot > 0 ? d->rsync_slot : 0, extra ? " (more streams than at the start)" : "",
-               resized ? " (a new video size)" : "", extra ? ", the new ones are ignored" : "");
+               resized ? " (a new video size)" : "",
+               !extra ? "" : dcl ? ", the new ones are ignored unless a declared track takes one ([PTV-DECL])" :
+                                   ", the new ones are ignored");
     d->ifmt = nf;
     if (d->ifmt_home) *d->ifmt_home = nf;      /* teardown close target follows the swap */
     d->pmt_seen = 0;                           /* T-003: the new open's PMT is the reference */
@@ -1911,15 +1913,25 @@ static void decl_watch(DemuxArgs *d, int64_t now)
     AVBPrint bp;
     char want[4], nl[4];
     int j, si, b, dk, nd = 0, own = 0, other = 0, st, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
-    char why[96];
+    char why[160];
     /* Codex merged review H4: a bound declared track's stream that stopped being programme audio (a PMT update flagged it
      * audio description / commentary, or moved it to a codec with no decoder here) is let go */
     for (j = 0; j < d->n_audio; j++) {
-        int sj = d->astream[j];
-        if (!decl_lang(d, j, want) || sj < 0 || sj >= (int)d->ifmt->nb_streams || decl_eligible(d, sj, nl))
+        int sj = d->astream[j], dkj = decl_lang(d, j, want);
+        if (!dkj || sj < 0 || sj >= (int)d->ifmt->nb_streams)
             continue;
-        snprintf(why, sizeof why, "pid 0x%x is no longer programme audio (audio description, commentary or no decoder)",
-                 d->ifmt->streams[sj]->id);
+        if (!decl_eligible(d, sj, nl))
+            snprintf(why, sizeof why, "pid 0x%x is no longer programme audio (audio description, commentary or no "
+                     "decoder)", d->ifmt->streams[sj]->id);
+        /* Fable review L2: a DVB supplementary-audio descriptor can overwrite an own track's language on its PID */
+        else if (dkj == 1 && strcmp(nl, want) && strcmp(nl, "und"))
+            snprintf(why, sizeof why, "pid 0x%x now carries %s", d->ifmt->streams[sj]->id, nl);
+        /* Fable review M1: its stream gone / silent past -lost_after (T-427 found nothing in its language) — an und
+         * stream that flows fills it, else silent; the stream coming back is adopted again (decl_adopt / the fill) */
+        else if (j < 32 && (d->a_orphan >> j & 1))
+            snprintf(why, sizeof why, "pid 0x%x gone", d->ifmt->streams[sj]->id);
+        else
+            continue;
         decl_release(d, j, want, why);
     }
     /* Codex re-review H3: a fallback's stream now carries ANOTHER declared language (a PMT update labelled it) — it goes
