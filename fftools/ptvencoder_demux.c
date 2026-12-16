@@ -1601,14 +1601,14 @@ static int audio_bind_send(DemuxArgs *d, AVFormatContext *f, int j, int si)
     return 0;
 }
 
-/* 2.3 T-543: is track j declared (-audio_langs)? Its declared language in lang (4 bytes) */
+/* 2.3 T-543: is track j declared (-audio_langs)? Its declared language in lang (4 bytes); 0 = not declared */
 static int decl_lang(const DemuxArgs *d, int j, char *lang)
 {
     PtvBindRule r;
     if (!d->abind[j][0] || ptv_bind_parse(d->abind[j], &r) <= 0 || !r.decl || !r.arg)
         return 0;
     av_strlcpy(lang, r.arg, 4);
-    return 1;
+    return r.decl;                                   /* 1 = declared, 2 = held by a fallback source until its language */
 }
 
 /* 2.3 T-543: stream si joins the program clock — a stream born after the open starts from zero, so it takes the video's
@@ -1639,8 +1639,10 @@ static int decl_waits(const DemuxArgs *d, int si)
         av_dict_get(ls->metadata, "language", NULL, 0))
         return 0;
     for (j = 0; j < d->n_audio; j++)
-        if (d->astream[j] < 0 && decl_lang(d, j, want))
-            return 1;
+        switch (decl_lang(d, j, want)) {
+        case 2: return 1;
+        case 1: if (d->astream[j] < 0) return 1;
+        }
     return 0;
 }
 
@@ -1656,15 +1658,24 @@ static int decl_adopt(DemuxArgs *d, int si)
         !lg || ptv_lang_norm(lg->value, got) < 0)
         return 0;
     for (j = 0; j < d->n_audio; j++) {
-        if (d->astream[j] >= 0 || !decl_lang(d, j, want) || strcmp(want, got))
+        int dk = decl_lang(d, j, want), was = d->astream[j];
+        char *dp;
+        if (!dk || (was >= 0 && dk != 2) || strcmp(want, got))
             continue;
         ptv_tl_grow(d->tl, si + 1);
         audio_seed(d, si);
         if (audio_bind_send(d, d->ifmt, j, si) < 0)
             return 0;
-        av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s appeared on pid 0x%x (%s) — adopted on its declared track, "
-               "no restart\n", d->rsync_slot > 0 ? d->rsync_slot : 0, j, want, ls->id,
-               avcodec_get_name(ls->codecpar->codec_id));
+        if (dk == 2 && (dp = strstr(d->abind[j], ",decl=2")))
+            dp[6] = '1';                             /* its own language from here on: never handed back */
+        if (was >= 0)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s appeared on pid 0x%x (%s) — takes its declared track "
+                   "over from the fallback pid 0x%x, no restart\n", d->rsync_slot > 0 ? d->rsync_slot : 0, j, want,
+                   ls->id, avcodec_get_name(ls->codecpar->codec_id), d->ifmt->streams[was]->id);
+        else
+            av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s appeared on pid 0x%x (%s) — adopted on its declared "
+                   "track, no restart\n", d->rsync_slot > 0 ? d->rsync_slot : 0, j, want, ls->id,
+                   avcodec_get_name(ls->codecpar->codec_id));
         return 1;
     }
     return 0;
