@@ -5180,7 +5180,8 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
             nocc++;
         }
     for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
-        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], "decl=")) {
+        if (!strcmp(argv[i], "-map") && i + 1 < argc &&
+            (strstr(argv[i + 1], ",decl=") || !strncmp(argv[i + 1], "decl=", 5))) {   /* the option, not a title text */
             av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
             return AVERROR(EINVAL);
         }
@@ -7506,6 +7507,10 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     av_log(NULL, AV_LOG_WARNING, "[PTV-OUT] -map %s: slot %d not live — a many-track rule needs the "
                            "slot's audio at the start; skipped\n", mv, fidx);
                 continue;
+            }
+            if (g_decl_on && !br->decl) {   /* 2.3 T-543 (re-review): -map a:lang=fra beside -audio_langs */
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs declares the audio: -map %s beside it is not allowed\n", mv);
+                return AVERROR(EINVAL);
             }
             if (br->decl && (def || n_input > 1 || (codec && !strcmp(codec, "copy")))) {
                 av_log(NULL, AV_LOG_ERROR, "-audio_langs: single input and transcoded audio only\n");

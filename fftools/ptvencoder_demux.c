@@ -1245,13 +1245,18 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
         if (d->single && now.type == AVMEDIA_TYPE_VIDEO && now.w && old[i].w && (now.w != old[i].w || now.h != old[i].h))
             resized = 1;
     }
-    if (extra && renum)
-        goto bad;
-    /* Codex merged review M4: more than 64 streams at the open — a return shorter than the open count but not than the
-     * window: the streams past its end are gone. A mapped one there = reshaped (a declared track or SCTE-35: assigned
-     * again / empty until it comes back, as in the shorter return below) */
-    if (d->single && nb_all >= old_nb && nb_all < (unsigned)d->nb_streams_open) {
-        int j, pi;
+    /* Codex merged review M4 + re-review: more than 64 streams at the open — the window (old_nb <= 64) validated only the
+     * first 64. A mapped stream past it is unvalidated: gone in a shorter return = reshaped (a declared track or SCTE-35:
+     * assigned again / empty until it comes back), and a renumbered return with one there stays reshaped (as with added
+     * streams: a new stream could sit at the mapped index) */
+    if (d->single && (unsigned)d->nb_streams_open > old_nb) {
+        int j, pi, unval = d->vstream >= (int)old_nb;
+        for (j = 0; j < d->n_audio; j++)
+            unval |= d->astream[j] >= (int)old_nb && !dcl;
+        for (pi = 0; pi < d->n_pass; pi++)
+            unval |= d->pass[pi].in_index >= (int)old_nb && !d->pass[pi].declared;
+        if (unval && renum)
+            goto bad;
         if (d->vstream >= (int)nb_all)
             goto bad;
         for (j = 0; j < d->n_audio; j++)
@@ -1263,6 +1268,10 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
                     goto bad;
                 d->pass[pi].in_index = -1;
             }
+    }
+    if (extra && renum)
+        goto bad;
+    if (d->single && nb_all >= old_nb && nb_all < (unsigned)d->nb_streams_open) {
         d->nb_streams_open = nb_all;
         ptv_tl_shrink(d->tl, nb_all, d->vstream);
         for (i = nb_all; i < (unsigned)d->nb_streams_cap; i++)
@@ -1740,9 +1749,22 @@ static void decl_reconcile(DemuxArgs *d)
         int os = d->nb_streams_open;
         d->nb_streams_open = top + 1;
         ptv_tl_grow(d->tl, d->nb_streams_open);
-        for (si = os; si <= top; si++)
+        for (si = os; si <= top; si++) {
+            int pi;
             if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && d->wrap_last[si] == AV_NOPTS_VALUE)
                 audio_seed(d, si);
+            /* re-review H: a declared SCTE-35 still waiting, inside the grown range — its adoption runs only for streams
+             * past the open count, so it is taken here (else its cues were dropped for good) */
+            if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
+                for (pi = 0; pi < d->n_pass; pi++)
+                    if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
+                        d->pass[pi].in_index = si;
+                        d->pass[pi].in_tb    = f->streams[si]->time_base;
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d SCTE-35 appeared on pid 0x%x — carried on the "
+                               "declared output PID\n", slot, f->streams[si]->id);
+                        break;
+                    }
+        }
     }
     for (j = 0; j < d->n_audio && j < PTV_MAX_AUDIO; j++) {
         char *dp;
@@ -1858,26 +1880,46 @@ static int decl_adopt(DemuxArgs *d, int si)
 
 /* 2.3 T-543 (Codex merged review H1/H2/H4): declared track j gives up its source (why) — an und stream that feeds no
  * track and is in the PMT fills it (decl=2), else it is silent on its PID until its language appears (decl=1) */
-static void decl_release(DemuxArgs *d, int j, const char *want, const char *why)
+/* an und stream that feeds no track, is in the PMT and FLOWS (a real packet in the last second; re-review: a dead one was
+ * kept for good) → track j's fill (decl=2). 1 = filled */
+static int decl_fill_und(DemuxArgs *d, int j, int skip, const char *want, const char *why)
 {
-    int si, k, b, was = d->astream[j], slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int64_t now = av_gettime_relative();
+    int si, k, b, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     char nl[4], *dp = strstr(d->abind[j], ",decl=");
-    d->astream[j] = -1;
-    if (j < 32) {
-        d->aid_set &= ~(1u << j); d->a_orphan &= ~(1u << j); d->a_silent &= ~(1u << j);
-    }
     for (si = 0; si < d->nb_streams_open && si < 64; si++) {
-        if (si == was || !decl_eligible(d, si, nl) || strcmp(nl, "und"))
+        int64_t last = d->wrap_wall_last && !(d->a_seeded >> si & 1) ? d->wrap_wall_last[si] : 0;
+        if (si == skip || !(last && now - last < 1000000) || !decl_eligible(d, si, nl) || strcmp(nl, "und"))
             continue;
         for (k = 0; k < d->n_audio && d->astream[k] != si; k++) ;
         for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
         if (k < d->n_audio || (d->pmt_seen && b == d->pmt_n) || audio_bind_send(d, d->ifmt, j, si) < 0)
             continue;
         if (dp) dp[6] = '2';
+        if (j < 32) {
+            d->aid_set &= ~(1u << j); d->a_orphan &= ~(1u << j); d->a_silent &= ~(1u << j);
+        }
         av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: %s — filled from pid 0x%x (und) until %s appears\n",
                slot, j, want, why, d->ifmt->streams[si]->id, want);
-        return;
+        return 1;
     }
+    return 0;
+}
+
+static void decl_release(DemuxArgs *d, int j, const char *want, const char *why)
+{
+    int was = d->astream[j], slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    char *dp = strstr(d->abind[j], ",decl=");
+    if (was >= 0 && was < PTV_AMOVE_MAX && d->amove_from[was]) {   /* a T-484 take-over feeding it ends with it */
+        d->amove_to[d->amove_from[was] - 1] = 0;
+        d->amove_from[was] = 0;
+    }
+    d->astream[j] = -1;
+    if (j < 32) {
+        d->aid_set &= ~(1u << j); d->a_orphan &= ~(1u << j); d->a_silent &= ~(1u << j);
+    }
+    if (decl_fill_und(d, j, was, want, why))
+        return;
     if (dp) dp[6] = '1';
     av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: %s — silent on its PID until it appears\n", slot, j, want, why);
 }
@@ -1895,11 +1937,16 @@ static void decl_watch(DemuxArgs *d, int64_t now)
     /* Codex merged review H4: a bound declared track's stream that stopped being programme audio (a PMT update flagged it
      * audio description / commentary, or moved it to a codec with no decoder here) is let go */
     for (j = 0; j < d->n_audio; j++) {
-        int sj = d->astream[j];
-        if (!decl_lang(d, j, want) || sj < 0 || sj >= (int)d->ifmt->nb_streams || decl_eligible(d, sj, nl))
+        int sj = d->astream[j], ph, dkj = decl_lang(d, j, want);
+        if (!dkj || sj < 0 || sj >= (int)d->ifmt->nb_streams)
             continue;
-        snprintf(why, sizeof why, "pid 0x%x is no longer programme audio (audio description, commentary or no decoder)",
-                 d->ifmt->streams[sj]->id);
+        /* re-review: under a T-484 take-over the packets come from another PID — that one is judged (eligible, and in
+         * the track's language when the track is its own) */
+        ph = sj < PTV_AMOVE_MAX && d->amove_from[sj] ? d->amove_from[sj] - 1 : sj;
+        if (decl_eligible(d, ph, nl) && (ph == sj || dkj != 1 || !strcmp(nl, want) || !strcmp(nl, "und")))
+            continue;
+        snprintf(why, sizeof why, "pid 0x%x is no longer programme audio (audio description, commentary or no decoder%s)",
+                 d->ifmt->streams[ph]->id, ph != sj ? ", or another language" : "");
         decl_release(d, j, want, why);
     }
     /* Codex re-review H3: a fallback's stream now carries ANOTHER declared language (a PMT update labelled it) — it goes
@@ -1933,6 +1980,11 @@ static void decl_watch(DemuxArgs *d, int64_t now)
         if (d->astream[j] == sj)
             decl_release(d, j, want, why);
     }
+    /* re-review: a declared track without a source takes an und stream that flows (the start's rule, at run time: an und
+     * stream that appears or comes back) */
+    for (j = 0; j < d->n_audio; j++)
+        if (decl_lang(d, j, want) && d->astream[j] < 0)
+            decl_fill_und(d, j, -1, want, "not in the source");
     /* Codex merged review H2: a labelled fill is only for a source with no declared language at all — once a declared
      * track has its own, a track filled from another language's stream gives it up (und fills stay) */
     for (j = 0, own = 0; j < d->n_audio && j < 32; j++)

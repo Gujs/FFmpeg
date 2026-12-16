@@ -181,11 +181,11 @@ int ptv_bind_parse(const char *spec, PtvBindRule *r)
         else if (!strcmp(tok, "label"))   r->label = v;
         else if (!strcmp(tok, "title"))   r->title = v;
         else if (!strcmp(tok, "default")) r->dflt = atoi(v);
-        else if (!strcmp(tok, "decl"))    r->decl = atoi(v);
+        else if (!strcmp(tok, "decl"))    r->decl = !strcmp(v, "1") ? 1 : !strcmp(v, "2") ? 2 : -1;   /* T-543: 1|2 only */
         else return AVERROR(EINVAL);
     }
     /* 2.3 T-543 (Codex merged review M3): decl= exists only on the rules -audio_langs writes (a:lang=xxx, 1 or 2) */
-    if (r->decl && (r->kind != PTV_BIND_LANG || !r->arg || (r->decl != 1 && r->decl != 2)))
+    if (r->decl && (r->kind != PTV_BIND_LANG || !r->arg || r->decl < 0))
         return AVERROR(EINVAL);
     return 1;
 }
