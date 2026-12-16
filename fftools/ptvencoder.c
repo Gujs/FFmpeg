@@ -5181,8 +5181,8 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
         }
     for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
         if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=") &&
-            (strstr(argv[i + 1], "a:lang=") || strstr(argv[i + 1], "a:main") || strstr(argv[i + 1], "a:langs") ||
-             strstr(argv[i + 1], "a:multich") || strstr(argv[i + 1], "a:pid=") || strstr(argv[i + 1], "a:index="))) {
+            !strncmp(argv[i + 1] + strspn(argv[i + 1], "0123456789") +
+                     (argv[i + 1][strspn(argv[i + 1], "0123456789")] == ':'), "a:", 2)) {
                                                      /* an audio rule's option (not a metadata selector / title text) */
             av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
             return AVERROR(EINVAL);

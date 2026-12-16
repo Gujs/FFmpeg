@@ -1873,17 +1873,25 @@ static int decl_adopt(DemuxArgs *d, int si)
  * track and is in the PMT fills it (decl=2), else it is silent on its PID until its language appears (decl=1) */
 /* an und stream that feeds no track, is in the PMT and FLOWS (a real packet in the last second; re-review: a dead one was
  * kept for good) → track j's fill (decl=2). 1 = filled */
+/* a declared track has its own language from a live source (not orphaned / silent): labelled fills are not allowed then
+ * (kept or taken — one rule, review) */
+static int decl_own_live(const DemuxArgs *d)
+{
+    char w[4];
+    int k;
+    for (k = 0; k < d->n_audio && k < 32; k++)
+        if (decl_lang(d, k, w) == 1 && d->astream[k] >= 0 && !((d->a_orphan | d->a_silent) >> k & 1))
+            return 1;
+    return 0;
+}
+
 static int decl_fill_und(DemuxArgs *d, int j, int skip, const char *want, const char *why)
 {
     int64_t now = av_gettime_relative();
     int si, k, b, pass, anyd = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     char nl[4], *dp = strstr(d->abind[j], ",decl=");
     int lim = FFMIN3((int)d->ifmt->nb_streams, d->nb_streams_cap, 64);
-    /* review: the start's rule in full — a labelled fill (MISMATCH) only while no declared language is in the PMT */
-    for (si = 0; si < lim && !anyd; si++) {
-        for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
-        anyd = (!d->pmt_seen || b < d->pmt_n) && decl_eligible(d, si, nl) && decl_is_declared(d, nl);
-    }
+    anyd = decl_own_live(d);   /* a labelled fill (MISMATCH) only while no declared track has its own (as kept, H2) */
     for (pass = 0; pass < (anyd ? 1 : 2); pass++)
     for (si = 0; si < lim; si++) {   /* review: also a stream born after the open (its ignored packets: late_wc) */
         int64_t last = si >= d->nb_streams_open ? d->late_wc[si] :
@@ -1991,8 +1999,7 @@ static void decl_watch(DemuxArgs *d, int64_t now)
             decl_fill_und(d, j, -1, want, "not in the source");
     /* Codex merged review H2: a labelled fill is only for a source with no declared language at all — once a declared
      * track has its own, a track filled from another language's stream gives it up (und fills stay) */
-    for (j = 0, own = 0; j < d->n_audio && j < 32; j++)
-        own |= decl_lang(d, j, want) == 1 && d->astream[j] >= 0 && !((d->a_orphan | d->a_silent) >> j & 1);
+    own = decl_own_live(d);
     for (j = 0; own && j < d->n_audio; j++) {
         int sj = d->astream[j];
         if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, "und") || !strcmp(nl, want))
@@ -2146,6 +2153,17 @@ static void ptv_src_check(DemuxArgs *d, int64_t now)
     AVFormatContext *f = d->ifmt;
     int slot = d->rsync_slot > 0 ? d->rsync_slot : 0, i, j;
     d->src_chk_wc = now;
+    if (d->pmt_seen) {   /* 2.3 T-543 review: a service-ID change (a backup mux) empties the followed program — the one with
+                          * the video is followed from here (its PIDs are the membership test of T-427 / declared audio) */
+        int ok = 0;
+        for (i = 0; i < (int)f->nb_programs && !ok; i++)
+            ok = f->programs[i]->id == d->pmt_prog && f->programs[i]->nb_stream_indexes > 0;
+        if (!ok) {
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d program %d gone from the source — following the program with "
+                   "the video\n", slot, d->pmt_prog);
+            d->pmt_seen = 0;
+        }
+    }
     for (i = 0; i < (int)f->nb_programs; i++) {
         const AVProgram *p = f->programs[i];
         int has_v = 0, n = 0, pid[PTV_SRC_PIDS];
