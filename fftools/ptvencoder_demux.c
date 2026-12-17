@@ -1270,7 +1270,8 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
                 continue;
             reopen_shape_fill(&now, nf->streams[j]);
             if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, pass2 ? old[i].alias_lang : old[i].lang) &&
-                !av_cmp_q(now.tb, old[i].tb) &&
+                !av_cmp_q(now.tb, old[i].tb) && (now.type != AVMEDIA_TYPE_AUDIO || now.role == old[i].role) &&
+                /* Codex fix re-check H1: a take-over PID back with another role leaves the original PID its chance */
                 (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
                 perm[i] = j;
                 inv[j]  = i;
@@ -1558,11 +1559,17 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
                     nf->streams[perm[i]]->id != sh[i].id)
                     rn_pair |= 1ULL << perm[i];
             r = reopen_by_pid(d, nf, nb, old_nb, sh, perm, inv, &renum, dcl, &resized, &moved, &waits);
-            av_free(sh);
             if (r < 0) {
+                av_free(sh);
                 av_free(perm);
                 goto bad;
             }
+            /* Codex fix re-check M1: a replacement audio past the 64-bit masks (a large mux) is seeded too — inv = -2 */
+            for (i = 0; i < old_nb; i++)
+                if (perm[i] >= 64 && perm[i] < d->nb_streams_open && sh[i].type == AVMEDIA_TYPE_AUDIO &&
+                    !reopen_consumed(d, perm[i]) && nf->streams[perm[i]]->id != sh[i].id)
+                    inv[perm[i]] = -2;
+            av_free(sh);
             d->short_wc = 0;
             for (i = 0; i < nb; i++)
                 extra += inv[i] < 0 && nf->streams[i]->codecpar->codec_id != AV_CODEC_ID_EPG;   /* Fable L-f */
@@ -1613,6 +1620,11 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
             goto bad;
         if (d->single && now.id != old[i].id)
             renum++;
+        if (d->single && reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) {   /* Codex fix re-check L1 */
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 copied pid 0x%x came back as pid 0x%x %s (was %s)\n", old[i].id,
+                   now.id, avcodec_get_name(now.codec_id), avcodec_get_name(old[i].codec_id));
+            goto bad;
+        }
         if (d->single &&
             ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
              (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) ||
@@ -1713,7 +1725,9 @@ accepted:
             audio_seed(d, i);
     if (pm) {                                  /* T-620: a new stream inside the kept range enters it like a grown one */
         for (i = 0; i < (unsigned)d->nb_streams_open && i < nb; i++)
-            if (pm_inv[i] < 0) {
+            if (pm_inv[i] == -2)
+                audio_seed(d, i);             /* a replacement past the masks: the program clock, nothing of the old PID */
+            else if (pm_inv[i] < 0) {
                 /* Fable M1: a new audio joins the program clock now (a later re-bind or take-over to it keeps the
                  * accumulated offset) and stays a T-484 take-over candidate like a late-born stream */
                 if (nf->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -1735,8 +1749,8 @@ accepted:
 bad:
     if (r == PTV_REOPEN_RESHAPED)
         av_log(NULL, AV_LOG_ERROR, "[PTV-SRC] in0 came back RESHAPED (%u streams, was %u): a mapped stream is gone or "
-               "changed its type, language, video codec, time base or (a copy) its codec, or the PIDs moved together with new "
-               "streams — on %s\n",
+               "changed its type, language, role (audio), video codec, time base or (a copy) its codec, or the PIDs moved "
+               "together with new streams — on %s\n",
                nf->nb_streams, old_nb, d->url);   /* T-486: a PID move alone, a new size, added streams rejoin (rc7) */
     avformat_close_input(&nf);
     return r;
