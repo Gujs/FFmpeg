@@ -1203,6 +1203,15 @@ static int reopen_consumed(const DemuxArgs *d, int i)
     return 0;
 }
 
+static int reopen_is_copy(const DemuxArgs *d, int i)
+{
+    int j;
+    for (j = 0; j < d->n_pass; j++)
+        if (d->pass[j].in_index == i)
+            return 1;
+    return 0;
+}
+
 static int reopen_pass_declared(const DemuxArgs *d, int i)
 {
     int j;
@@ -1233,7 +1242,7 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
                 continue;
             reopen_shape_fill(&now, nf->streams[j]);
             if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, old[i].lang) && !av_cmp_q(now.tb, old[i].tb) &&
-                (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
+                (now.type == AVMEDIA_TYPE_AUDIO || now.codec_id == old[i].codec_id)) {
                 perm[i] = j;
                 inv[j]  = i;
             }
@@ -1293,8 +1302,12 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
         if (p >= cap)
             return PTV_REOPEN_RESHAPED;
         reopen_shape_fill(&now, nf->streams[p]);
+        /* Codex review (T-620) H1: a copied stream keeps its codec (its output's parameters and silence are that codec's);
+         * M3: a declared channel's audio stays inside the language selection's 64 indices */
         if ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
-            (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb))
+            (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb) ||
+            (reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) ||
+            (dcl && now.type == AVMEDIA_TYPE_AUDIO && p >= 64))
             return PTV_REOPEN_RESHAPED;
         if (now.type == AVMEDIA_TYPE_VIDEO && now.w && old[i].w && (now.w != old[i].w || now.h != old[i].h))
             *resized = 1;
@@ -1454,11 +1467,29 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
             goto bad;
         }
         inv = perm + FFMAX(old_nb, 1);
-        renum = reopen_match(nf, nb, old_nb, old, perm, inv);
+        /* Codex review (T-620) H2: an audio taken over in-process (T-484: the bound stream's packets come from a new PID) is
+         * matched on the PID it really rides; that physical stream claims nothing on its own */
+        ReopenShape *sh = av_malloc_array(FFMAX(old_nb, 1), sizeof(*sh));
+        if (!sh) {
+            av_free(perm);
+            r = AVERROR(ENOMEM);
+            goto bad;
+        }
+        memcpy(sh, old, old_nb * sizeof(*sh));
+        for (i = 0; i < old_nb && i < PTV_AMOVE_MAX; i++) {
+            unsigned ni = d->amove_from[i] > 0 ? (unsigned)d->amove_from[i] - 1 : old_nb;
+            if (ni < old_nb && ni != i) {
+                sh[i].id     = old[ni].id;
+                sh[ni].id    = -1;
+                sh[ni].type  = (uint8_t)AVMEDIA_TYPE_NB;   /* matches no stream */
+            }
+        }
+        renum = reopen_match(nf, nb, old_nb, sh, perm, inv);
         for (i = 0; i < old_nb && ident; i++)
             ident = perm[i] == (int)i || (perm[i] < 0 && i >= nb);
         if (!ident) {
-            r = reopen_by_pid(d, nf, nb, old_nb, old, perm, inv, renum, dcl, &resized, &moved, &waits);
+            r = reopen_by_pid(d, nf, nb, old_nb, sh, perm, inv, renum, dcl, &resized, &moved, &waits);
+            av_free(sh);
             if (r < 0) {
                 av_free(perm);
                 goto bad;
@@ -1473,6 +1504,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
             pm_inv = inv;
             goto accepted;
         }
+        av_free(sh);
         av_free(perm);
         renum = 0;
     }
@@ -1962,8 +1994,10 @@ static void open_seed(DemuxArgs *d, int k)
             return;                                /* already carried (review: one stream, one output) */
         for (pi = 0; pi < d->n_pass; pi++)
             if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
+                pass_lock_take(d);                 /* T-620 (Codex M4): the master scans in_index under it */
                 d->pass[pi].in_index = k;
                 d->pass[pi].in_tb    = f->streams[k]->time_base;
+                pass_lock_give(d);
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d SCTE-35 appeared on pid 0x%x — carried on the declared "
                        "output PID\n", slot, f->streams[k]->id);
                 break;
@@ -2778,8 +2812,10 @@ void *demux_thread(void *arg)
             if (pkt->stream_index < d->nb_streams_cap && ls->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
                 for (pi = 0; pi < d->n_pass; pi++)
                     if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
+                        pass_lock_take(d);
                         d->pass[pi].in_index = pkt->stream_index;
                         d->pass[pi].in_tb    = ls->time_base;
+                        pass_lock_give(d);
                         adopt = 1;
                         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d SCTE-35 appeared on pid 0x%x — carried on the declared "
                                "output PID\n", d->rsync_slot > 0 ? d->rsync_slot : 0, ls->id);
