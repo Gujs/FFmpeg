@@ -7556,7 +7556,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                            mv, fidx, tcnt[1]);
             } else if (br->decl) {   /* 2.3 T-543: never a stream another declared track already took; T-626: only the
                                       * video's programme (0 = 'all' to the selector: no call) */
-                decl_members = ptv_prog_mask(kfmt, s->vstream);
+                decl_members = ptv_prog_mask(kfmt, av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0));
                 np = ~decl_claimed & decl_members ?
                      ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed & decl_members, NULL, 0, pk,
                                        FF_ARRAY_ELEMS(pk), verbose) : 0;
