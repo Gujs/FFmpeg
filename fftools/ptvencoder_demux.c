@@ -1826,7 +1826,18 @@ static int decl_waits(const DemuxArgs *d, int si)
  * any more binds as before after 2 s */
 static int decl_reacquiring(const DemuxArgs *d)
 {
-    return d->pmt_reacq_wc && av_gettime_relative() - d->pmt_reacq_wc < 2000000;
+    unsigned i, k;
+    if (!d->pmt_reacq_wc)
+        return 0;
+    if (av_gettime_relative() - d->pmt_reacq_wc < 2000000)
+        return 1;
+    /* Codex review (pre11) L1: past the 2 s, a program that carries the video is in the source but not recorded yet
+     * (its PMT came after the last check) — wait for the next ptv_src_check (at most 1 s), which records it */
+    for (i = 0; i < d->ifmt->nb_programs; i++)
+        for (k = 0; k < d->ifmt->programs[i]->nb_stream_indexes; k++)
+            if ((int)d->ifmt->programs[i]->stream_index[k] == d->vstream)
+                return 1;
+    return 0;
 }
 
 /* 2.3 T-543: a late-born audio stream si in the language of a declared track that has no source yet → that track's
@@ -1995,6 +2006,13 @@ static void decl_watch(DemuxArgs *d, int64_t now)
         if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, want) || !strcmp(nl, "und") ||
             !decl_is_declared(d, nl))
             continue;                    /* a labelled fill in an undeclared language: H2 below */
+        if (decl_reacquiring(d))
+            continue;                    /* Codex review (pre11) M1: no hand-over while the program is re-acquired */
+        if (d->pmt_seen) {               /* ... nor of a PID the followed program does not list */
+            for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[sj]->id; b++) ;
+            if (b == d->pmt_n)
+                continue;
+        }
         snprintf(why, sizeof why, "pid 0x%x (its fill) now carries %s", d->ifmt->streams[sj]->id, nl);
         for (k = 0; k < d->n_audio; k++) {
             int dkk = decl_lang(d, k, wk);

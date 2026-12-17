@@ -5531,7 +5531,7 @@ static const AVRational std_rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, {
 static int is_std_rate(AVRational r, double tol)
 {
     for (int i = 0; i < FF_ARRAY_ELEMS(std_rates); i++)
-        if (fabs(av_q2d(r) / av_q2d(std_rates[i]) - 1.0) < tol)
+        if (fabs(av_q2d(r) / av_q2d(std_rates[i]) - 1.0) <= tol + 1e-9)   /* within: inclusive (Codex L2) */
             return 1;
     return 0;
 }
