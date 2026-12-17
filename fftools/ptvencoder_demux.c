@@ -1096,9 +1096,10 @@ static void demux_unwrap(DemuxArgs *d, AVPacket *pkt)
  * a single input also compares PID, language and the video codec / coded size — a same-shape PID
  * swap would otherwise mis-bind tracks, and a size change would break the filtergraph. */
 typedef struct ReopenShape {
-    uint8_t type;
-    int     id, codec_id, w, h;
-    char    lang[8];
+    uint8_t    type;
+    int        id, codec_id, w, h;
+    char       lang[8];
+    AVRational tb;                 /* 2.3 T-620: a stream matched to another index keeps its labels' time base */
 } ReopenShape;
 
 #define PTV_REOPEN_RESHAPED AVERROR(EPROTO)   /* single input: the source came back different */
@@ -1112,6 +1113,7 @@ static void reopen_shape_fill(ReopenShape *sh, const AVStream *st)
     sh->w        = st->codecpar->width;
     sh->h        = st->codecpar->height;
     snprintf(sh->lang, sizeof sh->lang, "%s", lg ? lg->value : "");
+    sh->tb       = st->time_base;
 }
 
 /* 2.0.0-pre5: AVIOInterruptCB for the single input. A source that keeps sending PSI / nulls but no
@@ -1184,6 +1186,235 @@ static int decl_lang(const DemuxArgs *d, int j, char *lang);   /* 2.3 T-543, def
 static int decl_any(const DemuxArgs *d);
 static void decl_reconcile(DemuxArgs *d);
 static int decl_member(const DemuxArgs *d, int si);
+static void open_seed(DemuxArgs *d, int k);
+
+/* 2.3 T-620: open-layout stream i feeds the output (the video, a transcoded audio, a copy) */
+static int reopen_consumed(const DemuxArgs *d, int i)
+{
+    int j;
+    if (i == d->vstream)
+        return 1;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == i)
+            return 1;
+    for (j = 0; j < d->n_pass; j++)
+        if (d->pass[j].in_index == i)
+            return 1;
+    return 0;
+}
+
+static int reopen_pass_declared(const DemuxArgs *d, int i)
+{
+    int j;
+    for (j = 0; j < d->n_pass; j++)
+        if (d->pass[j].declared && d->pass[j].in_index == i)
+            return 1;
+    return 0;
+}
+
+/* 2.3 T-620 (Fable M6): the open layout found again in the new open. A stream born after the open sits at the END of lavf's
+ * list; a fresh probe orders by the PMT, so a reopen finds the same streams at other indices (a new PID that sorts before
+ * a data PID: read as RESHAPED, exit 4, ~25-40 s dark). Matched by PID first (the same PID, type, language, video codec,
+ * time base), then what is left by type in order (the k-th unmatched old stream of a type takes the k-th unmatched new
+ * one: a renumber, as the index check accepted it). perm[i] = the new index of old stream i (-1 = not found), inv[j] =
+ * the old stream of new stream j (-1 = new). Returns the renumbered pairs (the PID differs) */
+static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old, int *perm, int *inv)
+{
+    ReopenShape now;
+    unsigned i, j;
+    int renum = 0;
+    for (i = 0; i < old_nb; i++)
+        perm[i] = -1;
+    for (j = 0; j < nb; j++)
+        inv[j] = -1;
+    for (i = 0; i < old_nb; i++)
+        for (j = 0; j < nb; j++) {
+            if (nf->streams[j]->id != old[i].id)
+                continue;
+            reopen_shape_fill(&now, nf->streams[j]);
+            if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, old[i].lang) && !av_cmp_q(now.tb, old[i].tb) &&
+                (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
+                perm[i] = j;
+                inv[j]  = i;
+            }
+            break;                               /* one stream per PID */
+        }
+    for (i = 0; i < old_nb; i++) {
+        if (perm[i] >= 0)
+            continue;
+        for (j = 0; j < nb; j++) {
+            const AVCodecParameters *cp = nf->streams[j]->codecpar;
+            if (inv[j] >= 0 || cp->codec_type != old[i].type ||
+                (old[i].type != AVMEDIA_TYPE_AUDIO && cp->codec_id != old[i].codec_id))
+                continue;
+            perm[i] = j;
+            inv[j]  = i;
+            renum  += nf->streams[j]->id != old[i].id;
+            break;
+        }
+    }
+    return renum;
+}
+
+/* 2.3 T-620: the matched layout is not the identity — judged over the CONSUMED streams only (T-476: the mapped streams carry
+ * on): each found with its language (a declared channel's audio: re-assigned by language), video codec and time base; a
+ * declared copy or a declared channel's audio not found waits for its source; another consumed stream not found = the
+ * source is incomplete (retried 10 s, as T-424) or, with an unexplained new stream beside it, reshaped. Accepted: the
+ * demux state moves to the new indices (the per-stream ledgers, the AAC labels, the video / audio / copy bindings and
+ * their queued packets, the timeline); nothing is swapped yet. Returns 0 accepted, else the attempt's verdict */
+static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old,
+                         int *perm, const int *inv, int renum, int dcl, int *resized, int *moved, int *waits)
+{
+    typedef struct { int64_t off, last, wall, edit; PtvTsOutlier ol; } Save;
+    int64_t an[PTV_AAC_LBL];
+    uint8_t ao[PTV_AAC_LBL];
+    int ar[PTV_AAC_LBL], arc[PTV_AAC_LBL], arn[PTV_AAC_LBL], ars[PTV_AAC_LBL];
+    Save *sv;
+    unsigned i, j;
+    int missing = 0, unexpl = 0, top = -1, cap = d->nb_streams_cap, pi, k, vold = d->vstream, ok, r;
+    for (j = 0; j < nb; j++)
+        unexpl += inv[j] < 0;
+    *moved = *waits = 0;
+    for (i = 0; i < old_nb; i++) {
+        ReopenShape now;
+        int p = perm[i];
+        if (!reopen_consumed(d, i)) {
+            if (p >= cap)
+                perm[i] = -1;                    /* no room for it; nothing reads it */
+            continue;
+        }
+        if (p < 0) {
+            if (reopen_pass_declared(d, i) || (dcl && old[i].type == AVMEDIA_TYPE_AUDIO))
+                (*waits)++;
+            else
+                missing++;
+            continue;
+        }
+        if (p >= cap)
+            return PTV_REOPEN_RESHAPED;
+        reopen_shape_fill(&now, nf->streams[p]);
+        if ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
+            (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb))
+            return PTV_REOPEN_RESHAPED;
+        if (now.type == AVMEDIA_TYPE_VIDEO && now.w && old[i].w && (now.w != old[i].w || now.h != old[i].h))
+            *resized = 1;
+        *moved += p != (int)i;
+    }
+    if (renum && unexpl)                         /* T-476: a renumber together with new streams could put a new one on a */
+        return PTV_REOPEN_RESHAPED;              /* mapped stream */
+    if (missing) {
+        int64_t now = av_gettime_relative();
+        if (unexpl)
+            return PTV_REOPEN_RESHAPED;
+        if (!d->short_wc) {
+            d->short_wc = now;
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back incomplete (%d mapped stream%s not found, %u of %u "
+                   "streams) — retrying for up to 10 s before calling it reshaped\n", missing, missing > 1 ? "s" : "",
+                   nb, old_nb);
+        }
+        return now - d->short_wc < 10000000 ? AVERROR(EAGAIN) : PTV_REOPEN_RESHAPED;
+    }
+    for (i = 0; i < old_nb; i++)
+        top = FFMAX(top, perm[i]);
+    /* self-check before anything moves: every consumed stream lands on a found stream of its type, on its own PID unless
+     * a renumber was accepted */
+    for (i = 0; i < old_nb; i++) {
+        int p = perm[i];
+        if (p < 0 || !reopen_consumed(d, i))
+            continue;
+        if (p > top || inv[p] != (int)i || nf->streams[p]->codecpar->codec_type != old[i].type ||
+            (!renum && nf->streams[p]->id != old[i].id)) {
+            av_log(NULL, AV_LOG_ERROR, "[PTV-SRC] in0 reopen: the PID match failed its check (stream %u -> %d)\n", i, p);
+            return PTV_REOPEN_RESHAPED;
+        }
+    }
+    if (!(sv = av_malloc_array(FFMAX(old_nb, 1), sizeof(*sv))))
+        return AVERROR(ENOMEM);
+    if ((r = ptv_tl_permute(d->tl, perm, old_nb, top + 1, vold >= 0 && vold < (int)old_nb ? perm[vold] : -1)) < 0) {
+        av_free(sv);
+        return r;
+    }
+    for (i = 0; i < old_nb && i < (unsigned)cap; i++) {
+        sv[i].off  = d->wrap_off[i];
+        sv[i].last = d->wrap_last[i];
+        sv[i].wall = d->wrap_wall_last[i];
+        sv[i].edit = d->edit_us ? d->edit_us[i] : 0;
+        if (d->ts_outl)
+            sv[i].ol = d->ts_outl[i];
+    }
+    memcpy(an, d->aac_next, sizeof an);   memcpy(ao, d->aac_ok, sizeof ao);   memcpy(ar, d->aac_rate, sizeof ar);
+    memcpy(arc, d->aac_rate_cand, sizeof arc); memcpy(arn, d->aac_rate_n, sizeof arn);
+    memcpy(ars, d->aac_rate_stable, sizeof ars);
+    for (k = 0; k < cap; k++) {                  /* the open's init: a stream that has not started */
+        d->wrap_off[k] = 0;
+        d->wrap_last[k] = AV_NOPTS_VALUE;
+        d->wrap_wall_last[k] = 0;
+        if (d->edit_us)
+            d->edit_us[k] = 0;
+        if (d->ts_outl) {
+            memset(&d->ts_outl[k], 0, sizeof(d->ts_outl[k]));
+            d->ts_outl[k].last2 = AV_NOPTS_VALUE;
+        }
+    }
+    memset(d->aac_next, 0, sizeof d->aac_next); memset(d->aac_ok, 0, sizeof d->aac_ok);
+    memset(d->aac_rate, 0, sizeof d->aac_rate); memset(d->aac_rate_cand, 0, sizeof d->aac_rate_cand);
+    memset(d->aac_rate_n, 0, sizeof d->aac_rate_n); memset(d->aac_rate_stable, 0, sizeof d->aac_rate_stable);
+    for (i = 0; i < old_nb && i < (unsigned)cap; i++) {
+        int p = perm[i];
+        if (p < 0)
+            continue;
+        d->wrap_off[p] = sv[i].off;
+        d->wrap_last[p] = sv[i].last;
+        d->wrap_wall_last[p] = sv[i].wall;
+        if (d->edit_us)
+            d->edit_us[p] = sv[i].edit;
+        if (d->ts_outl)
+            d->ts_outl[p] = sv[i].ol;
+        if (i < PTV_AAC_LBL && p < PTV_AAC_LBL) {
+            d->aac_next[p] = an[i]; d->aac_ok[p] = ao[i]; d->aac_rate[p] = ar[i];
+            d->aac_rate_cand[p] = arc[i]; d->aac_rate_n[p] = arn[i]; d->aac_rate_stable[p] = ars[i];
+        }
+    }
+    av_free(sv);
+    d->vstream = perm[vold];
+    if (d->in)
+        d->in->vstream = d->vstream;
+    for (j = 0; j < (unsigned)d->n_audio; j++)
+        if (d->astream[j] >= 0)
+            d->astream[j] = d->astream[j] < (int)old_nb ? perm[d->astream[j]] : -1;   /* -1: re-assigned by language */
+    pthread_mutex_lock(&d->pass_lock);
+    for (pi = 0; pi < d->n_pass; pi++) {
+        PassStream *ps = &d->pass[pi];
+        int in = ps->in_index, np = in >= 0 && in < (int)old_nb ? perm[in] : -1;
+        if (in < 0)
+            continue;
+        ps->in_index = np;
+        if (np >= 0) {
+            ps->in_tb = nf->streams[np]->time_base;
+            for (k = 0; k < ps->npark; k++)
+                ps->park[k]->stream_index = np;
+            for (k = 0; k < ps->nvwait; k++)
+                ps->vwait[k]->stream_index = np;
+        } else {                                 /* a declared copy waiting for its source: what it held is of the old one */
+            for (k = 0; k < ps->npark; k++)
+                av_packet_free(&ps->park[k]);
+            for (k = 0; k < ps->nvwait; k++)
+                av_packet_free(&ps->vwait[k]);
+            ps->npark = ps->nvwait = 0;
+        }
+    }
+    pthread_mutex_unlock(&d->pass_lock);
+    d->nb_streams_open = top + 1;
+    d->late_stream_max = -1;
+    ok = d->vstream >= 0 && d->vstream <= top;
+    for (j = 0; ok && j < (unsigned)d->n_audio; j++)
+        ok = d->astream[j] <= top;
+    if (!ok) {
+        av_log(NULL, AV_LOG_ERROR, "[PTV-SRC] in0 reopen: a binding left the matched range after the PID match\n");
+        return PTV_REOPEN_RESHAPED;
+    }
+    return 0;
+}
 
 static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *old)
 {
@@ -1191,7 +1422,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     AVDictionary *o2 = NULL;
     int r;
     unsigned i, nb, extra = 0;
-    int renum = 0, resized = 0, dcl = d->single && decl_any(d);
+    int renum = 0, resized = 0, dcl = d->single && decl_any(d), *pm_inv = NULL, *pm = NULL;
     if (!(nf = avformat_alloc_context()))
         return AVERROR(ENOMEM);
     if (d->single)
@@ -1213,6 +1444,38 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     nb = nf->nb_streams;
     while (nb > old_nb && nf->streams[nb - 1]->codecpar->codec_id == AV_CODEC_ID_EPG)
         nb--;
+
+    /* 2.3 T-620: a single input finds its streams by PID; the same streams at the same indices (or a renumber in place, a
+     * tail missing, streams added at the end) = the index checks below, exactly as before. PTV_NO_REOPEN_PIDMATCH=1 = off */
+    if (d->single && !getenv("PTV_NO_REOPEN_PIDMATCH")) {
+        int *perm = av_malloc_array(FFMAX(old_nb, 1) + FFMAX(nb, 1), sizeof(*perm)), *inv, ident = 1, moved = 0, waits = 0;
+        if (!perm) {
+            r = AVERROR(ENOMEM);
+            goto bad;
+        }
+        inv = perm + FFMAX(old_nb, 1);
+        renum = reopen_match(nf, nb, old_nb, old, perm, inv);
+        for (i = 0; i < old_nb && ident; i++)
+            ident = perm[i] == (int)i || (perm[i] < 0 && i >= nb);
+        if (!ident) {
+            r = reopen_by_pid(d, nf, nb, old_nb, old, perm, inv, renum, dcl, &resized, &moved, &waits);
+            if (r < 0) {
+                av_free(perm);
+                goto bad;
+            }
+            d->short_wc = 0;
+            for (i = 0; i < nb; i++)
+                extra += inv[i] < 0;
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with its streams in another order (%d mapped stream%s on a "
+                   "new index%s%s) — matched by PID, resumed in-process\n", moved, moved == 1 ? "" : "s",
+                   renum ? ", renumbered" : "", waits ? ", declared tracks waiting for their source" : "");
+            pm = perm;                        /* freed after the swap (the new streams inside the range are seeded) */
+            pm_inv = inv;
+            goto accepted;
+        }
+        av_free(perm);
+        renum = 0;
+    }
 
     /* 2.2.1 T-476 (owner 2026-11-15: a reshaped return rejoins in-process, like a professional encoder keeping its
      * configured outputs): streams beyond the open layout are ignored like any stream born after the open (T-064 drops
@@ -1297,6 +1560,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     if (renum)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with %d of its %u streams on new PIDs, the layout unchanged — "
                "resumed (the same source renumbered)\n", renum, nb);
+accepted:
     if (extra || resized)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back reshaped%s%s — rejoined in-process: the mapped streams carry "
                "on%s\n", d->rsync_slot > 0 ? d->rsync_slot : 0, extra ? " (more streams than at the start)" : "",
@@ -1319,6 +1583,12 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
     memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
     d->a_seeded = 0;
+    if (pm) {                                  /* T-620: a new stream inside the kept range enters it like a grown one */
+        for (i = 0; i < (unsigned)d->nb_streams_open && i < nb; i++)
+            if (pm_inv[i] < 0)
+                open_seed(d, i);
+        av_freep(&pm);
+    }
     if (dcl)
         decl_reconcile(d);                     /* 2.3 T-543 (design step 7): before any packet of the new open */
     av_log(NULL, AV_LOG_WARNING,
@@ -1678,32 +1948,39 @@ static void audio_seed(DemuxArgs *d, int si);
  * timeline grows; on a declared channel an audio stream left behind joins the program clock now (the video's offset and
  * wrap), not later from zero; a declared SCTE-35 still waiting in the range is taken now (its adoption runs only for
  * streams past the open count — else its cues were dropped for good) */
+/* 2.3 T-620: one stream entering the followed range — from open_grow, or a new stream inside the range a reopen kept */
+static void open_seed(DemuxArgs *d, int k)
+{
+    AVFormatContext *f = d->ifmt;
+    int pi, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    if (decl_any(d) && k < 64 && f->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+        d->wrap_last[k] == AV_NOPTS_VALUE)
+        audio_seed(d, k);
+    if (f->streams[k]->codecpar->codec_id == AV_CODEC_ID_SCTE_35) {
+        for (pi = 0; pi < d->n_pass && d->pass[pi].in_index != k; pi++) ;
+        if (pi < d->n_pass)
+            return;                                /* already carried (review: one stream, one output) */
+        for (pi = 0; pi < d->n_pass; pi++)
+            if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
+                d->pass[pi].in_index = k;
+                d->pass[pi].in_tb    = f->streams[k]->time_base;
+                av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d SCTE-35 appeared on pid 0x%x — carried on the declared "
+                       "output PID\n", slot, f->streams[k]->id);
+                break;
+            }
+    }
+}
+
 static void open_grow(DemuxArgs *d, int top)
 {
     AVFormatContext *f = d->ifmt;
-    int k, pi, os = d->nb_streams_open, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int k, os = d->nb_streams_open;
     if (top < os)
         return;
     d->nb_streams_open = top + 1;
     ptv_tl_grow(d->tl, d->nb_streams_open);
-    for (k = os; k <= top && k < (int)f->nb_streams; k++) {
-        if (decl_any(d) && k < 64 && f->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
-            d->wrap_last[k] == AV_NOPTS_VALUE)
-            audio_seed(d, k);
-        if (f->streams[k]->codecpar->codec_id == AV_CODEC_ID_SCTE_35) {
-            for (pi = 0; pi < d->n_pass && d->pass[pi].in_index != k; pi++) ;
-            if (pi < d->n_pass)
-                continue;                          /* already carried (review: one stream, one output) */
-            for (pi = 0; pi < d->n_pass; pi++)
-                if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
-                    d->pass[pi].in_index = k;
-                    d->pass[pi].in_tb    = f->streams[k]->time_base;
-                    av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d SCTE-35 appeared on pid 0x%x — carried on the declared "
-                           "output PID\n", slot, f->streams[k]->id);
-                    break;
-                }
-        }
-    }
+    for (k = os; k <= top && k < (int)f->nb_streams; k++)
+        open_seed(d, k);
 }
 
 /* 2.3 T-543 (design step 7): after an in-process reopen the declared tracks are assigned again on the new layout by the

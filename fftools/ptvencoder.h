@@ -2308,6 +2308,7 @@ PtvTimeline *ptv_tl_alloc(int nb_streams, int cap);
 void ptv_tl_grow(PtvTimeline *t, int nb_streams);   /* 2.2: an adopted stream joins (up to cap) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to); /* 2.2.3 T-533: a moved video continues the old stream's path */
 void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs); /* 2.3 T-543: a reopen accepted with fewer streams */
+int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs); /* 2.3 T-620: a reopen matched by PID */
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);

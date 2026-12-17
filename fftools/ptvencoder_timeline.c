@@ -163,6 +163,45 @@ void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs)
     t->nst = nb_streams;
 }
 
+/* 2.3 T-620: a reopen found the open layout's streams at other indices (matched by PID): each stream's state moves to its
+ * new index (perm[i] = the new index of old stream i, -1 = not found), its held packets follow it (or are dropped with it),
+ * a window's trigger follows its stream (gone: the video). Every other slot is a stream that has not started. Returns <0
+ * with nothing changed when out of memory */
+int ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs)
+{
+    TlStream *ns;
+    int i, n = 0;
+    if (!t)
+        return 0;
+    if (nst < 0 || nst > t->cap)
+        return AVERROR(EINVAL);
+    if (!(ns = av_calloc(FFMAX(t->cap, 1), sizeof(*ns))))
+        return AVERROR(ENOMEM);
+    for (i = 0; i < t->nst && i < nperm; i++)
+        if (perm[i] >= 0 && perm[i] < nst)
+            ns[perm[i]] = t->st[i];
+    memcpy(t->st, ns, FFMAX(t->cap, 1) * sizeof(*ns));
+    av_free(ns);
+    for (i = 0; i < t->nheld; i++) {
+        int si = t->held[i].si, p = si >= 0 && si < nperm ? perm[si] : -1;
+        if (p < 0 || p >= nst) {
+            av_packet_free(&t->held[i].pkt);
+            continue;
+        }
+        t->held[i].si = p;
+        if (t->held[i].pkt)
+            t->held[i].pkt->stream_index = p;
+        t->held[n++] = t->held[i];
+    }
+    t->nheld = n;
+    if (t->active) {
+        int p = t->trig >= 0 && t->trig < nperm ? perm[t->trig] : -1;
+        t->trig = p >= 0 && p < nst ? p : vs >= 0 && vs < nst ? vs : 0;
+    }
+    t->nst = nst;
+    return 0;
+}
+
 /* 2.2.3 T-533: the video moved to another PID (taken over in-process): that stream continues the old one's path — the
  * old one's state moves to it, the old slot is a stream that has not started (it may carry the video again later) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to)
