@@ -1356,7 +1356,8 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
          * against its own language, H2: an audio keeps its role (a declared track: re-assigned by language below) */
         if ((strcmp(now.lang, now.id == old[i].alias ? old[i].alias_lang : old[i].lang) &&
              !(dcl && reopen_decl_track(d, i))) ||   /* Fable L-d */
-            (now.type == AVMEDIA_TYPE_AUDIO && PTV_ROLE_GAINS(now.role, old[i].role) && !(dcl && reopen_decl_track(d, i))) ||
+            (now.type == AVMEDIA_TYPE_AUDIO && now.id != old[i].id && now.id != old[i].alias &&   /* another PID only (Codex */
+             PTV_ROLE_GAINS(now.role, old[i].role) && !(dcl && reopen_decl_track(d, i))) ||   /* 3rd re-check M1) */
             (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb) ||
             (dcl && reopen_decl_track(d, i) && p >= 64))
             return PTV_REOPEN_RESHAPED;
@@ -1635,8 +1636,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
         }
         if (d->single &&
             ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
-             (now.type == AVMEDIA_TYPE_AUDIO && reopen_consumed(d, i) && PTV_ROLE_GAINS(now.role, old[i].role) &&
-              !(dcl && reopen_decl_track(d, i))) ||   /* 2nd re-check H1: a mapped audio gains no role here either */
+             (now.type == AVMEDIA_TYPE_AUDIO && now.id != old[i].id && reopen_consumed(d, i) &&
+              PTV_ROLE_GAINS(now.role, old[i].role) && !(dcl && reopen_decl_track(d, i))) ||   /* 2nd re-check H1: a
+              * renumbered mapped audio gains no role; the same PID may (a probe derives AC-3 roles from bsmod or not) */
              (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) ||
              (reopen_is_copy(d, i) && now.codec_id != old[i].codec_id)))   /* T-620 re-check H2: a copy keeps its codec */
             goto bad;                        /* 2.3 T-543: a declared channel re-assigns its audio by language below */
@@ -2257,8 +2259,10 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
         d->amove_seen[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
-     * both carry one, the role is the same (2.3 T-620); the FIRST such stream (two same-language tracks of one codec keep their order) */
+     * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream
+     * (two same-language tracks of one codec keep their order) */
     if (now - d->amove_seen[ni] >= 1000000 && d->v_last_wc && now - d->v_last_wc < 1000000) {
+        for (int exact = 1; exact >= 0 && best < 0; exact--)
         for (oi = 0; oi < (int)d->nb_streams_open && oi < PTV_AMOVE_MAX && best < 0; oi++) {
             const AVStream *os = d->ifmt->streams[oi];
             const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
@@ -2269,6 +2273,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
                 os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
                 !d->wrap_wall_last || !d->wrap_wall_last[oi] || now - d->wrap_wall_last[oi] < 2000000 ||
                 d->amove_seen[ni] < d->wrap_wall_last[oi] || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
+                (exact && ptv_audio_role(ls) != ptv_audio_role(os)) ||
                 (nl && ol && strcmp(nl->value, ol->value)))   /* T-620 candidate review H2: the same role */
                 continue;
             best = oi;
