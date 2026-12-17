@@ -1270,14 +1270,17 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
     for (j = 0; j < nb; j++)
         inv[j] = -1;
     for (i = 0; i < old_nb; i++)
-        for (int pass2 = 0; pass2 < 2 && perm[i] < 0; pass2++)
+        for (int pass = 0; pass < 3 && perm[i] < 0; pass++)
         for (j = 0; j < nb; j++) {
-            int want = pass2 ? old[i].alias : old[i].id;   /* T-620 (Fable L-b): a take-over's own PID second */
+            /* T-620 (Fable L-b): a take-over's own PID second; Codex 4th re-check M1: the take-over PID once more, without
+             * the role, when the original is not there (before the type order could pair another language) */
+            int pass2 = pass == 1, want = pass2 ? old[i].alias : pass == 2 && old[i].alias < 0 ? -1 : old[i].id;
             if (want < 0 || nf->streams[j]->id != want)
                 continue;
             reopen_shape_fill(&now, nf->streams[j]);
             if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, pass2 ? old[i].alias_lang : old[i].lang) &&
-                !av_cmp_q(now.tb, old[i].tb) && (pass2 || old[i].alias < 0 || now.type != AVMEDIA_TYPE_AUDIO || !PTV_ROLE_GAINS(now.role, old[i].role)) &&
+                !av_cmp_q(now.tb, old[i].tb) &&
+                (pass || old[i].alias < 0 || now.type != AVMEDIA_TYPE_AUDIO || !PTV_ROLE_GAINS(now.role, old[i].role)) &&
                 /* Codex fix re-check H1: a take-over PID back with another role leaves the original PID its chance;
                  * only there (2nd re-check H1/M1: elsewhere the verdict judges the role, a declared track re-assigns) */
                 (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
@@ -1636,7 +1639,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
         }
         if (d->single &&
             ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
-             (now.type == AVMEDIA_TYPE_AUDIO && now.id != old[i].id && reopen_consumed(d, i) &&
+             (now.type == AVMEDIA_TYPE_AUDIO && now.id != old[i].id && now.id != old[i].alias && reopen_consumed(d, i) &&
               PTV_ROLE_GAINS(now.role, old[i].role) && !(dcl && reopen_decl_track(d, i))) ||   /* 2nd re-check H1: a
               * renumbered mapped audio gains no role; the same PID may (a probe derives AC-3 roles from bsmod or not) */
              (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) ||
