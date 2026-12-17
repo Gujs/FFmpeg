@@ -1277,8 +1277,9 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
                 continue;
             reopen_shape_fill(&now, nf->streams[j]);
             if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, pass2 ? old[i].alias_lang : old[i].lang) &&
-                !av_cmp_q(now.tb, old[i].tb) && (now.type != AVMEDIA_TYPE_AUDIO || !PTV_ROLE_GAINS(now.role, old[i].role)) &&
-                /* Codex fix re-check H1: a take-over PID back with another role leaves the original PID its chance */
+                !av_cmp_q(now.tb, old[i].tb) && (pass2 || old[i].alias < 0 || now.type != AVMEDIA_TYPE_AUDIO || !PTV_ROLE_GAINS(now.role, old[i].role)) &&
+                /* Codex fix re-check H1: a take-over PID back with another role leaves the original PID its chance;
+                 * only there (2nd re-check H1/M1: elsewhere the verdict judges the role, a declared track re-assigns) */
                 (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
                 perm[i] = j;
                 inv[j]  = i;
@@ -1578,7 +1579,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
             av_free(sh);
             d->short_wc = 0;
             for (i = 0; i < nb; i++)
-                extra += inv[i] < 0 && nf->streams[i]->codecpar->codec_id != AV_CODEC_ID_EPG;   /* Fable L-f */
+                extra += inv[i] == -1 && nf->streams[i]->codecpar->codec_id != AV_CODEC_ID_EPG;   /* Fable L-f; -2 = a
+                                                                     * replacement past the masks, no extra stream */
             if (moved)
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with its streams in another order (%d mapped stream%s "
                        "on a new index%s%s) — matched by PID, resumed in-process\n", moved, moved == 1 ? "" : "s",
@@ -1633,6 +1635,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
         }
         if (d->single &&
             ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
+             (now.type == AVMEDIA_TYPE_AUDIO && reopen_consumed(d, i) && PTV_ROLE_GAINS(now.role, old[i].role) &&
+              !(dcl && reopen_decl_track(d, i))) ||   /* 2nd re-check H1: a mapped audio gains no role here either */
              (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) ||
              (reopen_is_copy(d, i) && now.codec_id != old[i].codec_id)))   /* T-620 re-check H2: a copy keeps its codec */
             goto bad;                        /* 2.3 T-543: a declared channel re-assigns its audio by language below */
