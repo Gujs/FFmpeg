@@ -5520,10 +5520,20 @@ static int pid_plan_apply(const PidPlan *p, PidEnt *ent, int n, Rung *rung, int 
  *                     (Cinestar 1080i25: 50 deinterlaced pictures a second into a 25 house, every second one dropped,
  *                     lip sync -44 ms). Without one, the source rate (doubling it would only show each picture twice)
  * The rate is chosen once at start; a source that changes its rate mid-run is converted to it. */
+static const AVRational std_rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 30, 1 },
+                                        { 50, 1 }, { 60000, 1001 }, { 60, 1 } };
+
+/* T-624: 1 when r is within tol (relative) of a standard broadcast rate */
+static int is_std_rate(AVRational r, double tol)
+{
+    for (int i = 0; i < FF_ARRAY_ELEMS(std_rates); i++)
+        if (fabs(av_q2d(r) / av_q2d(std_rates[i]) - 1.0) < tol)
+            return 1;
+    return 0;
+}
+
 static int resolve_out_rate(const char *opt, AVRational src, enum AVFieldOrder fo, int field_deint, AVRational *out)
 {
-    static const AVRational std_rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 30, 1 },
-                                            { 50, 1 }, { 60000, 1001 }, { 60, 1 } };
     double s = av_q2d(src);
     if (!opt || !strcmp(opt, "source")) {
         *out = src;
@@ -5989,6 +5999,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                fo == AV_FIELD_PROGRESSIVE ? "progressive" : fo == AV_FIELD_UNKNOWN ? "field order unknown" : "interlaced",
                isfield && !fdeint ? " — no field-rate deinterlacer in the video chain (bwdif mode=send_field): the source rate"
                                   : "");
+        /* T-624: lavf's average is frames / summed estimated packet durations; a source that slips in an extra
+         * picture 20 ms after a regular one (AlrightTV, 25p) reads r_frame_rate 50 and an average of 29 — a house
+         * clock at 29 repeats ~4 pictures a second. A rate taken from the source that is no standard rate is
+         * suspect: say so once, the channel's rate belongs in its configuration (-r / SV_FPS). */
+        if ((!rate_str || !strcmp(rate_str, "source")) && src_fps.num > 0 && !is_std_rate(src_fps, 0.01))
+            av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] the source rate %.3f fps is no standard rate (r_frame_rate %d/%d): "
+                   "the start-up estimate may be off on an irregular source — set the channel's rate (-r <rate>, SV_FPS)\n",
+                   av_q2d(src_fps), vist->r_frame_rate.num, vist->r_frame_rate.den);
     }
 
     /* CUDA backend when the filter graph targets it (filter_complex or single -vf).
