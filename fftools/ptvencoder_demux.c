@@ -1822,17 +1822,20 @@ static int decl_waits(const DemuxArgs *d, int si)
 }
 
 /* T-621 (2): between a replacement PAT and its PMT the followed program is gone and the membership test is off — no new
- * declared binding then (a PID of the old program would be taken); bounded: a source whose video sits in no program
- * any more binds as before after 2 s */
+ * declared binding then (a PID of the old program would be taken); bounded: 2 s, up to 4 s while a program listing the
+ * video waits for its check */
 static int decl_reacquiring(const DemuxArgs *d)
 {
     unsigned i, k;
     if (!d->pmt_reacq_wc)
         return 0;
-    if (av_gettime_relative() - d->pmt_reacq_wc < 2000000)
+    int64_t age = av_gettime_relative() - d->pmt_reacq_wc;
+    if (age < 2000000)
         return 1;
+    if (age >= 4000000)
+        return 0;                        /* re-check M1: a hard bound (the source check may not run: video stopped) */
     /* Codex review (pre11) L1: past the 2 s, a program that carries the video is in the source but not recorded yet
-     * (its PMT came after the last check) — wait for the next ptv_src_check (at most 1 s), which records it */
+     * (its PMT came after the last check) — wait for the next ptv_src_check, which records it; at most 4 s in all */
     for (i = 0; i < d->ifmt->nb_programs; i++)
         for (k = 0; k < d->ifmt->programs[i]->nb_stream_indexes; k++)
             if ((int)d->ifmt->programs[i]->stream_index[k] == d->vstream)
@@ -2001,20 +2004,20 @@ static void decl_watch(DemuxArgs *d, int64_t now)
      * silent until its language appears). Merged review H1: released also when that track has its own — never two
      * tracks in one language, one stream on one track */
     for (j = 0; j < d->n_audio; j++) {
-        int k, sj = d->astream[j];
+        int k, sj = d->astream[j], nomove;
         char wk[4];
         if (decl_lang(d, j, want) != 2 || sj < 0 || !decl_eligible(d, sj, nl) || !strcmp(nl, want) || !strcmp(nl, "und") ||
             !decl_is_declared(d, nl))
             continue;                    /* a labelled fill in an undeclared language: H2 below */
-        if (decl_reacquiring(d))
-            continue;                    /* Codex review (pre11) M1: no hand-over while the program is re-acquired */
-        if (d->pmt_seen) {               /* ... nor of a PID the followed program does not list */
+        /* Codex review (pre11) M1: no hand-over to the other track while the program is re-acquired, nor of a PID the
+         * followed program does not list — the displaced fill is released all the same (re-check M2) */
+        nomove = decl_reacquiring(d);
+        if (!nomove && d->pmt_seen) {
             for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[sj]->id; b++) ;
-            if (b == d->pmt_n)
-                continue;
+            nomove = b == d->pmt_n;
         }
         snprintf(why, sizeof why, "pid 0x%x (its fill) now carries %s", d->ifmt->streams[sj]->id, nl);
-        for (k = 0; k < d->n_audio; k++) {
+        for (k = 0; !nomove && k < d->n_audio; k++) {
             int dkk = decl_lang(d, k, wk);
             char *dp;
             if (k == j || !dkk || strcmp(wk, nl) ||

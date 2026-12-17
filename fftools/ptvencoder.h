@@ -1590,7 +1590,8 @@ typedef struct DemuxArgs {
     int64_t               v_flow_wc;      /* the video flowing since (wall; a 1 s pause restarts it) */
     int                   pmt_seen;       /* the PMT below was recorded (0 after an open / reopen: record silently) */
     int64_t               pmt_reacq_wc;   /* T-621 (2): the followed program went away at this wall time; until the
-                                           * next PMT is recorded (at most 2 s) no new declared binding is made */
+                                           * next PMT is recorded no new declared binding is made (2 s, at most 4 s
+                                           * while a program listing the video waits for its check) */
     int                   pmt_prog;       /* the program carrying our video at open (its id) */
     int                   pmt_ver;        /* the program's PMT version last seen */
     int                   pmt_n;          /* ... its streams: count and PIDs */
