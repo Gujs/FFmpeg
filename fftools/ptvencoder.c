@@ -5180,12 +5180,16 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
             nocc++;
         }
     for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
-        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=") &&
-            !strncmp(argv[i + 1] + strspn(argv[i + 1], "0123456789") +
-                     (argv[i + 1][strspn(argv[i + 1], "0123456789")] == ':'), "a:", 2)) {
-                                                     /* an audio rule's option (not a metadata selector / title text) */
-            av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
-            return AVERROR(EINVAL);
+        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=")) {
+            PtvBindRule r;
+            const char *m = argv[i + 1] + strspn(argv[i + 1], "0123456789");
+            if (*m == ':') m++;
+            /* T-621 (1): only an audio RULE carries decl= (a metadata selector a:m:title:… is the user's text); a rule
+             * the parser refuses for its decl= (a:main,decl=1) gets this message too */
+            if (ptv_bind_parse(m, &r) != 0) {
+                av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
+                return AVERROR(EINVAL);
+            }
         }
     if (!list)
         return 0;
