@@ -5,6 +5,47 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre11 — 2.3.0-pre10 + a reopen that finds the streams in another order (T-620) + declared-audio fixes
+
+**T-620: a reopen finds the source's streams by PID.** Single input. A stream born after the open (a PMT update: a new
+audio, a declared language that appeared later) sits at the END of lavf's stream list; the fresh probe of a reopen orders
+the streams by the PMT. When the new PID sorted before an existing data PID (SCTE-35), the index-by-index check read the
+same source as RESHAPED: exit 4, the wrapper's re-probe, 25-40 s dark. Now:
+- The layout at open is matched by PID first (the same type, language, video codec and time base; an audio taken over
+  by T-484 on the PID it really rides, then on its own), then what is left by type in order (a renumber, as before).
+- The same layout at the same indices (also renumbered in place, a missing tail, streams added at the end) is judged
+  exactly as before.
+- Otherwise only the streams the output reads count: each found with its language (a declared track's audio: assigned
+  again by language), video codec and time base, a copied stream with its codec; a declared copy or declared audio not
+  found waits for its source; another one missing = incomplete (10 s retry, then RESHAPED; at once when an unexplained
+  new stream is there); a renumber together with new streams stays RESHAPED.
+- Accepted: every per-stream state moves with its stream (label ledgers, AAC labels, the video / audio / copy bindings
+  and their queued packets, the program timeline) — lip sync after the return as after any outage. A new audio stream
+  inside the kept range joins the program clock and stays a T-484 take-over candidate (also across later reopens).
+- Log: `[PTV-SRC] in0 came back with its streams in another order (N mapped streams on a new index[, renumbered][,
+  declared tracks waiting for their source]) — matched by PID, resumed in-process`; a declared track whose source is
+  gone: `[PTV-DECL] in0 a:J xxx: its source not found after the reopen — assigned again by language (silent on its PID
+  until it appears)`.
+- `PTV_NO_REOPEN_PIDMATCH=1` = the index check only (as pre10).
+- Also on the unchanged layout: a copied stream that came back with another codec is RESHAPED (was: carried on, its
+  packets on an output set up for the old codec).
+
+**T-624: `[PTV-RATE]` WARNING when the source rate is no standard rate.** Without `-r` the house rate is the source's
+lavf average frame rate; on an irregular source it can be off (AlrightTV: 25p with an extra picture 20 ms after a regular
+one every ~2 s read 29 fps since 2026-12-13 — the output ran at 29.3 fps). The start now warns: `the source rate X fps is
+no standard rate (r_frame_rate N/D): the start-up estimate may be off on an irregular source — set the channel's rate
+(-r <rate>, SV_FPS)`. Behaviour unchanged; the channel's fix is its configured rate.
+
+**Declared audio fixes (T-621, T-626).**
+- `decl=` refusal: only a map ptv_bind_parse reads as a rule is refused — an audio metadata selector such as
+  `-map 0:a:m:title:main,decl=1` is no longer mistaken for one.
+- While the followed program is re-acquired (its PMT gone, e.g. a service-ID change, up to 4 s) no declared track takes a
+  new stream or moves to another one; a fill that stops being one is still released.
+- A fill whose own PID gets the declared language is promoted before anything else is decided (one pass, no detour).
+- Membership: a declared track takes only a stream of the program it follows — the PMT list once seen, before that the
+  open's first program listing the video (also at start: T-626, a PID in no PMT filled a declared track for up to 1 s).
+- SCTE-35 adoption (a declared SCTE-35 PID taking its stream) is published under the copy lock.
+
 ## 2.3.0-pre10 — 2.3.0-pre9 + the declared audio layout (T-543, T-559 audio part)
 
 **New: `-audio_langs xxx[,yyy…]` (wrapper `SV_AUDIO_LANGS`).** Single input, transcoded audio. The output's audio is the
