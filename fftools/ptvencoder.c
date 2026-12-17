@@ -7463,23 +7463,33 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
 
 /* T-626 (Codex 5th check M1): the input-0 video the run will decode, as resolve_plan + transcode pick it — the first
  * -map that matches a video stream of input 0 (any option order), else the best stream with a decoder */
-static int decl_video_index(AVFormatContext *f, const OptionGroup *outg)
+static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
 {
     const AVCodec *vd = NULL;
-    int o, si, optional, fidx;
+    int o, si, optional, fidx, vi = 0;
     for (o = 0; o < outg->nb_opts; o++) {
         char buf[128];
         PtvBindRule r;
-        const char *spec, *mv = outg->opts[o].val;
-        if (strcmp(outg->opts[o].key, "map") || mv[0] == '[')
+        const char *spec, *mv = outg->opts[o].val, *c;
+        if (strcmp(outg->opts[o].key, "map"))
             continue;
+        if (mv[0] == '[') {               /* a filter label is video output vi, as in resolve_plan */
+            vi++;
+            continue;
+        }
         spec = map_spec(mv, buf, sizeof buf, &optional, &fidx);
-        if (fidx != 0 || ptv_bind_parse(spec, &r) != 0)
+        /* audio / subtitle / data selectors (incl. ptvencoder's own d:scte35, which lavf calls invalid) pick no video */
+        if (strchr("asdt", spec[0]) && (!spec[1] || spec[1] == ':'))
+            continue;
+        if (ptv_bind_parse(spec, &r) != 0)
             continue;
         for (si = 0; si < (int)f->nb_streams; si++)
             if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-                avformat_match_stream_specifier(f, f->streams[si], spec) > 0)
-                return si;
+                avformat_match_stream_specifier(f, f->streams[si], spec) > 0) {
+                c = og_spec(outg, "c", 'v', vi++);
+                if (fidx == 0 && !(c && !strcmp(c, "copy")))   /* a copied video is not the decoded one (6th check) */
+                    return si;
+            }
     }
     return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0);
 }
