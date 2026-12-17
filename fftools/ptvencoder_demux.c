@@ -1251,12 +1251,14 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
     for (j = 0; j < nb; j++)
         inv[j] = -1;
     for (i = 0; i < old_nb; i++)
+        for (int pass2 = 0; pass2 < 2 && perm[i] < 0; pass2++)
         for (j = 0; j < nb; j++) {
-            if (nf->streams[j]->id != old[i].id)
+            int want = pass2 ? old[i].alias : old[i].id;   /* T-620 (Fable L-b): a take-over's own PID second */
+            if (want < 0 || nf->streams[j]->id != want)
                 continue;
             reopen_shape_fill(&now, nf->streams[j]);
             if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, old[i].lang) && !av_cmp_q(now.tb, old[i].tb) &&
-                (now.type == AVMEDIA_TYPE_AUDIO || now.codec_id == old[i].codec_id)) {
+                (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
                 perm[i] = j;
                 inv[j]  = i;
             }
@@ -1322,10 +1324,10 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
         reopen_shape_fill(&now, nf->streams[p]);
         /* Codex review (T-620) H1: a copied stream keeps its codec (its output's parameters and silence are that codec's);
          * M3: a declared channel's audio stays inside the language selection's 64 indices */
-        if ((strcmp(now.lang, old[i].lang) && !(dcl && now.type == AVMEDIA_TYPE_AUDIO)) ||
+        if ((strcmp(now.lang, old[i].lang) && !(dcl && reopen_decl_track(d, i))) ||   /* Fable L-d */
             (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb) ||
             (reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) ||
-            (dcl && now.type == AVMEDIA_TYPE_AUDIO && p >= 64))
+            (dcl && reopen_decl_track(d, i) && p >= 64))
             return PTV_REOPEN_RESHAPED;
         if (now.type == AVMEDIA_TYPE_VIDEO && now.w && old[i].w && (now.w != old[i].w || now.h != old[i].h))
             *resized = 1;
@@ -1462,6 +1464,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     unsigned i, nb, extra = 0;
     int renum = 0, resized = 0, dcl = d->single && decl_any(d), *pm_inv = NULL, *pm = NULL;
     uint64_t rn_keep = d->reopen_new;          /* T-620 re-check M2: take-over candidates survive a reopen */
+    uint64_t rn_seed = 0;                      /* Fable L-a: paired new PIDs join the program clock */
     if (!(nf = avformat_alloc_context()))
         return AVERROR(ENOMEM);
     if (d->single)
@@ -1512,12 +1515,18 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
                     sh[k2].id   = -1;
                     sh[k2].type = (uint8_t)AVMEDIA_TYPE_NB;   /* matches no stream */
                 }
-            sh[i].id = old[i].alias;
+            sh[i].alias = old[i].id;          /* tried second (the source moved back during the outage) */
+            sh[i].id    = old[i].alias;
         }
         renum = reopen_match(nf, nb, old_nb, sh, perm, inv);
         for (i = 0; i < old_nb && ident; i++)
             ident = perm[i] == (int)i || (perm[i] < 0 && i >= nb);   /* (0 already with an active take-over) */
         if (!ident) {
+            uint64_t rn_pair = 0;                 /* Fable L-a: an unconsumed audio paired with ANOTHER PID = a new stream */
+            for (i = 0; i < old_nb; i++)
+                if (perm[i] >= 0 && perm[i] < 64 && old[i].type == AVMEDIA_TYPE_AUDIO && !reopen_consumed(d, i) &&
+                    nf->streams[perm[i]]->id != sh[i].id)
+                    rn_pair |= 1ULL << perm[i];
             r = reopen_by_pid(d, nf, nb, old_nb, sh, perm, inv, &renum, dcl, &resized, &moved, &waits);
             av_free(sh);
             if (r < 0) {
@@ -1526,11 +1535,12 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
             }
             d->short_wc = 0;
             for (i = 0; i < nb; i++)
-                extra += inv[i] < 0;
+                extra += inv[i] < 0 && nf->streams[i]->codecpar->codec_id != AV_CODEC_ID_EPG;   /* Fable L-f */
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with its streams in another order (%d mapped stream%s on a "
                    "new index%s%s) — matched by PID, resumed in-process\n", moved, moved == 1 ? "" : "s",
                    renum ? ", renumbered" : "", waits ? ", declared tracks waiting for their source" : "");
-            rn_keep = 0;
+            rn_keep = rn_pair;
+            rn_seed = rn_pair;
             for (i = 0; i < old_nb && i < 64; i++)
                 if ((d->reopen_new >> i & 1) && perm[i] >= 0 && perm[i] < 64)
                     rn_keep |= 1ULL << perm[i];
@@ -1661,6 +1671,9 @@ accepted:
     memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
     d->a_seeded = 0;
     d->reopen_new = rn_keep;
+    for (i = 0; i < 64 && rn_seed; i++)
+        if (rn_seed >> i & 1)
+            audio_seed(d, i);
     if (pm) {                                  /* T-620: a new stream inside the kept range enters it like a grown one */
         for (i = 0; i < (unsigned)d->nb_streams_open && i < nb; i++)
             if (pm_inv[i] < 0) {
@@ -2774,8 +2787,12 @@ void *demux_thread(void *arg)
                 for (oi = 0; oi < old_nb; oi++)
                     reopen_shape_fill(&old_shape[oi], d->ifmt->streams[oi]);
                 for (oi = 0; oi < old_nb && oi < PTV_AMOVE_MAX; oi++)   /* T-620 (Fable): the take-over stream is late-born */
-                    if (d->amove_from[oi] > 0 && (unsigned)d->amove_from[oi] - 1 < d->ifmt->nb_streams)
-                        old_shape[oi].alias = d->ifmt->streams[d->amove_from[oi] - 1]->id;
+                    if (d->amove_from[oi] > 0 && (unsigned)d->amove_from[oi] - 1 < d->ifmt->nb_streams) {
+                        const AVStream *ps2 = d->ifmt->streams[d->amove_from[oi] - 1];
+                        const AVDictionaryEntry *pl = av_dict_get(ps2->metadata, "language", NULL, 0);
+                        old_shape[oi].alias = ps2->id;
+                        snprintf(old_shape[oi].lang, sizeof old_shape[oi].lang, "%s", pl ? pl->value : "");   /* Fable L-c */
+                    }
                 if (d->single) {
                     int64_t vr = atomic_load_explicit(&g_src_vread_wc, memory_order_relaxed);
                     av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 LOST: %s (no video for %.1f s, %d flushed "
