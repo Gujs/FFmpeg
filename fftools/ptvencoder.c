@@ -7442,6 +7442,8 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
     for (pass = 0; pass < 2; pass++)
         for (si = 0; si < (int)f->nb_streams && si < 64; si++) {
             int und;
+            if (!(members >> si & 1))      /* T-626 (5th check M2): another programme counts for nothing, not even as */
+                continue;                  /* 'a declared language is there' */
             if (!ptv_decl_lang_of(f, fidx, si, nl))       /* the language as the selection reads it (override) */
                 continue;
             und = !strcmp(nl, "und");
@@ -7450,13 +7452,36 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
                 exact = 1;
                 continue;
             }
-            if ((*claimed >> si & 1) || !(members >> si & 1) || (pass == 0 ? !und : (exact || und)))
-                continue;                  /* T-626: never a stream outside the video's programme */
+            if ((*claimed >> si & 1) || (pass == 0 ? !und : (exact || und)))
+                continue;
             *claimed |= 1ULL << si;
             *mis = pass;
             return si;
         }
     return -1;
+}
+
+/* T-626 (Codex 5th check M1): the input-0 video the run will decode, as resolve_plan + transcode pick it — the first
+ * -map that matches a video stream of input 0 (any option order), else the best stream with a decoder */
+static int decl_video_index(AVFormatContext *f, const OptionGroup *outg)
+{
+    const AVCodec *vd = NULL;
+    int o, si, optional, fidx;
+    for (o = 0; o < outg->nb_opts; o++) {
+        char buf[128];
+        PtvBindRule r;
+        const char *spec, *mv = outg->opts[o].val;
+        if (strcmp(outg->opts[o].key, "map") || mv[0] == '[')
+            continue;
+        spec = map_spec(mv, buf, sizeof buf, &optional, &fidx);
+        if (fidx != 0 || ptv_bind_parse(spec, &r) != 0)
+            continue;
+        for (si = 0; si < (int)f->nb_streams; si++)
+            if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                avformat_match_stream_specifier(f, f->streams[si], spec) > 0)
+                return si;
+    }
+    return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0);
 }
 
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)
@@ -7556,7 +7581,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                            mv, fidx, tcnt[1]);
             } else if (br->decl) {   /* 2.3 T-543: never a stream another declared track already took; T-626: only the
                                       * video's programme (0 = 'all' to the selector: no call) */
-                decl_members = ptv_prog_mask(kfmt, av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0));
+                decl_members = ptv_prog_mask(kfmt, decl_video_index(kfmt, outg));
                 np = ~decl_claimed & decl_members ?
                      ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed & decl_members, NULL, 0, pk,
                                        FF_ARRAY_ELEMS(pk), verbose) : 0;
