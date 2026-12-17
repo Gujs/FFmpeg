@@ -16,17 +16,24 @@ same source as RESHAPED: exit 4, the wrapper's re-probe, 25-40 s dark. Now:
 - The same layout at the same indices (also renumbered in place, a missing tail, streams added at the end) is judged
   exactly as before.
 - Otherwise only the streams the output reads count: each found with its language (a declared track's audio: assigned
-  again by language), video codec and time base, a copied stream with its codec; a declared copy or declared audio not
+  again by language), video codec and time base, an audio with its role (description, commentary, impaired: English main
+  never continues as English audio description), a copied stream with its codec; a declared copy or declared audio not
   found waits for its source; another one missing = incomplete (10 s retry, then RESHAPED; at once when an unexplained
   new stream is there); a renumber together with new streams stays RESHAPED.
 - Accepted: every per-stream state moves with its stream (label ledgers, AAC labels, the video / audio / copy bindings
   and their queued packets, the program timeline) — lip sync after the return as after any outage. A new audio stream
-  inside the kept range joins the program clock and stays a T-484 take-over candidate (also across later reopens).
+  inside the kept range joins the program clock and stays a T-484 take-over candidate (also across later reopens); its
+  timeline starts fresh (nothing of the stream that had its index). An audio taken over (T-484) is matched on each of its
+  two PIDs with that PID's own language (the original returning restores it).
 - Log: `[PTV-SRC] in0 came back with its streams in another order (N mapped streams on a new index[, renumbered][,
-  declared tracks waiting for their source]) — matched by PID, resumed in-process`; a declared track whose source is
-  gone: `[PTV-DECL] in0 a:J xxx: its source not found after the reopen — assigned again by language (silent on its PID
-  until it appears)`.
+  declared tracks waiting for their source]) — matched by PID, resumed in-process` (nothing moved, an audio take-over
+  kept: `came back matched by PID (the mapped streams at their indices…) — resumed in-process`; "waiting" = declared copies);
+  a declared audio track is assigned again by language and its outcome logged once, after the assignment
+  (`[PTV-DECL] … after the reopen: pid 0x…` or `… not in the source after the reopen — silent on its PID until it
+  appears`); a copied stream back with another codec: `[PTV-SRC] in0 copied pid 0xA came back as pid 0xB <codec> (was
+  <codec>)`, then RESHAPED.
 - `PTV_NO_REOPEN_PIDMATCH=1` = the index check only (as pre10).
+- T-484 take-over (also for a late-born stream): the new PID must carry the same role as the silent one.
 - Also on the unchanged layout: a copied stream that came back with another codec is RESHAPED (was: carried on, its
   packets on an output set up for the old codec).
 
@@ -45,6 +52,9 @@ no standard rate (r_frame_rate N/D): the start-up estimate may be off on an irre
 - Membership: a declared track takes only a stream of the program it follows — the PMT list once seen, before that the
   open's first program listing the video (also at start: T-626, a PID in no PMT filled a declared track for up to 1 s).
 - SCTE-35 adoption (a declared SCTE-35 PID taking its stream) is published under the copy lock.
+- Note (membership at start): a source listing one video PID in two programs (prog 1 = video + eng, prog 2 = the same
+  video + spa) binds declared tracks only from the first program listing the video — at start and after a reopen as
+  already at run time (pre10 bound spa at start from the other program and lost it at the first PMT check).
 
 ## 2.3.0-pre10 — 2.3.0-pre9 + the declared audio layout (T-543, T-559 audio part)
 

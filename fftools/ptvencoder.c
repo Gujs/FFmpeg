@@ -5527,11 +5527,16 @@ static int pid_plan_apply(const PidPlan *p, PidEnt *ent, int n, Rung *rung, int 
 static const AVRational std_rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 30, 1 },
                                         { 50, 1 }, { 60000, 1001 }, { 60, 1 } };
 
-/* T-624: 1 when r is within tol (relative) of a standard broadcast rate */
+/* T-624: 1 when r is within tol (relative) of a standard broadcast rate; the warning also knows the other real rates
+ * (Fable candidate review L6: 12.5 / 15 / 48 / 100 / 120 fps sources are no reason to warn; not snapped to) */
+static const AVRational warn_ok_rates[] = { { 25, 2 }, { 15, 1 }, { 48, 1 }, { 100, 1 }, { 120000, 1001 }, { 120, 1 } };
 static int is_std_rate(AVRational r, double tol)
 {
     for (int i = 0; i < FF_ARRAY_ELEMS(std_rates); i++)
         if (fabs(av_q2d(r) / av_q2d(std_rates[i]) - 1.0) <= tol + 1e-9)   /* within: inclusive (Codex L2) */
+            return 1;
+    for (int i = 0; i < FF_ARRAY_ELEMS(warn_ok_rates); i++)
+        if (fabs(av_q2d(r) / av_q2d(warn_ok_rates[i]) - 1.0) <= tol + 1e-9)
             return 1;
     return 0;
 }
