@@ -7479,7 +7479,7 @@ static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
         }
         spec = map_spec(mv, buf, sizeof buf, &optional, &fidx);
         /* audio / subtitle / data selectors (incl. ptvencoder's own d:scte35, which lavf calls invalid) pick no video */
-        if (strchr("asdt", spec[0]) && (!spec[1] || spec[1] == ':'))
+        if (spec[0] && strchr("asdt", spec[0]) && (!spec[1] || spec[1] == ':'))
             continue;
         if (ptv_bind_parse(spec, &r) != 0)
             continue;
