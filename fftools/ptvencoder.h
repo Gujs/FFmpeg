@@ -1601,6 +1601,7 @@ typedef struct DemuxArgs {
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
                                            * yet (their wrap_wall_last is the video's: not evidence of arrival) */
+    uint64_t              reopen_new;     /* 2.3 T-620: audio streams a reopen found NEW inside the kept range (T-484 candidates) */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
     int64_t               a_bind_wc[64];   /* 2.3 T-543 review: when track j was bound to its stream at run time (wall) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */

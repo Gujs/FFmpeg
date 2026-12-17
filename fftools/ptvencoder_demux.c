@@ -1100,6 +1100,7 @@ typedef struct ReopenShape {
     int        id, codec_id, w, h;
     char       lang[8];
     AVRational tb;                 /* 2.3 T-620: a stream matched to another index keeps its labels' time base */
+    int        alias;              /* 2.3 T-620: a T-484 take-over: the PID its packets really come from (-1 = none) */
 } ReopenShape;
 
 #define PTV_REOPEN_RESHAPED AVERROR(EPROTO)   /* single input: the source came back different */
@@ -1114,6 +1115,7 @@ static void reopen_shape_fill(ReopenShape *sh, const AVStream *st)
     sh->h        = st->codecpar->height;
     snprintf(sh->lang, sizeof sh->lang, "%s", lg ? lg->value : "");
     sh->tb       = st->time_base;
+    sh->alias    = -1;
 }
 
 /* 2.0.0-pre5: AVIOInterruptCB for the single input. A source that keeps sending PSI / nulls but no
@@ -1187,6 +1189,7 @@ static int decl_any(const DemuxArgs *d);
 static void decl_reconcile(DemuxArgs *d);
 static int decl_member(const DemuxArgs *d, int si);
 static void open_seed(DemuxArgs *d, int k);
+static void audio_seed(DemuxArgs *d, int si);
 
 /* 2.3 T-620: open-layout stream i feeds the output (the video, a transcoded audio, a copy) */
 static int reopen_consumed(const DemuxArgs *d, int i)
@@ -1199,6 +1202,17 @@ static int reopen_consumed(const DemuxArgs *d, int i)
             return 1;
     for (j = 0; j < d->n_pass; j++)
         if (d->pass[j].in_index == i)
+            return 1;
+    return 0;
+}
+
+/* Fable L5: stream i feeds a declared audio track (only those are re-assigned by language) */
+static int reopen_decl_track(const DemuxArgs *d, int i)
+{
+    char w[4];
+    int j;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == i && decl_lang(d, j, w))
             return 1;
     return 0;
 }
@@ -1281,8 +1295,11 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
     Save *sv;
     unsigned i, j;
     int missing = 0, unexpl = 0, top = -1, cap = d->nb_streams_cap, pi, k, vold = d->vstream, ok, r;
-    for (j = 0; j < nb; j++)
-        unexpl += inv[j] < 0;
+    for (j = 0; j < nb; j++)                     /* Fable L1: lavf's synthetic EPG stream is no stream of the source */
+        unexpl += inv[j] < 0 && nf->streams[j]->codecpar->codec_id != AV_CODEC_ID_EPG;
+    renum = 0;                                   /* Fable L2: only a consumed stream on another PID is a renumber here */
+    for (i = 0; i < old_nb; i++)
+        renum += perm[i] >= 0 && reopen_consumed(d, i) && nf->streams[perm[i]]->id != old[i].id;
     *moved = *waits = 0;
     for (i = 0; i < old_nb; i++) {
         ReopenShape now;
@@ -1293,7 +1310,7 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
             continue;
         }
         if (p < 0) {
-            if (reopen_pass_declared(d, i) || (dcl && old[i].type == AVMEDIA_TYPE_AUDIO))
+            if (reopen_pass_declared(d, i) || (dcl && reopen_decl_track(d, i)))
                 (*waits)++;
             else
                 missing++;
@@ -1389,12 +1406,19 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
         }
     }
     av_free(sv);
-    d->vstream = perm[vold];
+    d->vstream = vold >= 0 && vold < (int)old_nb ? perm[vold] : -1;   /* matched (a missing video returned above) */
     if (d->in)
         d->in->vstream = d->vstream;
     for (j = 0; j < (unsigned)d->n_audio; j++)
-        if (d->astream[j] >= 0)
+        if (d->astream[j] >= 0) {
             d->astream[j] = d->astream[j] < (int)old_nb ? perm[d->astream[j]] : -1;   /* -1: re-assigned by language */
+            if (d->astream[j] < 0) {                 /* Fable L4: decl_reconcile sees it unbound already */
+                char w[4];
+                if (decl_lang(d, j, w))
+                    av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in0 a:%u %s: its source not found after the reopen — "
+                           "assigned again by language (silent on its PID until it appears)\n", j, w);
+            }
+        }
     pthread_mutex_lock(&d->pass_lock);
     for (pi = 0; pi < d->n_pass; pi++) {
         PassStream *ps = &d->pass[pi];
@@ -1476,13 +1500,16 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
             goto bad;
         }
         memcpy(sh, old, old_nb * sizeof(*sh));
-        for (i = 0; i < old_nb && i < PTV_AMOVE_MAX; i++) {
-            unsigned ni = d->amove_from[i] > 0 ? (unsigned)d->amove_from[i] - 1 : old_nb;
-            if (ni < old_nb && ni != i) {
-                sh[i].id     = old[ni].id;
-                sh[ni].id    = -1;
-                sh[ni].type  = (uint8_t)AVMEDIA_TYPE_NB;   /* matches no stream */
-            }
+        for (i = 0; i < old_nb; i++) {
+            unsigned k2;
+            if (old[i].alias < 0)
+                continue;
+            for (k2 = 0; k2 < old_nb; k2++)
+                if (k2 != i && old[k2].id == old[i].alias) {
+                    sh[k2].id   = -1;
+                    sh[k2].type = (uint8_t)AVMEDIA_TYPE_NB;   /* matches no stream */
+                }
+            sh[i].id = old[i].alias;
         }
         renum = reopen_match(nf, nb, old_nb, sh, perm, inv);
         for (i = 0; i < old_nb && ident; i++)
@@ -1615,10 +1642,19 @@ accepted:
     memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
     memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
     d->a_seeded = 0;
+    d->reopen_new = 0;
     if (pm) {                                  /* T-620: a new stream inside the kept range enters it like a grown one */
         for (i = 0; i < (unsigned)d->nb_streams_open && i < nb; i++)
-            if (pm_inv[i] < 0)
+            if (pm_inv[i] < 0) {
+                /* Fable M1: a new audio joins the program clock now (a later re-bind or take-over to it keeps the
+                 * accumulated offset) and stays a T-484 take-over candidate like a late-born stream */
+                if (nf->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                    audio_seed(d, i);
+                    if (i < 64)
+                        d->reopen_new |= 1ULL << i;
+                }
                 open_seed(d, i);
+            }
         av_freep(&pm);
     }
     if (dcl)
@@ -2114,6 +2150,43 @@ static void audio_seed(DemuxArgs *d, int si)
     d->wrap_wall_last[si] = d->wrap_wall_last[vs];
     if (si < 64)
         d->a_seeded |= 1ULL << si;
+}
+
+/* 2.2.1 T-484 (moved out of the read loop for T-620): audio stream si_new (late-born, or new inside the range a reopen kept)
+ * delivering while a bound audio of the same codec is silent = the move */
+static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
+{
+    int ni = si_new, oi, best = -1;
+    int64_t now = av_gettime_relative();
+    const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
+    if (!d->amove_seen[ni])
+        d->amove_seen[ni] = now;
+    /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
+     * after the bound one's last packet, the bound one feeds an output track, the language is the same when
+     * both carry one; the FIRST such stream (two same-language tracks of one codec keep their order) */
+    if (now - d->amove_seen[ni] >= 1000000 && d->v_last_wc && now - d->v_last_wc < 1000000) {
+        for (oi = 0; oi < (int)d->nb_streams_open && oi < PTV_AMOVE_MAX && best < 0; oi++) {
+            const AVStream *os = d->ifmt->streams[oi];
+            const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
+            int mapped = 0, j;
+            for (j = 0; j < d->n_audio; j++)
+                mapped |= d->astream[j] == oi;
+            if (!mapped || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+                os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
+                !d->wrap_wall_last || !d->wrap_wall_last[oi] || now - d->wrap_wall_last[oi] < 2000000 ||
+                d->amove_seen[ni] < d->wrap_wall_last[oi] ||
+                (nl && ol && strcmp(nl->value, ol->value)))
+                continue;
+            best = oi;
+        }
+        if (best >= 0) {
+            d->amove_to[ni]     = best + 1;
+            d->amove_from[best] = ni + 1;
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio moved to pid 0x%x (pid 0x%x silent %.1f s) — "
+                   "taken over in-process on the same track\n", d->url, ls->id, d->ifmt->streams[best]->id,
+                   (now - d->wrap_wall_last[best]) / 1e6);
+        }
+    }
 }
 
 /* 2.3 T-543: late-born audio stream si may still be adopted by a waiting declared track — its language is not known yet
@@ -2680,6 +2753,9 @@ void *demux_thread(void *arg)
                 }
                 for (oi = 0; oi < old_nb; oi++)
                     reopen_shape_fill(&old_shape[oi], d->ifmt->streams[oi]);
+                for (oi = 0; oi < old_nb && oi < PTV_AMOVE_MAX; oi++)   /* T-620 (Fable): the take-over stream is late-born */
+                    if (d->amove_from[oi] > 0 && (unsigned)d->amove_from[oi] - 1 < d->ifmt->nb_streams)
+                        old_shape[oi].alias = d->ifmt->streams[d->amove_from[oi] - 1]->id;
                 if (d->single) {
                     int64_t vr = atomic_load_explicit(&g_src_vread_wc, memory_order_relaxed);
                     av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 LOST: %s (no video for %.1f s, %d flushed "
@@ -2843,39 +2919,8 @@ void *demux_thread(void *arg)
             /* 2.3 T-543 (review): not on a declared channel — its tracks follow their LANGUAGE (an orphaned track's language
              * on a new PID is adopted, an und stream fills), never a PID routed under another stream's identity */
             if (!adopt && d->reopen && ls->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
-                pkt->stream_index < PTV_AMOVE_MAX && !decl_any(d)) {
-                int ni = pkt->stream_index, oi, best = -1;
-                int64_t now = av_gettime_relative();
-                const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
-                if (!d->amove_seen[ni])
-                    d->amove_seen[ni] = now;
-                /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
-                 * after the bound one's last packet, the bound one feeds an output track, the language is the same when
-                 * both carry one; the FIRST such stream (two same-language tracks of one codec keep their order) */
-                if (now - d->amove_seen[ni] >= 1000000 && d->v_last_wc && now - d->v_last_wc < 1000000) {
-                    for (oi = 0; oi < (int)d->nb_streams_open && oi < PTV_AMOVE_MAX && best < 0; oi++) {
-                        const AVStream *os = d->ifmt->streams[oi];
-                        const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
-                        int mapped = 0, j;
-                        for (j = 0; j < d->n_audio; j++)
-                            mapped |= d->astream[j] == oi;
-                        if (!mapped || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
-                            os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
-                            !d->wrap_wall_last || !d->wrap_wall_last[oi] || now - d->wrap_wall_last[oi] < 2000000 ||
-                            d->amove_seen[ni] < d->wrap_wall_last[oi] ||
-                            (nl && ol && strcmp(nl->value, ol->value)))
-                            continue;
-                        best = oi;
-                    }
-                    if (best >= 0) {
-                        d->amove_to[ni]     = best + 1;
-                        d->amove_from[best] = ni + 1;
-                        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio moved to pid 0x%x (pid 0x%x silent %.1f s) — "
-                               "taken over in-process on the same track\n", d->url, ls->id, d->ifmt->streams[best]->id,
-                               (now - d->wrap_wall_last[best]) / 1e6);
-                    }
-                }
-            }
+                pkt->stream_index < PTV_AMOVE_MAX && !decl_any(d))
+                audio_move_check(d, pkt->stream_index, ls);
             if (adopt)                               /* the stream is followed from here on, like one present at the open */
                 open_grow(d, pkt->stream_index);
         }
@@ -2903,6 +2948,10 @@ void *demux_thread(void *arg)
             av_packet_unref(pkt);
             continue;
         }
+        /* 2.3 T-620 (Fable M1): an audio a reopen found new inside the kept range is still a T-484 take-over candidate */
+        if (pkt->stream_index < 64 && (d->reopen_new >> pkt->stream_index & 1) && d->reopen && !decl_any(d) &&
+            !d->amove_to[pkt->stream_index])
+            audio_move_check(d, pkt->stream_index, d->ifmt->streams[pkt->stream_index]);
         /* 2.3 T-543: an audio stream inside the open count that feeds no track (born late but behind a higher index adopted
          * first, or present from the open) — still adoptable while a declared track waits for its language */
         if (d->decl_pending && d->ifmt->streams[pkt->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
