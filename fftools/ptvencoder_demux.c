@@ -1827,9 +1827,10 @@ static int decl_waits(const DemuxArgs *d, int si)
 static int decl_reacquiring(const DemuxArgs *d)
 {
     unsigned i, k;
+    int64_t age;
     if (!d->pmt_reacq_wc)
         return 0;
-    int64_t age = av_gettime_relative() - d->pmt_reacq_wc;
+    age = av_gettime_relative() - d->pmt_reacq_wc;
     if (age < 2000000)
         return 1;
     if (age >= 4000000)
@@ -1841,6 +1842,31 @@ static int decl_reacquiring(const DemuxArgs *d)
             if ((int)d->ifmt->programs[i]->stream_index[k] == d->vstream)
                 return 1;
     return 0;
+}
+
+/* T-621 / T-626 (Codex 3rd check M1): stream si belongs to the programme — in the recorded PMT; before one is recorded (the
+ * start, a service-ID change) in the program lavf lists the video in; no such program = nothing to judge against */
+static int decl_member(const DemuxArgs *d, int si)
+{
+    unsigned i, k;
+    int b, vprog = 0, in;
+    if (d->pmt_seen) {
+        for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
+        return b < d->pmt_n;
+    }
+    for (i = 0; i < d->ifmt->nb_programs; i++) {
+        const AVProgram *p = d->ifmt->programs[i];
+        int has_v = 0;
+        in = 0;
+        for (k = 0; k < p->nb_stream_indexes; k++) {
+            has_v |= (int)p->stream_index[k] == d->vstream;
+            in    |= (int)p->stream_index[k] == si;
+        }
+        if (has_v && in)
+            return 1;
+        vprog |= has_v;
+    }
+    return !vprog;
 }
 
 /* 2.3 T-543: a late-born audio stream si in the language of a declared track that has no source yet → that track's
@@ -1856,12 +1882,8 @@ static int decl_adopt(DemuxArgs *d, int si)
     for (k = 0; k < d->n_audio; k++)
         if (d->astream[k] == si)
             return 0;                                /* already feeds a track: one source, one track */
-    if (d->pmt_seen) {   /* review: a PID the PMT dropped (its PES still coming) is not the language's source */
-        int b;
-        for (b = 0; b < d->pmt_n && d->pmt_pid[b] != ls->id; b++) ;
-        if (b == d->pmt_n)
-            return 0;
-    }
+    if (!decl_member(d, si))   /* review: a PID the PMT dropped (its PES still coming) is not the language's source */
+        return 0;
     for (j = 0; j < d->n_audio; j++) {
         int dk = decl_lang(d, j, want), was = d->astream[j];
         char *dp;
@@ -1926,8 +1948,7 @@ static int decl_fill_und(DemuxArgs *d, int j, int skip, const char *want, const 
             !strcmp(nl, "und") == !!pass || decl_is_declared(d, nl))
             continue;
         for (k = 0; k < d->n_audio && d->astream[k] != si; k++) ;
-        for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
-        if (k < d->n_audio || (d->pmt_seen && b == d->pmt_n))
+        if (k < d->n_audio || !decl_member(d, si))
             continue;
         open_grow(d, si);
         if (audio_bind_send(d, d->ifmt, j, si) < 0)
@@ -2011,11 +2032,7 @@ static void decl_watch(DemuxArgs *d, int64_t now)
             continue;                    /* a labelled fill in an undeclared language: H2 below */
         /* Codex review (pre11) M1: no hand-over to the other track while the program is re-acquired, nor of a PID the
          * followed program does not list — the displaced fill is released all the same (re-check M2) */
-        nomove = decl_reacquiring(d);
-        if (!nomove && d->pmt_seen) {
-            for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[sj]->id; b++) ;
-            nomove = b == d->pmt_n;
-        }
+        nomove = decl_reacquiring(d) || !decl_member(d, sj);
         snprintf(why, sizeof why, "pid 0x%x (its fill) now carries %s", d->ifmt->streams[sj]->id, nl);
         for (k = 0; !nomove && k < d->n_audio; k++) {
             int dkk = decl_lang(d, k, wk);
@@ -2072,8 +2089,7 @@ static void decl_watch(DemuxArgs *d, int64_t now)
                        d->wrap_wall_last && !(d->a_seeded >> si & 1) ? d->wrap_wall_last[si] : 0;
         if (!decl_eligible(d, si, nl) || !strcmp(nl, "und") || decl_is_declared(d, nl))
             continue;
-        for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
-        if (d->pmt_seen && b == d->pmt_n)
+        if (!decl_member(d, si))
             continue;
         if (!(last && now - last < 1000000))
             continue;
