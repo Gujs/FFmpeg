@@ -1183,6 +1183,7 @@ int ptv_src_interrupt(void *opaque)
 static int decl_lang(const DemuxArgs *d, int j, char *lang);   /* 2.3 T-543, defined below */
 static int decl_any(const DemuxArgs *d);
 static void decl_reconcile(DemuxArgs *d);
+static int decl_member(const DemuxArgs *d, int si);
 
 static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *old)
 {
@@ -1728,7 +1729,7 @@ static void decl_reconcile(DemuxArgs *d)
         if (!(dk[j] = decl_lang(d, j, want[j])) || ptv_bind_parse(d->abind[j], &r) <= 0)
             continue;
         for (si = 0; si < lim; si++)
-            if (!(claimed >> si & 1))
+            if (!(claimed >> si & 1) && decl_member(d, si))   /* T-626: programme members only */
                 avail |= 1ULL << si;
         /* the start's selection (language override, codec ranking, default flag), on what is there now */
         if (avail && ptv_bind_audio_in(f, slot, &r, 0, avail, NULL, 0, &pk, 1, 0) == 1 && pk.stream >= 0 &&
@@ -1742,7 +1743,8 @@ static void decl_reconcile(DemuxArgs *d)
                 continue;
             for (si = 0; si < lim && pick[j] < 0; si++) {
                 /* pass 0 = an und stream; pass 1 = a labelled one, only while no declared language is there at all */
-                if ((claimed >> si & 1) || !decl_eligible(d, si, nl) || !strcmp(nl, "und") != !pass)
+                if ((claimed >> si & 1) || !decl_eligible(d, si, nl) || !strcmp(nl, "und") != !pass ||
+                    !decl_member(d, si))
                     continue;
                 if (decl_is_declared(d, nl))
                     continue;              /* another declared language's stream */
@@ -1845,28 +1847,15 @@ static int decl_reacquiring(const DemuxArgs *d)
 }
 
 /* T-621 / T-626 (Codex 3rd check M1): stream si belongs to the programme — in the recorded PMT; before one is recorded (the
- * start, a service-ID change) in the program lavf lists the video in; no such program = nothing to judge against */
+ * start, a service-ID change) in the first program lavf lists the video in; no such program = nothing to judge against */
 static int decl_member(const DemuxArgs *d, int si)
 {
-    unsigned i, k;
-    int b, vprog = 0, in;
+    int b;
     if (d->pmt_seen) {
         for (b = 0; b < d->pmt_n && d->pmt_pid[b] != d->ifmt->streams[si]->id; b++) ;
         return b < d->pmt_n;
     }
-    for (i = 0; i < d->ifmt->nb_programs; i++) {
-        const AVProgram *p = d->ifmt->programs[i];
-        int has_v = 0;
-        in = 0;
-        for (k = 0; k < p->nb_stream_indexes; k++) {
-            has_v |= (int)p->stream_index[k] == d->vstream;
-            in    |= (int)p->stream_index[k] == si;
-        }
-        if (has_v && in)
-            return 1;
-        vprog |= has_v;
-    }
-    return !vprog;
+    return ptv_prog_member(d->ifmt, d->vstream, si);   /* 4th check M2: the first program with the video, as recorded */
 }
 
 /* 2.3 T-543: a late-born audio stream si in the language of a declared track that has no source yet → that track's
@@ -1934,7 +1923,7 @@ static int decl_own_live(const DemuxArgs *d)
 static int decl_fill_und(DemuxArgs *d, int j, int skip, const char *want, const char *why)
 {
     int64_t now = av_gettime_relative();
-    int si, k, b, pass, anyd = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int si, k, pass, anyd = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     char nl[4], *dp = strstr(d->abind[j], ",decl=");
     int lim = FFMIN3((int)d->ifmt->nb_streams, d->nb_streams_cap, 64);
     if (decl_reacquiring(d))
@@ -1986,7 +1975,7 @@ static void decl_watch(DemuxArgs *d, int64_t now)
 {
     AVBPrint bp;
     char want[4], nl[4];
-    int j, si, b, dk, nd = 0, own = 0, other = 0, st, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int j, si, dk, nd = 0, own = 0, other = 0, st, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     char why[160];
     /* a fallback whose own stream now carries the declared language (a PMT update on the same PID): its own. T-621 (3):
      * first, so the releases and fills below (decl_own_live) already count it as the language's own source */

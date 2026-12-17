@@ -2115,6 +2115,8 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
 int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *role);
 /* 2.3 T-543: stream si may feed a declared track (1); its relabelled, normalised language in nl ("und" = none) */
 int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4]);
+uint64_t ptv_prog_mask(const AVFormatContext *f, int vstream);
+int ptv_prog_member(const AVFormatContext *f, int vstream, int si);
 /* 2.2: -ladder (ptvencoder_ladder.c, spec §16 step 4a): the one output block written out per rung before parsing;
  * after the input opens, -max_res trims and the video graph is built (when no -filter_complex was given) */
 struct OptionGroupList;

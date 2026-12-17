@@ -7425,7 +7425,8 @@ static int data_copy_refused(const AVStream *ist, int fidx, int si, int targeted
  * unlabelled stream (DEGRADED), or — only while no declared language is in the source at all — the first unclaimed
  * labelled one (MISMATCH, *mis = 1). Never audio description or commentary, never a stream in another declared language,
  * never a stream already feeding a track (claimed). Returns the stream or -1 */
-static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *outg, uint64_t *claimed, int *mis)
+static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *outg, uint64_t *claimed, int *mis,
+                         uint64_t members)
 {
     char dl[PTV_MAX_AUDIO][4], nl[4];
     int nd = 0, o, si, pass, j, exact = 0;
@@ -7449,8 +7450,8 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
                 exact = 1;
                 continue;
             }
-            if ((*claimed >> si & 1) || (pass == 0 ? !und : (exact || und)))
-                continue;
+            if ((*claimed >> si & 1) || !(members >> si & 1) || (pass == 0 ? !und : (exact || und)))
+                continue;                  /* T-626: never a stream outside the video's programme */
             *claimed |= 1ULL << si;
             *mis = pass;
             return si;
@@ -7461,6 +7462,7 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)
 {
     uint64_t decl_claimed = 0;                         /* 2.3 T-543: streams already feeding a declared track */
+    uint64_t decl_members = ~0ULL;                     /* T-626: the video's programme (ptv_prog_mask) */
     AVFormatContext *ifmt = inputs[0].ifmt;
     int o, si, tcnt[5] = {0}, nmap = 0, astream = -1;
     int no_audio = og_get(outg, "an") != NULL;   /* -an: suppress auto-selected audio */
@@ -7552,8 +7554,13 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 if (verbose)
                     av_log(NULL, AV_LOG_WARNING, "[PTV-OUT] -map %s: slot %d not live — a:%d silent until it joins\n",
                            mv, fidx, tcnt[1]);
-            } else if (br->decl)     /* 2.3 T-543: never a stream another declared track already took */
-                np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed, NULL, 0, pk, FF_ARRAY_ELEMS(pk), verbose);
+            } else if (br->decl) {   /* 2.3 T-543: never a stream another declared track already took; T-626: only the
+                                      * video's programme (0 = 'all' to the selector: no call) */
+                decl_members = ptv_prog_mask(kfmt, s->vstream);
+                np = ~decl_claimed & decl_members ?
+                     ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed & decl_members, NULL, 0, pk,
+                                       FF_ARRAY_ELEMS(pk), verbose) : 0;
+            }
             else
                 np = ptv_bind_audio(kfmt, fidx, br, n_input > 1, pk, FF_ARRAY_ELEMS(pk), verbose);
             if (br->decl) {
@@ -7564,7 +7571,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 int mis = 0;
                 if (np > 0 && pk[0].stream >= 0 && pk[0].stream < 64)
                     decl_claimed |= 1ULL << pk[0].stream;
-                if (np <= 0 && (fb = decl_fallback(kfmt, fidx, outg, &decl_claimed, &mis)) >= 0) {
+                if (np <= 0 && (fb = decl_fallback(kfmt, fidx, outg, &decl_claimed, &mis, decl_members)) >= 0) {
                     fbheld = 1;
                     memset(&pk[0], 0, sizeof pk[0]);
                     pk[0].stream = fb;
