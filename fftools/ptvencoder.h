@@ -1416,7 +1416,7 @@ typedef struct AudioState {
                                                   * carries silence on the house axis until the slot binds */
     int64_t          pump_next;                   /* 2.0.2 T-386: next silent sample of a deferred track (output
                                                   * samples, the house axis: 0 = the first tick) */
-    char             bind_spec[32];               /* 2.0.2 T-386: a deferred slot's -map specifier */
+    char             bind_spec[128];              /* 2.0.2 T-386: a deferred slot's -map specifier (2.3 T-543: was 32 — a longer rule was cut and never re-bound) */
     int64_t          res_step_seen;               /* ... the part already followed (us) */
     int              res_follow_n;                /* 2.0.2 T-343: [PTV-RESFOLLOW] lines logged */
     _Atomic int64_t *tl_lag;                      /* 2.1 T-409: its slot's realized picture lag (mosaic frame sync), */
@@ -1489,7 +1489,9 @@ typedef struct PassStream {
 
 typedef struct PtvTimeline PtvTimeline;   /* 2.1 T-409: the program timeline, source stage (ptvencoder_timeline.c) */
 
-#define PTV_SRC_PIDS 32   /* T-003: PIDs remembered per program for the PMT diff */
+#define PTV_SRC_PIDS 128  /* T-003: PIDs remembered per program for the PMT diff = the membership test (2.3 T-543 review:
+                           * every PID of a program — lavf mpegts reads up to 128; was 32) */
+#define PTV_STREAM_SLACK_DECL 8   /* 2.3 T-543: a declared channel (-audio_langs) — its languages may come late */
 #define PTV_STREAM_SLACK 4   /* 2.2: spare per-stream slots past the open count — a stream born later can be adopted */
 
 typedef struct DemuxArgs {
@@ -1592,6 +1594,12 @@ typedef struct DemuxArgs {
     int                   pmt_n;          /* ... its streams: count and PIDs */
     int                   pmt_pid[PTV_SRC_PIDS];
     unsigned              a_silent;       /* mapped audio track j (bit j) logged silent while the video flows */
+    int64_t               decl_warn_wc;   /* 2.3 T-543: last [PTV-DECL] DEGRADED/MISMATCH line (once a minute; 0 = ok) */
+    int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
+    uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
+                                           * yet (their wrap_wall_last is the video's: not evidence of arrival) */
+    int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
+    int64_t               a_bind_wc[64];   /* 2.3 T-543 review: when track j was bound to its stream at run time (wall) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
      * + 1024 / codecpar->sample_rate, the rate probed at open: after a 96 -> 48 kHz switch every frame read
@@ -2003,6 +2011,8 @@ extern _Atomic int64_t g_v_arrive_wc;    /* wall us of the last video pkt at the
  * STALLED = no fresh frame AND video_q empty AND no video arrival, all for max(-stall_min, bank target);
  * the master output thread owns the transition, the demux thread classifies the rejoin. Single input only. */
 extern int             g_src_watch;      /* detection armed (single live input, !PTV_NO_HOLD) */
+extern int             g_decl_on;        /* 2.3 T-543: -audio_langs given (the stream slack is PTV_STREAM_SLACK_DECL) */
+extern atomic_int      g_decl_state;     /* 2.3 T-543: declared audio (-audio_langs): 0 = none, 1 ok, 2 degraded, 3 mismatch */
 extern int64_t         g_stall_min_us;   /* -stall_min (default 3 s, fleet-measured) */
 extern int             g_hold_black;     /* 2.0.0-pre6: -hold black */
 /* 2.0.0-pre9 (T-078/T-079): while input 0 holds, the decode thread feeds a picture through the filter graph once per
@@ -2075,6 +2085,8 @@ typedef struct PtvBindRule {
     const char *arg;                         /* lang= / pid= / index= value */
     const char *c, *b, *ac, *af, *lang, *label, *title;   /* track options (lang = a filter on the source language) */
     int         dflt;                        /* default=1 */
+    int         decl;                        /* 2.3 T-543 decl=1: a declared track (-audio_langs): exists from the start
+                                              * (a placeholder when nothing matches), its language and PID are arg= */
     char        buf[128];                    /* the strings above point in here */
 } PtvBindRule;
 typedef struct PtvBindPick {
@@ -2086,6 +2098,9 @@ typedef struct PtvBindPick {
 /* 1 = an audio rule (filled), 0 = a classic stream specifier, <0 = a malformed rule */
 int ptv_bind_parse(const char *spec, PtvBindRule *r);
 int lang_to_g0_subset(const char *lang);                  /* ISO 639-2 -> teletext G0 subset, -1 = none */
+/* 2.3 T-543: a language tag normalised the way the v2 PID rule reads it (aliases folded to the /B code: ger = deu);
+ * returns its rank (>= 0) or < 0 for a malformed tag */
+int ptv_lang_norm(const char *tag, char norm[4]);
 /* the rule's source streams on input f (index fidx), at most max; mosaic = never audio description */
 int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
                    PtvBindPick *out, int max, int verbose);
@@ -2095,6 +2110,8 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
                       const char *id_lang, int id_role, PtvBindPick *out, int max, int verbose);
 /* stream si's relabelled language (8 bytes) and role flags: a rule track's identity, taken at its first bind */
 int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *role);
+/* 2.3 T-543: stream si may feed a declared track (1); its relabelled, normalised language in nl ("und" = none) */
+int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4]);
 /* 2.2: -ladder (ptvencoder_ladder.c, spec §16 step 4a): the one output block written out per rung before parsing;
  * after the input opens, -max_res trims and the video graph is built (when no -filter_complex was given) */
 struct OptionGroupList;
@@ -2285,6 +2302,7 @@ extern int64_t g_tl_open_us;             /* a dense packet this far off its path
 PtvTimeline *ptv_tl_alloc(int nb_streams, int cap);
 void ptv_tl_grow(PtvTimeline *t, int nb_streams);   /* 2.2: an adopted stream joins (up to cap) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to); /* 2.2.3 T-533: a moved video continues the old stream's path */
+void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs); /* 2.3 T-543: a reopen accepted with fewer streams */
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);

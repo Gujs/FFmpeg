@@ -141,6 +141,28 @@ void ptv_tl_grow(PtvTimeline *t, int nb_streams)
         t->nst = nb_streams;                   /* the new slot is zeroed: a stream that has not started */
 }
 
+/* 2.3 T-543 (Codex re-review H1): a reopen accepted with fewer streams (declared tracks missing at the tail): the slots
+ * past it are streams that have not started — their held packets dropped, a window they opened moves to the video. The
+ * surviving streams keep their state. Without it the timeline walked slots past the new context's stream count */
+void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs)
+{
+    int i, n = 0;
+    if (!t || nb_streams < 0 || nb_streams >= t->nst)
+        return;
+    for (i = 0; i < t->nheld; i++) {
+        if (t->held[i].si >= nb_streams)
+            av_packet_free(&t->held[i].pkt);
+        else
+            t->held[n++] = t->held[i];
+    }
+    t->nheld = n;
+    for (i = nb_streams; i < t->nst; i++)
+        memset(&t->st[i], 0, sizeof(t->st[i]));
+    if (t->active && t->trig >= nb_streams)
+        t->trig = vs >= 0 && vs < nb_streams ? vs : 0;
+    t->nst = nb_streams;
+}
+
 /* 2.2.3 T-533: the video moved to another PID (taken over in-process): that stream continues the old one's path — the
  * old one's state moves to it, the old slot is a stream that has not started (it may carry the video again later) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to)

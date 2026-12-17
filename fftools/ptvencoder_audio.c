@@ -4149,6 +4149,13 @@ void *audio_thread(void *arg)
         }
         if (pkt && (pkt->flags & PTV_PKT_FLAG_HOLD_FILL)) {   /* 2.0.0-pre6 hold-fill sentinel, not a packet */
             av_packet_free(&pkt);
+            /* 2.3 T-543: a placeholder (no source yet) gets no video packets to pump it while the source holds — its
+             * silence follows the house output here, not in one catch-up at the return */
+            if (g_decl_on && a->slot_deferred && !a->pts_set) {   /* declared channels only (Codex re-review M1) */
+                if ((ret = slot_pump(a)) < 0)
+                    break;
+                continue;
+            }
             hold_fill_quantum(a);
             continue;
         }

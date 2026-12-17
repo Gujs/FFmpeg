@@ -5,6 +5,53 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre10 — 2.3.0-pre9 + the declared audio layout (T-543, T-559 audio part)
+
+**New: `-audio_langs xxx[,yyy…]` (wrapper `SV_AUDIO_LANGS`).** Single input, transcoded audio. The output's audio is the
+channel's declaration: one stereo AAC track per declared language, in that order, on the language's v2 PID (por 1347,
+eng 1122, …; `deu` = `ger` 1149), tagged with the declared language, from the first second, whatever the source carries.
+The PMT never changes with the source.
+- Each track takes its own language (the audio-rule ranking, `-audio_lang_override` applied, never audio description
+  or commentary, one source stream per track). Without it: an unclaimed `und` stream (DEGRADED), or, only while no
+  declared language is in the source at all, the first other labelled stream (MISMATCH), else silence on its PID
+  (the T-386 placeholder, silent from the first picture and through holds).
+- Its own language takes the track over in-process when it appears (a PMT update, a new PID; an orphaned track's
+  language on a new PID); a fallback is handed over, or promoted when its own PID gets the language. No restart.
+- A fill is let go when it stops being one: its PID gets another declared language (it moves to that track when that
+  track has no source of its own; never two tracks on one stream), or a declared language appears while it fills from
+  another language. A bound stream flagged audio description / commentary or moved to a codec with no decoder by a
+  PMT update is let go too. A let-go track takes an unclaimed `und` stream, else is silent until its language appears.
+  A T-427 re-bind of a declared track never takes a stream another track feeds. A track without a source takes an
+  `und` stream that starts flowing (also one born after the start). No T-484 PID take-over on a declared channel: a
+  moved language is adopted on its new PID instead.
+- After an in-process reopen the tracks are assigned again by the same rule, on every audio stream of the new open
+  (also one added after the old streams): an audio-set change is not RESHAPED; a language that left goes silent
+  (hold-fill silence on the house clock), one that moved PID follows.
+- Status token ` decl=ok|degraded|mismatch`; `[PTV-DECL]` lines at start, at every change and once a minute while not
+  ok (alarm only, never a restart). A pick without a decoder stays a silent declared track.
+- `decl=` in a hand-written `-map` is refused (it is `-audio_langs`'s own), and so is any other map of audio beside
+  `-audio_langs` (`-map 0:1`, `-map 0`).
+- Channels without `-audio_langs` run as before.
+
+**Fixes.**
+- **T-618:** an audio rule longer than 31 characters was cut when copied into the audio state, so a re-bind (T-427) or
+  a deferred mosaic slot's bind parsed a broken rule. Every `SV_AUDIO_RULES` mosaic map (`K:a:main,label=…,title=View
+  N,default=1`) was affected; no channel sets `SV_AUDIO_RULES` today. Now 128 characters; T-427 re-binding now acts on
+  such rules (as designed).
+- **T-427 re-bind:** with no stream in the track's language + role present at all, the selector was asked with an empty
+  set, which it reads as "every stream" — a gone stream could be kept or picked; now the track goes silent ("pid … gone
+  and no other … track"), as designed.
+- **A reopen accepted with fewer streams** (a declared SCTE-35 or declared-audio source missing at the tail) shrinks the
+  program timeline to the new layout; it walked the old stream count over the shorter context. A reopen validated only the
+  first 64 streams of the open layout; now every one. A declared SCTE-35 that appeared inside a stream range adopted
+  together with a later audio stream lost its cues for good; now taken with it. The PMT membership list holds 128 PIDs
+  (was 32).
+
+Keys: t543key cases late, undfill, handover, reopen, reopenfra, oneund, ad, adlate, twolate, alias, phold, relabel,
+dstpop, fraspa, adgain, reopenund, undlate (these judge which output track carries sound); t543parse. Known limit
+T-620 (pre-existing): a reopen whose fresh probe orders the streams differently from a stream adopted after the start
+can still read as RESHAPED (exit 4).
+
 ## 2.3.0-pre9 — 2.3.0-pre8 + review fixes for T-603 and T-608
 
 **Fixes only.**

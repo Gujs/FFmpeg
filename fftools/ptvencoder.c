@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.3.0-pre9"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.3.0-pre10"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -738,6 +738,8 @@ int     g_selfheal = 1;
 _Atomic int     g_selfheal_req;
 _Atomic int64_t g_v_arrive_wc;
 int             g_src_watch;                       /* 2.0.0-pre3: see ptvencoder.h */
+atomic_int      g_decl_state;                      /* 2.3 T-543: see ptvencoder.h */
+int             g_decl_on;                         /* 2.3 T-543: -audio_langs given */
 int64_t         g_stall_min_us  = 3000000;
 int             g_hold_black    = 0;          /* 2.0.0-pre6: -hold black (default freeze) */
 int64_t         g_freeze_max_us = 5000000;    /* 2.0.0-pre6: -freeze_max (0 = inf); pre9.1: 30 s -> 5 s */
@@ -5149,6 +5151,104 @@ static int pid_lang_rank(const char *tag, char norm[4])
     return -1;
 }
 
+int ptv_lang_norm(const char *tag, char norm[4])
+{
+    return pid_lang_rank(tag, norm);
+}
+
+/* 2.3 T-543 (owner 2026-12-04 / decisions 4 and 6): -audio_langs por,eng — the DECLARED audio layout. Each language becomes
+ * one audio rule -map 0:a:lang=xxx,decl=1,label=xxx (the first default=1): the track exists from the first tick on the
+ * language's v2 PID whatever the source carries (silent until the language appears, adopted in-process then), so the
+ * first PMT is the last. Single input, transcoded tracks only; no other audio map beside it. Rewrites argv before the
+ * ladder expands it (the maps then go to every rung like any other output option). */
+static int ptv_decl_expand(int *pargc, char ***pargv)
+{
+    int argc = *pargc, i, n = 0, nl = 0, nocc = 0;
+    char **argv = *pargv, **out;
+    const char *list = NULL;
+    char seen[PTV_MAX_AUDIO][4], *maps[PTV_MAX_AUDIO];
+
+    /* once per output block (the wrapper writes one block per rung; -ladder copies one): the same list everywhere */
+    for (i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-audio_langs") && i + 1 < argc) {
+            if (list && strcmp(list, argv[i + 1])) {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs: '%s' and '%s' — one declared layout per channel\n",
+                       list, argv[i + 1]);
+                return AVERROR(EINVAL);
+            }
+            list = argv[i + 1];
+            nocc++;
+        }
+    for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
+        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=") &&
+            !strncmp(argv[i + 1] + strspn(argv[i + 1], "0123456789") +
+                     (argv[i + 1][strspn(argv[i + 1], "0123456789")] == ':'), "a:", 2)) {
+                                                     /* an audio rule's option (not a metadata selector / title text) */
+            av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
+            return AVERROR(EINVAL);
+        }
+    if (!list)
+        return 0;
+    for (i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-map") && i + 1 < argc) {
+            const char *m = argv[i + 1];
+            while (*m >= '0' && *m <= '9') m++;
+            if (m != argv[i + 1] && *m == ':' && m[1] == 'a') {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs declares the audio: -map %s beside it is not allowed\n",
+                       argv[i + 1]);
+                return AVERROR(EINVAL);
+            }
+        }
+    {
+        char buf[256], *w, *sp = NULL;
+        av_strlcpy(buf, list, sizeof buf);
+        for (w = av_strtok(buf, ",", &sp); w; w = av_strtok(NULL, ",", &sp)) {
+            char norm[4];
+            int j;
+            if (ptv_lang_norm(w, norm) < 0 || !strcmp(norm, "und") || strlen(w) != 3) {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs %s: '%s' is not an ISO 639-2 language (und is not declarable)\n",
+                       list, w);
+                return AVERROR(EINVAL);
+            }
+            for (j = 0; j < nl && strcmp(seen[j], norm); j++) ;
+            if (j < nl) {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs %s: %s given twice\n", list, norm);
+                return AVERROR(EINVAL);
+            }
+            if (nl >= PTV_MAX_AUDIO) {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs %s: at most %d languages\n", list, PTV_MAX_AUDIO);
+                return AVERROR(EINVAL);
+            }
+            memcpy(seen[nl], norm, 4);
+            if (!(maps[nl] = av_asprintf("0:a:lang=%s,decl=1,label=%s%s", norm, norm, !nl ? ",default=1" : "")))
+                return AVERROR(ENOMEM);
+            nl++;
+        }
+    }
+    if (!nl) {
+        av_log(NULL, AV_LOG_ERROR, "-audio_langs: empty\n");
+        return AVERROR(EINVAL);
+    }
+    g_decl_on = 1;
+    if (!(out = av_calloc(argc + nocc * 2 * nl + 1, sizeof(*out))))
+        return AVERROR(ENOMEM);
+    for (i = 0; i < argc; i++) {
+        int j;
+        if (!strcmp(argv[i], "-audio_langs") && i + 1 < argc) {
+            for (j = 0; j < nl; j++) {
+                out[n++] = (char *)"-map";
+                out[n++] = maps[j];
+            }
+            i++;
+            continue;
+        }
+        out[n++] = argv[i];
+    }
+    *pargc = n;
+    *pargv = out;
+    return 0;
+}
+
 /* -pid_plan "v2" (default) | "v1[,<class>=<base>,...]" | "<class>=<base>,..." (= v1) | "off".
  * PTV_PID_PLAN wins over the flag, so a box or one channel can be flipped without touching
  * the driver — same precedence as PTV_CC_STYLE. */
@@ -5833,7 +5933,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                inputs[k].vdec->active_thread_type & FF_THREAD_FRAME ? "frame" :
                inputs[k].vdec->active_thread_type & FF_THREAD_SLICE ? "slice" : "none", "");
         vdecs[k] = inputs[k].vdec;
-        const int ncap = inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK;   /* 2.2: room for a stream born later */
+        /* 2.2: room for a stream born later; 2.3 T-543 (review): a declared channel the whole 64-index selection window too
+         * (its languages may move to new PIDs more often than 8 times — no T-484 take-over there) */
+        const int ncap = g_decl_on ? FFMAX((int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK_DECL, 64)
+                                   : (int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK;
         inputs[k].wrap_off  = av_calloc(ncap, sizeof(*inputs[k].wrap_off));
         inputs[k].wrap_last = av_malloc_array(ncap, sizeof(*inputs[k].wrap_last));
         inputs[k].wrap_wall_last = av_calloc(ncap, sizeof(*inputs[k].wrap_wall_last)); /* 0 = no prev packet yet */
@@ -7296,8 +7399,46 @@ static int data_copy_refused(const AVStream *ist, int fidx, int si, int targeted
  * (single-input only). Explicit -map K:... selects from input K (multiview).
  * verbose: narrate selection decisions (set on the first rung only — every rung
  * resolves the same input streams). */
+/* 2.3 T-543 (decision 4): a declared track with no source in its language takes, in this order, an unclaimed und /
+ * unlabelled stream (DEGRADED), or — only while no declared language is in the source at all — the first unclaimed
+ * labelled one (MISMATCH, *mis = 1). Never audio description or commentary, never a stream in another declared language,
+ * never a stream already feeding a track (claimed). Returns the stream or -1 */
+static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *outg, uint64_t *claimed, int *mis)
+{
+    char dl[PTV_MAX_AUDIO][4], nl[4];
+    int nd = 0, o, si, pass, j, exact = 0;
+    PtvBindRule r;
+    for (o = 0; o < outg->nb_opts && nd < PTV_MAX_AUDIO; o++) {
+        const char *m = outg->opts[o].val;
+        if (strcmp(outg->opts[o].key, "map"))
+            continue;
+        while (*m >= '0' && *m <= '9') m++;
+        if (*m == ':' && ptv_bind_parse(m + 1, &r) > 0 && r.decl && r.arg && ptv_lang_norm(r.arg, dl[nd]) >= 0)
+            nd++;
+    }
+    for (pass = 0; pass < 2; pass++)
+        for (si = 0; si < (int)f->nb_streams && si < 64; si++) {
+            int und;
+            if (!ptv_decl_lang_of(f, fidx, si, nl))       /* the language as the selection reads it (override) */
+                continue;
+            und = !strcmp(nl, "und");
+            for (j = 0; !und && j < nd && strcmp(dl[j], nl); j++) ;
+            if (!und && j < nd) {          /* another declared language: its own track's */
+                exact = 1;
+                continue;
+            }
+            if ((*claimed >> si & 1) || (pass == 0 ? !und : (exact || und)))
+                continue;
+            *claimed |= 1ULL << si;
+            *mis = pass;
+            return si;
+        }
+    return -1;
+}
+
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)
 {
+    uint64_t decl_claimed = 0;                         /* 2.3 T-543: streams already feeding a declared track */
     AVFormatContext *ifmt = inputs[0].ifmt;
     int o, si, tcnt[5] = {0}, nmap = 0, astream = -1;
     int no_audio = og_get(outg, "an") != NULL;   /* -an: suppress auto-selected audio */
@@ -7359,7 +7500,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             PtvBindPick  pk[PTV_MAX_AUDIO + PTV_MAX_PASS];
             const char  *codec = br->c ? br->c : og_spec(outg, "c", 'a', -1);
             const char  *acs   = br->ac ? br->ac : og_spec(outg, "ac", 'a', -1);
-            int          np, j, def = inputs[fidx].deferred;
+            int          np, j, def = inputs[fidx].deferred, fb = -1, fbheld = 0;
             if (isrule < 0) {
                 av_log(NULL, AV_LOG_ERROR, "-map %s: malformed audio rule (a:main | a:langs | a:lang=xxx | a:multich | "
                        "a:pid=0x.. | a:index=N, then ,c= ,b= ,ac= ,af= ,lang= ,label= ,title= ,default=1)\n", mv);
@@ -7372,6 +7513,14 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                            "slot's audio at the start; skipped\n", mv, fidx);
                 continue;
             }
+            if (g_decl_on && !br->decl) {   /* 2.3 T-543 (re-review): -map a:lang=fra beside -audio_langs */
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs declares the audio: -map %s beside it is not allowed\n", mv);
+                return AVERROR(EINVAL);
+            }
+            if (br->decl && (def || n_input > 1 || (codec && !strcmp(codec, "copy")))) {
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs: single input and transcoded audio only\n");
+                return AVERROR(EINVAL);
+            }
             if (def) {               /* 2.0.2 T-386: a placeholder, silent until the slot binds (the rule picks then) */
                 memset(&pk[0], 0, sizeof pk[0]);
                 pk[0].stream = -1;
@@ -7381,8 +7530,55 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 if (verbose)
                     av_log(NULL, AV_LOG_WARNING, "[PTV-OUT] -map %s: slot %d not live — a:%d silent until it joins\n",
                            mv, fidx, tcnt[1]);
-            } else
+            } else if (br->decl)     /* 2.3 T-543: never a stream another declared track already took */
+                np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed, NULL, 0, pk, FF_ARRAY_ELEMS(pk), verbose);
+            else
                 np = ptv_bind_audio(kfmt, fidx, br, n_input > 1, pk, FF_ARRAY_ELEMS(pk), verbose);
+            if (br->decl) {
+                /* 2.3 T-543: a declared track — one, always. Nothing in its language yet = a placeholder (the T-386
+                 * stand-in decoder, silent from the first tick, adopted in-process when the language appears). Its
+                 * language, PID and disposition are the declaration's in every case, never the source's: the PMT is the
+                 * same whatever the source carries at the start */
+                int mis = 0;
+                if (np > 0 && pk[0].stream >= 0 && pk[0].stream < 64)
+                    decl_claimed |= 1ULL << pk[0].stream;
+                if (np <= 0 && (fb = decl_fallback(kfmt, fidx, outg, &decl_claimed, &mis)) >= 0) {
+                    fbheld = 1;
+                    memset(&pk[0], 0, sizeof pk[0]);
+                    pk[0].stream = fb;
+                    if (verbose) {
+                        char fl[4];
+                        ptv_decl_lang_of(kfmt, fidx, fb, fl);
+                        av_log(NULL, AV_LOG_WARNING, mis ?
+                               "[PTV-DECL] in%d a:%d %s: MISMATCH — no declared language in the source; filled from pid 0x%x "
+                               "(%s) until %s appears\n" :
+                               "[PTV-DECL] in%d a:%d %s: not in the source — filled from pid 0x%x (%s) until %s appears\n",
+                               fidx, tcnt[1], br->arg, kfmt->streams[fb]->id, fl, br->arg);
+                    }
+                } else if (np <= 0) {
+                    memset(&pk[0], 0, sizeof pk[0]);
+                    pk[0].stream = -1;
+                    def = 1;
+                    if (verbose)
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: not in the source yet — silent on its PID "
+                               "until it appears\n", fidx, tcnt[1], br->arg);
+                }
+                /* a source with no decoder here: the declared track stays (a placeholder), never dropped from the PMT */
+                if (!def && pk[0].stream >= 0 && !avcodec_find_decoder(kfmt->streams[pk[0].stream]->codecpar->codec_id)) {
+                    if (verbose)
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: pid 0x%x (%s) has no decoder — silent on "
+                               "its PID until a decodable %s appears\n", fidx, tcnt[1], br->arg,
+                               kfmt->streams[pk[0].stream]->id,
+                               avcodec_get_name(kfmt->streams[pk[0].stream]->codecpar->codec_id), br->arg);
+                    memset(&pk[0], 0, sizeof pk[0]);
+                    pk[0].stream = -1;
+                    def = 1; fbheld = 0;
+                }
+                np = 1;
+                av_strlcpy(pk[0].lang, br->arg, sizeof pk[0].lang);
+                av_strlcpy(pk[0].key_lang, br->arg, sizeof pk[0].key_lang);
+                pk[0].disp = br->dflt ? AV_DISPOSITION_DEFAULT : 0;
+            }
             for (j = 0; j < np; j++) {
                 AOutSpec *a;
                 tcnt[1]++;
@@ -7398,6 +7594,10 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 a = &s->aout[s->n_aout++];
                 a->input = fidx; a->stream = pk[j].stream; a->deferred = def;
                 av_strlcpy(a->bind_spec, spec, sizeof a->bind_spec);   /* the slot's bind / a re-bind (T-427) */
+                if (br->decl && fbheld) {                              /* 2.3 T-543: held by a fallback source */
+                    char *dp = strstr(a->bind_spec, ",decl=1");
+                    if (dp) dp[6] = '2';
+                }
                 a->aenc   = codec;
                 a->abr    = br->b ? br->b : og_spec(outg, "b", 'a', -1);
                 a->filter = br->af ? br->af : og_spec(outg, "filter", 'a', -1);
@@ -7477,6 +7677,11 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
              * writes no metadata/disposition for DATA streams, and nothing in the fleet
              * uses d:N output specifiers. -b:d:N is never read for data at all. */
             if (data_copy_refused(kfmt->streams[si], fidx, si, targeted, verbose)) continue;
+            if (g_decl_on && mt == AVMEDIA_TYPE_AUDIO) {   /* 2.3 T-543 (merged review L2): -map 0:1, -map 0 */
+                av_log(NULL, AV_LOG_ERROR, "-audio_langs declares the audio: -map %s maps audio stream #%d beside it — "
+                       "not allowed\n", mv, si);
+                return AVERROR(EINVAL);
+            }
             if (codec && !strcmp(codec, "copy")) {
                 if (s->n_copy < PTV_MAX_PASS) { s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si; }
             } else if (mt == AVMEDIA_TYPE_VIDEO && s->vstream < 0 && fidx == 0) {
@@ -7833,6 +8038,8 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "-log-legend")) {   /* full description of every log field/line */
         ptv_print_log_legend(); return 0;
     }
+    if (ptv_decl_expand(&argc, &argv) < 0)     /* 2.3 T-543: -audio_langs → one declared audio rule per language */
+        return 1;
     if (getenv("PTV_PARSE_DEBUG"))   /* validate the ffmpeg-style parser, then exit */
         return ptv_parse_and_print(argc, argv) < 0 ? 1 : 0;
     if (getenv("PTV_PLAN_DEBUG"))    /* resolve -map/-c against the input, print plan, exit */

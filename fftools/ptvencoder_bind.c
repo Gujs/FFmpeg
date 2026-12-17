@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
 #include "libavutil/avstring.h"
 #include "libavutil/dict.h"
@@ -180,9 +181,22 @@ int ptv_bind_parse(const char *spec, PtvBindRule *r)
         else if (!strcmp(tok, "label"))   r->label = v;
         else if (!strcmp(tok, "title"))   r->title = v;
         else if (!strcmp(tok, "default")) r->dflt = atoi(v);
+        else if (!strcmp(tok, "decl"))    r->decl = !strcmp(v, "1") ? 1 : !strcmp(v, "2") ? 2 : -1;   /* T-543: 1|2 only */
         else return AVERROR(EINVAL);
     }
+    /* 2.3 T-543 (Codex merged review M3): decl= exists only on the rules -audio_langs writes (a:lang=xxx, 1 or 2) */
+    if (r->decl && (r->kind != PTV_BIND_LANG || !r->arg || r->decl < 0))
+        return AVERROR(EINVAL);
     return 1;
+}
+
+/* 2.3 T-543: a declared language matches its aliases (ger = deu, fre = fra), as the v2 PID rule reads them */
+static int lang_same(const char *a, const char *b)
+{
+    char na[4], nb[4];
+    if (ptv_lang_norm(a, na) < 0 || ptv_lang_norm(b, nb) < 0)
+        return !strcmp(a, b);
+    return !strcmp(na, nb);
 }
 
 static const char *kind_name(int k)
@@ -230,6 +244,23 @@ int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *
     return AVERROR(EINVAL);
 }
 
+/* 2.3 T-543: may stream si feed a declared track (audio with a decoder here; never audio description or commentary)? Its
+ * language as the
+ * selection reads it — relabelled by -audio_lang_override, normalised (aliases folded; "und" when it has none) — in nl */
+int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4])
+{
+    const AVStream *s = f->streams[si];
+    char l[8];
+    int role;
+    if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+        (s->disposition & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_COMMENT)) ||
+        !avcodec_find_decoder(s->codecpar->codec_id))   /* Codex re-review H2: an undecodable stream never feeds one */
+        return 0;
+    if (ptv_bind_ident(f, fidx, si, l, &role) < 0 || ptv_lang_norm(l, nl) < 0)
+        memcpy(nl, "und", 4);
+    return 1;
+}
+
 int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
                    PtvBindPick *out, int max, int verbose)
 {
@@ -254,9 +285,12 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
             const AVStream *st = f->streams[c[i].si];
             const char *want = r->kind == PTV_BIND_LANG ? r->arg : r->lang;
             if (c[i].ad && ((st->disposition & AV_DISPOSITION_DEPENDENT) || mosaic)) continue;
-            if (want && strcmp(c[i].lang, want)) continue;
+            if (r->decl && (c[i].ad || (st->disposition & AV_DISPOSITION_COMMENT))) continue;   /* 2.3 T-543: programme */
+            if (r->decl && !avcodec_find_decoder(st->codecpar->codec_id)) continue;   /* ... decodable (merged review M1) */
+            if (want && (r->decl ? !lang_same(c[i].lang, want) : !!strcmp(c[i].lang, want))) continue;
             if (present && (c[i].si >= 64 || !(present >> c[i].si & 1))) continue;   /* a re-bind: what is there now */
-            if (id_lang && (strcmp(c[i].lang, id_lang) || c[i].role != id_role)) continue;   /* ... in its group */
+            if (id_lang && !r->decl && (strcmp(c[i].lang, id_lang) || c[i].role != id_role)) continue;   /* ... in its group
+                                                  * (2.3 T-543: a declared track's group is its declared language) */
             c[m++] = c[i];
         }
         n = m;
