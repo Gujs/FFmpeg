@@ -16,8 +16,9 @@ same source as RESHAPED: exit 4, the wrapper's re-probe, 25-40 s dark. Now:
 - The same layout at the same indices (also renumbered in place, a missing tail, streams added at the end) is judged
   exactly as before.
 - Otherwise only the streams the output reads count: each found with its language (a declared track's audio: assigned
-  again by language), video codec and time base, an audio with its role (description, commentary, impaired: English main
-  never continues as English audio description), a copied stream with its codec; a declared copy or declared audio not
+  again by language), video codec and time base, an audio without gaining a role (description, commentary, impaired: English
+  main never continues as English audio description; a role lost is tolerated — a probed AC-3 takes its role from
+  bsmod, a stream born mid-run from the PMT descriptor), a copied stream with its codec; a declared copy or declared audio not
   found waits for its source; another one missing = incomplete (10 s retry, then RESHAPED; at once when an unexplained
   new stream is there); a renumber together with new streams stays RESHAPED.
 - Accepted: every per-stream state moves with its stream (label ledgers, AAC labels, the video / audio / copy bindings
@@ -33,7 +34,7 @@ same source as RESHAPED: exit 4, the wrapper's re-probe, 25-40 s dark. Now:
   appears`); a copied stream back with another codec: `[PTV-SRC] in0 copied pid 0xA came back as pid 0xB <codec> (was
   <codec>)`, then RESHAPED.
 - `PTV_NO_REOPEN_PIDMATCH=1` = the index check only (as pre10).
-- T-484 take-over (also for a late-born stream): the new PID must carry the same role as the silent one.
+- T-484 take-over (also for a late-born stream): the new PID may not carry a role the silent one lacks.
 - Also on the unchanged layout: a copied stream that came back with another codec is RESHAPED (was: carried on, its
   packets on an output set up for the old codec).
 

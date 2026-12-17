@@ -1105,13 +1105,20 @@ typedef struct ReopenShape {
     int        role;               /* audio role bits (ptv_audio_role) */
 } ReopenShape;
 
-/* 2.3 T-620 (Codex candidate review H2): an audio stream's role — description, commentary, impaired, clean effects. A
- * matched or taken-over audio keeps it (English main never continues as English audio description) */
+/* 2.3 T-620 (Codex candidate review H2): an audio stream's role classes — description (visual impaired), hearing
+ * impaired, commentary, clean effects. A matched or taken-over audio may not GAIN a class (English main never continues
+ * as English audio description); losing one is tolerated (Fable fix re-check M1: a probed AC-3 takes its disposition
+ * from bsmod, a late-born or PMT-updated stream has the descriptor's bits — the same track, other bits) */
 static int ptv_audio_role(const AVStream *st)
 {
-    return st->disposition & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_HEARING_IMPAIRED |
-                              AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_COMMENT | AV_DISPOSITION_CLEAN_EFFECTS);
+    int d = st->disposition, r = d & (AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_COMMENT |
+                                      AV_DISPOSITION_CLEAN_EFFECTS);
+    if (d & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS))
+        r |= AV_DISPOSITION_DESCRIPTIONS;
+    return r;
 }
+
+#define PTV_ROLE_GAINS(now, was) (((now) & ~(was)) != 0)
 
 #define PTV_REOPEN_RESHAPED AVERROR(EPROTO)   /* single input: the source came back different */
 
@@ -1270,7 +1277,7 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
                 continue;
             reopen_shape_fill(&now, nf->streams[j]);
             if (inv[j] < 0 && now.type == old[i].type && !strcmp(now.lang, pass2 ? old[i].alias_lang : old[i].lang) &&
-                !av_cmp_q(now.tb, old[i].tb) && (now.type != AVMEDIA_TYPE_AUDIO || now.role == old[i].role) &&
+                !av_cmp_q(now.tb, old[i].tb) && (now.type != AVMEDIA_TYPE_AUDIO || !PTV_ROLE_GAINS(now.role, old[i].role)) &&
                 /* Codex fix re-check H1: a take-over PID back with another role leaves the original PID its chance */
                 (now.type != AVMEDIA_TYPE_VIDEO || now.codec_id == old[i].codec_id)) {
                 perm[i] = j;
@@ -1348,9 +1355,8 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
          * against its own language, H2: an audio keeps its role (a declared track: re-assigned by language below) */
         if ((strcmp(now.lang, now.id == old[i].alias ? old[i].alias_lang : old[i].lang) &&
              !(dcl && reopen_decl_track(d, i))) ||   /* Fable L-d */
-            (now.type == AVMEDIA_TYPE_AUDIO && now.role != old[i].role && !(dcl && reopen_decl_track(d, i))) ||
+            (now.type == AVMEDIA_TYPE_AUDIO && PTV_ROLE_GAINS(now.role, old[i].role) && !(dcl && reopen_decl_track(d, i))) ||
             (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb) ||
-            (reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) ||
             (dcl && reopen_decl_track(d, i) && p >= 64))
             return PTV_REOPEN_RESHAPED;
         if (now.type == AVMEDIA_TYPE_VIDEO && now.w && old[i].w && (now.w != old[i].w || now.h != old[i].h))
@@ -1426,7 +1432,7 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
     memset(d->aac_rate, 0, sizeof d->aac_rate); memset(d->aac_rate_cand, 0, sizeof d->aac_rate_cand);
     memset(d->aac_rate_n, 0, sizeof d->aac_rate_n); memset(d->aac_rate_stable, 0, sizeof d->aac_rate_stable);
     for (i = 0; i < old_nb && i < (unsigned)cap; i++) {
-        int p = perm[i];
+        int p = tlp[i];                          /* Fable fix re-check L1: a replacement audio's ledgers start fresh too */
         if (p < 0)
             continue;
         d->wrap_off[p] = sv[i].off;
@@ -2258,7 +2264,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             if (!mapped || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
                 os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
                 !d->wrap_wall_last || !d->wrap_wall_last[oi] || now - d->wrap_wall_last[oi] < 2000000 ||
-                d->amove_seen[ni] < d->wrap_wall_last[oi] || ptv_audio_role(os) != ptv_audio_role(ls) ||
+                d->amove_seen[ni] < d->wrap_wall_last[oi] || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
                 (nl && ol && strcmp(nl->value, ol->value)))   /* T-620 candidate review H2: the same role */
                 continue;
             best = oi;
