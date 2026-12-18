@@ -19,9 +19,11 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   N s) — paced by the pictures' clock`.
 - From then on the schedule takes, in place of each PCR, the pictures' own timestamps (the latest video DTS), as an
   ingest that rebuilds the PCR from the pictures would: an arrival stall is held through by the hold, a hole or a jump is
-  classified as with the PCR. The switch is taken as a PCR jump (the schedule continues). What is already held is
-  re-timed to the arrivals, no datagram later than before, and the hold drops by how far the DTS - PCR lagged behind
-  its 2 min maximum (`held A -> B s` on the line; that much held content leaves at once — earlier content, absorbed by
+  classified as with the PCR; only a new, advancing timestamp moves the schedule (a hole's or a reopen's evidence waits
+  for the first returning one). The switch is taken as a PCR jump (the schedule continues). What is already held is
+  re-timed by the new clock (each datagram by the video DTS it arrived with, no datagram later than before, none
+  before now), and the hold drops by how far the pictures sat behind their earliest place against the PCR in the
+  2 min window (`held A -> B s` on the line; that much held content leaves at once — earlier content, absorbed by
   the output queues): without it the 8 s already held still carried the wander (4 min replay: 3 slips right after the
   switch). The servo's window restarts; the PCR's rate measure is withdrawn and T-471 measures the arrivals against the
   pictures' timestamps with its own quality check.

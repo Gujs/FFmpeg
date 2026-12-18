@@ -596,8 +596,9 @@ void ptv_print_log_legend(void)
         "                 against the arrivals but its video DTS swings more than 1.2 s against it while\n"
         "                 the pictures follow the arrivals: paced by that PCR the pictures would come late\n"
         "                 (timeline slips, repeats); the schedule takes the pictures' own timestamps (video\n"
-        "                 DTS) instead; 'held A -> B s' = the hold drops by how far the PCR lagged behind the\n"
-        "                 pictures, that much leaves at once (PTV_DIAG: [PTV-REGDIAG] '... clock content');\n"
+        "                 DTS) instead; 'held A -> B s' = the hold drops by how far the pictures sat behind\n"
+        "                 their earliest place against the PCR in the window, that much leaves at once\n"
+        "                 (PTV_DIAG: [PTV-REGDIAG] '... clock content');\n"
         "                 'its PCR has followed its pictures for 10 min — paced by the PCR again' / 'no video\n"
         "                 timestamps for 5 s — paced by the PCR again' = back on the PCR, the schedule\n"
         "                 continues. PTV_NO_REG_CONTENTCLOCK=1 = never switched\n");
