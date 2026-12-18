@@ -177,13 +177,17 @@ typedef struct Regulator {
     int64_t         cc_obs_wc, cc_obs_stop, cc_stop_pend, cc_flow;   /* the content's own hole evidence: when the
                                                      * newest DTS was seen, the longest arrival stop before it (since the
                                                      * one fed), the longest since it; flowing arrival time since it */
-    int64_t         cc_gap, cc_stop;                /* that evidence for the schedule's step (reg_schedule) */
-    int64_t         cc_cont;                        /* the continuation fed while the video timestamps stand (us) */
+    int64_t         cc_gap, cc_stop, cc_dt;         /* that evidence for the schedule's step (reg_schedule): arrival
+                                                     * gap, longest stop, the whole step it covers (90 kHz) */
+    int             cc_evid;                        /* this step carries the content's evidence (else the PCR's own) */
+    int64_t         cc_cont;                        /* the continuation fed while the video timestamps stand (90 kHz) */
+    int64_t         cc_pc, cc_obs_pc, cc_fed_pc;    /* the PCR's advance without its jumps (90 kHz): now, when the
+                                                     * newest DTS was seen, when the DTS fed was seen */
+    int64_t         cc_prev_pcr, cc_exit_wc;        /* the PCR before the newest one (a forced exit re-bases on it);
+                                                     * when the last forced exit was */
     int             cc_charged;                     /* the window's phase was taken off the hold at a switch in: a
                                                      * switch back in on the same window (after a forced exit) re-times
                                                      * without a second cut */
-    int64_t         cc_ctot;                        /* the continuation in place when a new timestamp came (us): part
-                                                     * of that step, already on the schedule */
     int64_t         cc_x[REG_CC_NB], cc_pab[REG_CC_NB], cc_dab[REG_CC_NB];
     double          cc_lg[3];                       /* the switch line's PCR / pictures vs arrival ranges and span (s) */
 } Regulator;
@@ -529,9 +533,14 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
         if ((d < -9000 || d > 90000) &&             /* a jump (reg_schedule's rule), not a hole */
             !(d > 90000 && FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4)))
             cc_reset(r);
+        else
+            r->cc_pc += d;                          /* time (a hole included), for a continuation */
         r->cc_pcr_u += d;
-    } else
-        r->cc_pcr_u = pcr;
+        r->cc_prev_pcr = r->cc_last_pcr;
+    } else {
+        r->cc_pcr_u    = pcr;
+        r->cc_prev_pcr = pcr;
+    }
     r->cc_last_pcr = pcr;
     r->cc_last_wc  = now;
     cc_tick(r, now);
@@ -586,6 +595,7 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
         r->cc_dts_has  = 1;
         r->cc_dts_wc   = now;
         r->cc_obs_wc   = now;                       /* the hole evidence attaches to the timestamp seen after it */
+        r->cc_obs_pc   = r->cc_pc;
         r->cc_obs_stop = FFMAX(r->cc_obs_stop, r->cc_stop_pend);
         r->cc_stop_pend = 0;
         r->cc_flow     = 0;
@@ -607,6 +617,7 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
 static void cc_apply(Regulator *r, int64_t now)
 {
     int64_t h0, h;
+    int rebase = 0;
     if (r->cc_on && !r->cc_exit && r->cc_flow > 5000000)
         r->cc_exit = 2;                             /* 5 s of FLOWING input without an advancing video timestamp (a
                                                      * transport hole is no such time: it is classified as a hole) */
@@ -618,6 +629,8 @@ static void cc_apply(Regulator *r, int64_t now)
             av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d no video timestamps for 5 s — paced by the PCR again\n", r->k);
         if (r->last_due != AV_NOPTS_VALUE && r->last_due < now)
             r->last_due = now;                      /* the stopped clock's overdue schedule starts again from now */
+        rebase = 1;
+        r->cc_exit_wc = now;
     } else if (r->cc_pend && (r->stop_max >= 1000000 ||
                (r->cc_on && FFMAX(r->cc_stop_pend, r->cc_obs_stop) >= 1000000))) {
         return;                                     /* a transport stop not yet classified by the clock in use (the
@@ -625,6 +638,7 @@ static void cc_apply(Regulator *r, int64_t now)
                                                      * first, the decision waits */
     } else if (r->cc_pend < 0 && r->cc_on) {
         r->cc_on = 0;
+        r->cc_charged = 0;                          /* recovered: a later wander is a new phase */
         av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR has followed its pictures for %g min — paced by the PCR "
                "again\n", r->k, REG_CC_BACK / 6e7);
     } else if (r->cc_pend > 0 && !r->cc_on && !r->untrusted && r->cc_dts_has && now - r->cc_dts_wc < 1000000 &&
@@ -634,8 +648,9 @@ static void cc_apply(Regulator *r, int64_t now)
         r->cc_good     = now;
         r->cc_fed      = r->cc_dts_u;
         r->cc_fed_wc   = r->cc_obs_wc;
+        r->cc_fed_pc   = r->cc_obs_pc;
         r->cc_obs_stop = 0;
-        h = cc_retime(r, now, r->cc_charged ? 0 : r->cc_back);
+        h = cc_retime(r, now, r->cc_charged && now - r->cc_exit_wc < REG_CC_NB * 2000000LL ? 0 : r->cc_back);
         r->cc_charged = 1;
         av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR wanders against its pictures (PCR vs arrival %.1f s, "
                "pictures vs arrival %.1f s over %.0f s) — paced by the pictures' clock (held %.1f -> %.1f s)\n", r->k,
@@ -646,8 +661,13 @@ static void cc_apply(Regulator *r, int64_t now)
     }
     r->cc_pend = r->cc_exit = 0;
     r->cc_cnt  = 0;
-    r->cc_cont = r->cc_ctot = 0;
-    r->cc_jump = 1;                                 /* taken as a PCR jump: the schedule continues */
+    r->cc_cont = 0;
+    if (rebase) {                                   /* back on the PCR from the previous real PCR: this step is the
+                                                     * PCR's own (a hole at the exit stays a hole, no hold lost) */
+        r->last_pcr = r->cc_prev_pcr;
+        fe_reset(r);                                /* T-471: a new line on the PCR */
+    } else
+        r->cc_jump = 1;                             /* taken as a PCR jump: the schedule continues */
     r->cc_stop = 0;
     r->sv_win  = r->sv_rho = r->sv_p = r->sv_frac = 0;   /* the servo starts again on the new clock */
     r->tr_win  = r->tr_prev = 0;                    /* T-441's runaway evidence was on the other clock */
@@ -792,7 +812,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             fe_feed(r, 0, now);
     } else {
         int64_t d = pcr - r->last_pcr, gap = now - r->last_pcr_wc, dus, dt, dtus;
-        int cc = r->cc_on && !r->cc_jump, track = 0;
+        int cc = r->cc_on && !r->cc_jump && r->cc_evid, track = 0;
         if (cc) {                                   /* T-630: the step's evidence is the pictures' own: the arrival gap
                                                      * and the longest stop between the two timestamps' arrivals */
             gap  = r->cc_gap;
@@ -800,16 +820,19 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
         }
         if (d < -(1LL << 32))
             d += 1LL << 33;                         /* the 33-bit wrap */
+        else if (d > 1LL << 32)
+            d -= 1LL << 33;
         dus  = av_rescale(d, 1000000, 90000);
-        dt   = d + (cc ? av_rescale(r->cc_ctot, 90000, 1000000) : 0);   /* the whole step between the two timestamps */
+        dt   = cc ? r->cc_dt : d;                   /* the whole step the content's evidence covers */
         dtus = av_rescale(dt, 1000000, 90000);
         if (cc && dt > 90000 && FFABS(gap - dtus) <= FFMAX(500000, dtus / 4)) {
-            /* T-630: the pictures' timestamps advanced as far as the arrivals did — real time, whether the transport
-             * stopped (a hole), only the pictures did (a video-only gap: the continuation already fed is part of it) or
-             * both in part: the schedule advances by the rest of the step (no hold lost); a stop of 1 s or more in it is
-             * a hole on the release timeline */
+            /* T-630: the content advanced as far as the arrivals did — real time, whether the transport stopped (a
+             * hole), only the pictures did (a video-only gap: the continuation already fed is part of it) or both in
+             * part: the schedule advances by the rest of the step (no hold lost; a continuation that ran ahead of the
+             * pictures is taken back by 0.1 s at most: no burst); a stop of 1 s or more in it is a hole on the release
+             * timeline */
             track = 1;
-            r->acc += d;
+            r->acc += FFMAX(d, -9000);
             if (r->fe_on && !r->untrusted)
                 fe_feed(r, dus, now);
             if (!r->pid_moved && !r->untrusted && stop >= 1000000 && stop < INT64_MAX / 4) {
@@ -847,7 +870,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
                        "kept on its schedule (%.1f s held)\n", r->k, dus / 1e6, "PCR", (r->anchor_t + av_rescale(r->acc,
                        1000000, 90000) - now) / 1e6);
             }
-        } else if (r->cc_jump || dt < -9000 || dt > 90000) {   /* a jump: continue the schedule (see the top);
+        } else if (r->cc_jump || d < -9000 || dt > 90000) {   /* a jump: continue the schedule (see the top);
                                                      * T-630: also the switch to / from the pictures' clock */
             /* 2.2 T-443: a step back of less than 0.1 s is the PCR's jitter, not a jump. WB Int / Port (cor-3,
              * fixture-media/cap-t443-3h) arrive at real time (arrival - PTS within 0.1 s) but their PCR wanders up to
@@ -881,7 +904,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
     r->last_pcr_wc = now;
     r->pid_moved   = 0;
     r->cc_jump     = 0;
-    r->cc_ctot     = 0;
+    r->cc_evid     = 0;
     r->last_due    = r->anchor_t + av_rescale(r->acc, 1000000, 90000);
     reg_servo(r, r->last_due - now, now);
     if (r->untrusted && now - r->bad_wc >= r->retrust)
@@ -978,24 +1001,35 @@ static void *reg_reader(void *arg)
                                                      * new one with the arrival gap / stop between the two timestamps'
                                                      * arrivals (a hole's or a reopen's evidence waits for the first
                                                      * timestamp seen after it), the same one = a step of 0 */
-                        int64_t v = r->cc_dts_u;
+                        int64_t v = r->cc_dts_u, c;
                         if (!r->cc_jump && r->cc_dts_u != r->cc_fed) {
                             r->cc_gap      = r->cc_obs_wc - r->cc_fed_wc;
                             r->cc_stop     = r->cc_obs_stop;
+                            r->cc_dt       = r->cc_dts_u - r->cc_fed;   /* unwrapped: no 33-bit arithmetic */
+                            r->cc_evid     = 1;
                             r->cc_obs_stop = 0;
                             r->cc_fed      = r->cc_dts_u;
                             r->cc_fed_wc   = r->cc_obs_wc;
-                            r->cc_ctot     = r->cc_cont;   /* the continuation fed: part of this step */
+                            r->cc_fed_pc   = r->cc_obs_pc;
                             r->cc_cont     = 0;
-                        } else if (!r->cc_jump) {   /* the same timestamp: the input flowed for cc_flow without the
-                                                     * video advancing — past 1 s (longer than an I-frame takes) the
-                                                     * schedule continues, at twice the arrivals' pace until it has
-                                                     * caught up (2 s), then at their pace (a video-only gap with the
-                                                     * sound flowing: no burst, no silence, no hold lost at the 5 s exit) */
-                            r->cc_gap  = r->cc_stop = 0;
-                            r->cc_cont = av_clip64(FFMIN(2 * (r->cc_flow - 1000000), r->cc_flow), 0, 5000000);
-                            v += av_rescale(r->cc_cont, 90000, 1000000);
+                        } else if (!r->cc_jump && (r->cc_cont > 0 || r->cc_flow >= 1000000) &&
+                                   (c = av_clip64(r->cc_pc - r->cc_fed_pc, 0, 60 * 90000)) > r->cc_cont) {
+                            /* the same timestamp while the input flowed 1 s (longer than an I-frame takes): a video-only
+                             * gap — the PCR paces the schedule from the timestamp's arrival on (its advance without its
+                             * jumps, a hole included; the sound flows on, no burst, no silence) up to the 5 s exit of
+                             * flowing time (60 s at most, a guard). The first such step
+                             * carries the whole interval's evidence, every later one is the PCR's own (a hole in it is
+                             * the PCR's hole) */
+                            if (!r->cc_cont) {
+                                r->cc_gap  = now - r->cc_fed_wc;
+                                r->cc_stop = FFMAX(r->cc_obs_stop, r->cc_stop_pend);
+                                r->cc_dt   = c;
+                                r->cc_evid = 1;
+                            }
+                            r->cc_obs_stop = r->cc_stop_pend = 0;   /* classified here: not again at the rejoin */
+                            r->cc_cont = c;
                         }
+                        v += r->cc_cont;
                         reg_schedule(r, v & ((1LL << 33) - 1), now);
                     }
                     due = r->last_due;
