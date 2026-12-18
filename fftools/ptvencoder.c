@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.3.0-pre10"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.3.0-pre11"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -5180,12 +5180,16 @@ static int ptv_decl_expand(int *pargc, char ***pargv)
             nocc++;
         }
     for (i = 1; i < argc; i++)   /* Codex merged review M3: decl= is -audio_langs's own, never written by hand */
-        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=") &&
-            !strncmp(argv[i + 1] + strspn(argv[i + 1], "0123456789") +
-                     (argv[i + 1][strspn(argv[i + 1], "0123456789")] == ':'), "a:", 2)) {
-                                                     /* an audio rule's option (not a metadata selector / title text) */
-            av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
-            return AVERROR(EINVAL);
+        if (!strcmp(argv[i], "-map") && i + 1 < argc && strstr(argv[i + 1], ",decl=")) {
+            PtvBindRule r;
+            const char *m = argv[i + 1] + strspn(argv[i + 1], "0123456789");
+            if (*m == ':') m++;
+            /* T-621 (1): only an audio RULE carries decl= (a metadata selector a:m:title:… is the user's text); a rule
+             * the parser refuses for its decl= (a:main,decl=1) gets this message too */
+            if (ptv_bind_parse(m, &r) != 0) {
+                av_log(NULL, AV_LOG_ERROR, "-map %s: decl= is internal — declare the audio with -audio_langs\n", argv[i + 1]);
+                return AVERROR(EINVAL);
+            }
         }
     if (!list)
         return 0;
@@ -5520,10 +5524,25 @@ static int pid_plan_apply(const PidPlan *p, PidEnt *ent, int n, Rung *rung, int 
  *                     (Cinestar 1080i25: 50 deinterlaced pictures a second into a 25 house, every second one dropped,
  *                     lip sync -44 ms). Without one, the source rate (doubling it would only show each picture twice)
  * The rate is chosen once at start; a source that changes its rate mid-run is converted to it. */
+static const AVRational std_rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 30, 1 },
+                                        { 50, 1 }, { 60000, 1001 }, { 60, 1 } };
+
+/* T-624: 1 when r is within tol (relative) of a standard broadcast rate; the warning also knows the other real rates
+ * (Fable candidate review L6: 12.5 / 15 / 48 / 100 / 120 fps sources are no reason to warn; not snapped to) */
+static const AVRational warn_ok_rates[] = { { 25, 2 }, { 15, 1 }, { 48, 1 }, { 100, 1 }, { 120000, 1001 }, { 120, 1 } };
+static int is_std_rate(AVRational r, double tol)
+{
+    for (int i = 0; i < FF_ARRAY_ELEMS(std_rates); i++)
+        if (fabs(av_q2d(r) / av_q2d(std_rates[i]) - 1.0) <= tol + 1e-9)   /* within: inclusive (Codex L2) */
+            return 1;
+    for (int i = 0; i < FF_ARRAY_ELEMS(warn_ok_rates); i++)
+        if (fabs(av_q2d(r) / av_q2d(warn_ok_rates[i]) - 1.0) <= tol + 1e-9)
+            return 1;
+    return 0;
+}
+
 static int resolve_out_rate(const char *opt, AVRational src, enum AVFieldOrder fo, int field_deint, AVRational *out)
 {
-    static const AVRational std_rates[] = { { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 30, 1 },
-                                            { 50, 1 }, { 60000, 1001 }, { 60, 1 } };
     double s = av_q2d(src);
     if (!opt || !strcmp(opt, "source")) {
         *out = src;
@@ -5989,6 +6008,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                fo == AV_FIELD_PROGRESSIVE ? "progressive" : fo == AV_FIELD_UNKNOWN ? "field order unknown" : "interlaced",
                isfield && !fdeint ? " — no field-rate deinterlacer in the video chain (bwdif mode=send_field): the source rate"
                                   : "");
+        /* T-624: lavf's average is frames / summed estimated packet durations; a source that slips in an extra
+         * picture 20 ms after a regular one (AlrightTV, 25p) reads r_frame_rate 50 and an average of 29 — a house
+         * clock at 29 repeats ~4 pictures a second. A rate taken from the source that is no standard rate is
+         * suspect: say so once, the channel's rate belongs in its configuration (-r / SV_FPS). */
+        if ((!rate_str || !strcmp(rate_str, "source")) && src_fps.num > 0 && !is_std_rate(src_fps, 0.01))
+            av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] the source rate %.3f fps is no standard rate (r_frame_rate %d/%d): "
+                   "the start-up estimate may be off on an irregular source — set the channel's rate (-r <rate>, SV_FPS)\n",
+                   av_q2d(src_fps), vist->r_frame_rate.num, vist->r_frame_rate.den);
     }
 
     /* CUDA backend when the filter graph targets it (filter_complex or single -vf).
@@ -7403,7 +7430,8 @@ static int data_copy_refused(const AVStream *ist, int fidx, int si, int targeted
  * unlabelled stream (DEGRADED), or — only while no declared language is in the source at all — the first unclaimed
  * labelled one (MISMATCH, *mis = 1). Never audio description or commentary, never a stream in another declared language,
  * never a stream already feeding a track (claimed). Returns the stream or -1 */
-static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *outg, uint64_t *claimed, int *mis)
+static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *outg, uint64_t *claimed, int *mis,
+                         uint64_t members)
 {
     char dl[PTV_MAX_AUDIO][4], nl[4];
     int nd = 0, o, si, pass, j, exact = 0;
@@ -7419,6 +7447,8 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
     for (pass = 0; pass < 2; pass++)
         for (si = 0; si < (int)f->nb_streams && si < 64; si++) {
             int und;
+            if (!(members >> si & 1))      /* T-626 (5th check M2): another programme counts for nothing, not even as */
+                continue;                  /* 'a declared language is there' */
             if (!ptv_decl_lang_of(f, fidx, si, nl))       /* the language as the selection reads it (override) */
                 continue;
             und = !strcmp(nl, "und");
@@ -7436,9 +7466,43 @@ static int decl_fallback(const AVFormatContext *f, int fidx, const OptionGroup *
     return -1;
 }
 
+/* T-626 (Codex 5th check M1): the input-0 video the run will decode, as resolve_plan + transcode pick it — the first
+ * -map that matches a video stream of input 0 (any option order), else the best stream with a decoder */
+static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
+{
+    const AVCodec *vd = NULL;
+    int o, si, optional, fidx, vi = 0;
+    for (o = 0; o < outg->nb_opts; o++) {
+        char buf[128];
+        PtvBindRule r;
+        const char *spec, *mv = outg->opts[o].val, *c;
+        if (strcmp(outg->opts[o].key, "map"))
+            continue;
+        if (mv[0] == '[') {               /* a filter label is video output vi, as in resolve_plan */
+            vi++;
+            continue;
+        }
+        spec = map_spec(mv, buf, sizeof buf, &optional, &fidx);
+        /* audio / subtitle / data selectors (incl. ptvencoder's own d:scte35, which lavf calls invalid) pick no video */
+        if (spec[0] && strchr("asdt", spec[0]) && (!spec[1] || spec[1] == ':'))
+            continue;
+        if (ptv_bind_parse(spec, &r) != 0)
+            continue;
+        for (si = 0; si < (int)f->nb_streams; si++)
+            if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                avformat_match_stream_specifier(f, f->streams[si], spec) > 0) {
+                c = og_spec(outg, "c", 'v', vi++);
+                if (fidx == 0 && !(c && !strcmp(c, "copy")))   /* a copied video is not the decoded one (6th check) */
+                    return si;
+            }
+    }
+    return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0);
+}
+
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)
 {
     uint64_t decl_claimed = 0;                         /* 2.3 T-543: streams already feeding a declared track */
+    uint64_t decl_members = ~0ULL;                     /* T-626: the video's programme (ptv_prog_mask) */
     AVFormatContext *ifmt = inputs[0].ifmt;
     int o, si, tcnt[5] = {0}, nmap = 0, astream = -1;
     int no_audio = og_get(outg, "an") != NULL;   /* -an: suppress auto-selected audio */
@@ -7530,8 +7594,13 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 if (verbose)
                     av_log(NULL, AV_LOG_WARNING, "[PTV-OUT] -map %s: slot %d not live — a:%d silent until it joins\n",
                            mv, fidx, tcnt[1]);
-            } else if (br->decl)     /* 2.3 T-543: never a stream another declared track already took */
-                np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed, NULL, 0, pk, FF_ARRAY_ELEMS(pk), verbose);
+            } else if (br->decl) {   /* 2.3 T-543: never a stream another declared track already took; T-626: only the
+                                      * video's programme (0 = 'all' to the selector: no call) */
+                decl_members = ptv_prog_mask(kfmt, decl_video_index(kfmt, outg));
+                np = ~decl_claimed & decl_members ?
+                     ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed & decl_members, NULL, 0, pk,
+                                       FF_ARRAY_ELEMS(pk), verbose) : 0;
+            }
             else
                 np = ptv_bind_audio(kfmt, fidx, br, n_input > 1, pk, FF_ARRAY_ELEMS(pk), verbose);
             if (br->decl) {
@@ -7542,7 +7611,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 int mis = 0;
                 if (np > 0 && pk[0].stream >= 0 && pk[0].stream < 64)
                     decl_claimed |= 1ULL << pk[0].stream;
-                if (np <= 0 && (fb = decl_fallback(kfmt, fidx, outg, &decl_claimed, &mis)) >= 0) {
+                if (np <= 0 && (fb = decl_fallback(kfmt, fidx, outg, &decl_claimed, &mis, decl_members)) >= 0) {
                     fbheld = 1;
                     memset(&pk[0], 0, sizeof pk[0]);
                     pk[0].stream = fb;

@@ -1589,6 +1589,9 @@ typedef struct DemuxArgs {
     int64_t               src_chk_wc;     /* last check (wall) */
     int64_t               v_flow_wc;      /* the video flowing since (wall; a 1 s pause restarts it) */
     int                   pmt_seen;       /* the PMT below was recorded (0 after an open / reopen: record silently) */
+    int64_t               pmt_reacq_wc;   /* T-621 (2): the followed program went away at this wall time; until the
+                                           * next PMT is recorded no new declared binding is made (2 s, at most 4 s
+                                           * while a program listing the video waits for its check) */
     int                   pmt_prog;       /* the program carrying our video at open (its id) */
     int                   pmt_ver;        /* the program's PMT version last seen */
     int                   pmt_n;          /* ... its streams: count and PIDs */
@@ -1598,6 +1601,9 @@ typedef struct DemuxArgs {
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
                                            * yet (their wrap_wall_last is the video's: not evidence of arrival) */
+    uint64_t              reopen_new;     /* 2.3 T-620: audio streams a reopen found NEW inside the kept range (T-484 candidates) */
+    uint32_t              decl_lost;      /* 2.3 T-620 (Codex candidate review M2): declared tracks a reordered reopen unbound —
+                                           * decl_reconcile reports what became of them */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
     int64_t               a_bind_wc[64];   /* 2.3 T-543 review: when track j was bound to its stream at run time (wall) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
@@ -2112,6 +2118,8 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
 int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *role);
 /* 2.3 T-543: stream si may feed a declared track (1); its relabelled, normalised language in nl ("und" = none) */
 int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4]);
+uint64_t ptv_prog_mask(const AVFormatContext *f, int vstream);
+int ptv_prog_member(const AVFormatContext *f, int vstream, int si);
 /* 2.2: -ladder (ptvencoder_ladder.c, spec §16 step 4a): the one output block written out per rung before parsing;
  * after the input opens, -max_res trims and the video graph is built (when no -filter_complex was given) */
 struct OptionGroupList;
@@ -2303,6 +2311,7 @@ PtvTimeline *ptv_tl_alloc(int nb_streams, int cap);
 void ptv_tl_grow(PtvTimeline *t, int nb_streams);   /* 2.2: an adopted stream joins (up to cap) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to); /* 2.2.3 T-533: a moved video continues the old stream's path */
 void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs); /* 2.3 T-543: a reopen accepted with fewer streams */
+int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs); /* 2.3 T-620: a reopen matched by PID */
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);

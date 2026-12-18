@@ -151,6 +151,43 @@ static const Cand *pick_main(const Cand *c, int n)
     return NULL;
 }
 
+/* T-621 / T-626: the programme the video belongs to = the FIRST program lavf lists the video stream in (the one
+ * ptv_src_check records); its member streams below 64 as a mask. No such program (no PSI, no video) = every stream */
+uint64_t ptv_prog_mask(const AVFormatContext *f, int vstream)
+{
+    unsigned i, k;
+    for (i = 0; vstream >= 0 && i < f->nb_programs; i++) {
+        const AVProgram *p = f->programs[i];
+        uint64_t m = 0;
+        int has_v = 0;
+        for (k = 0; k < p->nb_stream_indexes; k++) {
+            has_v |= (int)p->stream_index[k] == vstream;
+            if (p->stream_index[k] < 64)
+                m |= 1ULL << p->stream_index[k];
+        }
+        if (has_v)
+            return m;
+    }
+    return ~0ULL;
+}
+
+/* the same test for one stream (any index) */
+int ptv_prog_member(const AVFormatContext *f, int vstream, int si)
+{
+    unsigned i, k;
+    for (i = 0; vstream >= 0 && i < f->nb_programs; i++) {
+        const AVProgram *p = f->programs[i];
+        int has_v = 0, in = 0;
+        for (k = 0; k < p->nb_stream_indexes; k++) {
+            has_v |= (int)p->stream_index[k] == vstream;
+            in    |= (int)p->stream_index[k] == si;
+        }
+        if (has_v)
+            return in;
+    }
+    return 1;
+}
+
 int ptv_bind_parse(const char *spec, PtvBindRule *r)
 {
     static const char *kinds[] = { "main", "langs", "lang=", "multich", "pid=", "index=" };
