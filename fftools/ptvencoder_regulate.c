@@ -194,6 +194,8 @@ typedef struct Regulator {
     int64_t         cc_credit, cc_cu, cc_cumax, cc_credit_wc;   /* a continuation the pictures came back behind (us):
                                                      * paid by their net catch-up beyond its best so far (content minus
                                                      * arrivals since then), for 60 s at most */
+    int             cc_pjump;                       /* the PCR jumped since the last content step was taken (a splice:
+                                                     * its content step is no catch-up, Codex round 11b) */
     int             cc_charged;                     /* the window's phase was taken off the hold at a switch in: a
                                                      * switch back in on the same window (after a forced exit) re-times
                                                      * without a second cut */
@@ -572,8 +574,10 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
             d -= 1LL << 33;
         dus = av_rescale(d, 1000000, 90000);
         if ((d < -9000 || d > 90000) &&             /* a jump (reg_schedule's rule), not a hole */
-            !(d > 90000 && FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4)))
+            !(d > 90000 && FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4))) {
             cc_reset(r);
+            r->cc_pjump = 1;
+        }
         r->cc_ph_cur = 0;
         if (r->cc_on && r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4 && d > 90000 &&
             FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4) &&
@@ -639,8 +643,8 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
         t -= 1LL << 33;
     while (r->cc_pcr_u - t > 1LL << 32)
         t += 1LL << 33;
-    if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - 90000) {   /* advancing (or a step back > 1 s = a new
-                                                     * line); a repeat or a reordered smaller value is not taken */
+    if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - 9000) {   /* advancing (or a step back > 0.1 s = a new
+                                                     * line: a DTS never reorders, Fable review); a repeat is not taken */
         if (r->cc_dts_has && t < r->cc_dts_u)
             cc_reset(r);                            /* a new line: the measure starts again */
         r->cc_dts_u    = t;
@@ -893,8 +897,8 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
         dt   = cc ? r->cc_dt : d;                   /* the whole step the content's evidence covers */
         dtus = av_rescale(dt, 1000000, 90000);
         if (cc && !r->cc_direct && dt > 90000 && (FFABS(gap - dtus) <= FFMAX(500000, dtus / 4) ||
-            (r->cc_credit > 0 && now - r->cc_credit_wc <= 60000000 && gap >= 1000000 && dtus > gap &&
-             dtus - gap <= r->cc_credit + FFMAX(500000, dtus / 4)))) {
+            (r->cc_credit > 0 && now - r->cc_credit_wc <= 60000000 && !r->cc_pjump && stop >= 1000000 &&
+             stop < INT64_MAX / 4 && dtus > gap && dtus - gap <= r->cc_credit + FFMAX(500000, dtus / 4)))) {
             /* (or a stop while late pictures catch up: the content beyond the arrivals is their catch-up, paid by
              * their credit below — not a jump that would spend the stop from the hold) */
             /* T-630: the content advanced as far as the arrivals did — real time, whether the transport stopped (a
@@ -902,9 +906,10 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
              * part: the schedule advances by the rest of the step (no hold lost; a continuation that ran ahead of the
              * pictures is taken back by 0.1 s at most: no burst); a stop of 1 s or more in it is a hole on the release
              * timeline */
+            int64_t x = cc_spend(r, dtus, gap, now);   /* (a credit owed stays; what this step caught up of it pays
+                                                     * its part — once: FFMAX evaluates its arguments twice) */
             track = 1;
-            r->acc += FFMAX(d - av_rescale(cc_spend(r, dtus, gap, now), 90000, 1000000), -9000);   /* (a credit owed
-                                                     * stays; what this step caught up of it pays its part) */
+            r->acc += FFMAX(d - av_rescale(x, 90000, 1000000), -9000);
             if (r->fe_on && !r->untrusted)
                 fe_feed(r, dtus, now);              /* T-471: the content's whole advance (the continuation fed none) */
             if (!r->pid_moved && !r->untrusted && stop >= 1000000 && stop < INT64_MAX / 4) {
@@ -955,7 +960,11 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             r->acc      = 0;
             /* T-630: pictures back behind the continuation (they were late, not lost): that much is paid — their
              * catch-up does not pay it again. Any other jump: a new line, nothing owed */
-            r->cc_credit = cc && !r->cc_jump && d < -9000 && dt >= -9000 && dt <= 90000 ? -dus : 0;
+            if (cc && !r->cc_jump && d < -9000 && dt >= -9000 && dt <= 90000)
+                r->cc_credit = -dus;
+            else if (!(cc && !r->cc_jump && dt > 90000 && r->cc_credit > 0))
+                r->cc_credit = 0;                   /* (a splice forward keeps a credit owed: the pictures' lag behind
+                                                     * their arrivals is the delivery's, not the content line's) */
             r->cc_cu = r->cc_cumax = 0;
             r->cc_credit_wc = now;
             fe_reset(r);                            /* T-471: a new PCR line (the last measure stays published) */
@@ -988,6 +997,8 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
     r->last_pcr_wc = now;
     r->pid_moved   = 0;
     r->cc_jump     = 0;
+    if (r->cc_evid)
+        r->cc_pjump = 0;                            /* the content step after the PCR's jump was taken */
     r->cc_evid     = 0;
     r->cc_direct   = 0;
     r->last_due    = r->anchor_t + av_rescale(r->acc, 1000000, 90000);
