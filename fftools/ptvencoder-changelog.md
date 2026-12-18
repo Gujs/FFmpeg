@@ -30,7 +30,8 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
 - Back on the PCR after 10 min measured (fresh bins only) with the DTS - PCR range below 0.75 s: `[PTV-REG] inK its PCR
   has followed its pictures for 10 min — paced by the PCR again`; at once after 5 s of flowing input without an advancing video
   timestamp: `[PTV-REG] inK no video timestamps for 5 s — paced by the PCR again`, or when the video moves to another
-  PID: `[PTV-REG] inK its video moved to another PID — paced by the PCR again` (all a jump: the schedule continues).
+  PID: `[PTV-REG] inK its video moved to another PID — paced by the PCR again`, or when the input reopens (a new
+  epoch): `[PTV-REG] inK its input reopened — paced by the PCR again` (the schedule continues).
 - Every PCR still steps the schedule in content mode (the PCR's cadence rules T-441 / T-444, the PID move, the servo
   stay on the real PCR); a step's hole / jump evidence is the content's own (the arrival gap and the longest stop
   between the arrivals of the two timestamps). A step of more than 1 s whose timestamps advanced as far as the arrivals
@@ -38,11 +39,14 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   stop of 1 s or more inside it is a hole on the release timeline (T-589), logged as 'hole' when it is the whole step.
   Any other step of more than 1 s is a jump: `[PTV-REG] inK pictures' timestamps jump ±X s — schedule continued`.
 - When the pictures stop but the input flows on (a video-only gap, the sound and the PCR still arriving), after 1 s
-  (longer than an I-frame takes) the real PCR paces the schedule from the last timestamp's arrival on (its advance
-  without its jumps, a hole included), up to the 5 s exit; those steps are the PCR's own (a transport hole in the gap is
-  the PCR's hole, on the release timeline): no burst, no silence, no hold lost. A timestamp that comes back far behind
-  that continuation is a jump (the schedule continues); one a little behind is taken back by 0.1 s at most. The 5 s
-  exit re-bases on the previous real PCR: its step is classified as the PCR's (a hole at the exit stays a hole).
+  (longer than an I-frame takes) the schedule runs on with the input's flowing time since the last timestamp (these
+  pictures follow their arrivals; the PCR, the odd clock, moves up to 1.4 s within 2 s on ForwardOps / NATiV), up to
+  the 5 s exit; what arrived in that first second is spread by its arrival: no burst, no silence, no hold lost. A
+  transport stop in the gap is not flowing time: the next timestamp classifies it (a hole on the release timeline, or
+  a stall the hold absorbs); at the 5 s exit the PCR's advance across it does. A timestamp that comes back behind
+  the continuation by more than 0.1 s, or a whole step back of more than 0.1 s, is a jump (the schedule continues);
+  one a little behind is taken back by 0.1 s at most. The exits re-base on the previous real PCR: that step is the
+  PCR's own (a hole at the exit stays a hole).
   Replays: 1 s, 3 s, 7 s gaps, 3 s gaps every 30 s, 7 s gaps every 40 s, 3 s holes inside 5 s and 10 s gaps, a 0.7 s
   stop inside a 3 s gap: hold 6.4-8.5 s of 8 at the end, no timeline resync.
 - A switch in or out waits while a transport stop of 1 s or more is not yet classified by the clock in use (the PCR's

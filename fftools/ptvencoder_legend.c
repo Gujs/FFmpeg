@@ -602,8 +602,9 @@ void ptv_print_log_legend(void)
         "                 (PTV_DIAG: [PTV-REGDIAG] '... clock content');\n"
         "                 'its PCR has followed its pictures for 10 min — paced by the PCR again' / 'no video\n"
         "                 timestamps for 5 s — paced by the PCR again' (5 s of flowing input) / 'its video\n"
-        "                 moved to another PID — paced by the PCR again' = back on the PCR, the schedule\n"
-        "                 continues. PTV_NO_REG_CONTENTCLOCK=1 = never switched\n");
+        "                 moved to another PID — paced by the PCR again' / 'its input reopened — paced by\n"
+        "                 the PCR again' = back on the PCR, the schedule continues. PTV_NO_REG_CONTENTCLOCK=1\n"
+        "                 = never switched\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CUSHION]  adaptive cushion tier moves + BANK escalations (target, sizing rationale)\n"
         "  [PTV-CUSHREL]  (1.0.1-pre10) raised cushion tier released: frame_q starved >=60s with\n"
