@@ -456,6 +456,25 @@ static void cc_spread(Regulator *r, int64_t cus)
     pthread_mutex_unlock(&r->lock);
 }
 
+/* T-630: what the late pictures' net catch-up beyond its best so far pays of their credit (us) — a content step of
+ * step us over gap us of arrivals (arrival jitter nets out, spends nothing); a tracked real-time step counts with its
+ * whole step, as any other (Codex round 11) */
+static int64_t cc_spend(Regulator *r, int64_t step, int64_t gap, int64_t now)
+{
+    int64_t x = 0;
+    if (r->cc_credit > 0 && now - r->cc_credit_wc > 60000000)
+        r->cc_credit = 0;                           /* a new phase by now (the servo takes the rest) */
+    if (r->cc_credit > 0) {
+        r->cc_cu += step - gap;
+        if (r->cc_cu > r->cc_cumax) {
+            x = FFMIN(r->cc_credit, r->cc_cu - r->cc_cumax);
+            r->cc_cumax   = r->cc_cu;
+            r->cc_credit -= x;
+        }
+    }
+    return x;
+}
+
 static int64_t cc_retime(Regulator *r, int64_t now, int64_t back)
 {
     int64_t h = FFMAX(r->last_due - now - FFMAX(back, 0), 0);
@@ -563,11 +582,9 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
             r->cc_ph    += dus;
             if (r->cc_dts_has && r->cc_stop_pend < 1000000) {   /* the newest timestamp came AFTER this stop (no stop
                                                      * since it): its evidence covers this hole — counted in its
-                                                     * snapshot, and in the fed one if it is that timestamp (else a
-                                                     * forced exit charges the hole a second time) */
-                r->cc_obs_ph += dus;
-                if (r->cc_fed == r->cc_dts_u)
-                    r->cc_fed_ph += dus;
+                                                     * snapshot (else a forced exit charges the hole a second
+                                                     * time) */
+                r->cc_obs_ph += dus;                /* (not yet fed: none after a stop is, before its PCR) */
             }
         }
         r->cc_pcr_u += d;
@@ -875,15 +892,19 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
         dus  = av_rescale(d, 1000000, 90000);
         dt   = cc ? r->cc_dt : d;                   /* the whole step the content's evidence covers */
         dtus = av_rescale(dt, 1000000, 90000);
-        if (cc && !r->cc_direct && dt > 90000 && FFABS(gap - dtus) <= FFMAX(500000, dtus / 4)) {
+        if (cc && !r->cc_direct && dt > 90000 && (FFABS(gap - dtus) <= FFMAX(500000, dtus / 4) ||
+            (r->cc_credit > 0 && now - r->cc_credit_wc <= 60000000 && gap >= 1000000 && dtus > gap &&
+             dtus - gap <= r->cc_credit + FFMAX(500000, dtus / 4)))) {
+            /* (or a stop while late pictures catch up: the content beyond the arrivals is their catch-up, paid by
+             * their credit below — not a jump that would spend the stop from the hold) */
             /* T-630: the content advanced as far as the arrivals did — real time, whether the transport stopped (a
              * hole), only the pictures did (a video-only gap: the continuation already fed is part of it) or both in
              * part: the schedule advances by the rest of the step (no hold lost; a continuation that ran ahead of the
              * pictures is taken back by 0.1 s at most: no burst); a stop of 1 s or more in it is a hole on the release
              * timeline */
             track = 1;
-            r->acc += FFMAX(d, -9000);              /* (a credit owed stays: a real-time step does not change the
-                                                     * pictures' lag, their later catch-up still pays it) */
+            r->acc += FFMAX(d - av_rescale(cc_spend(r, dtus, gap, now), 90000, 1000000), -9000);   /* (a credit owed
+                                                     * stays; what this step caught up of it pays its part) */
             if (r->fe_on && !r->untrusted)
                 fe_feed(r, dtus, now);              /* T-471: the content's whole advance (the continuation fed none) */
             if (!r->pid_moved && !r->untrusted && stop >= 1000000 && stop < INT64_MAX / 4) {
@@ -950,18 +971,10 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
                            r->k, d / 90000.0, (r->anchor_t - now) / 1e6);
             }
         } else {
-            if (cc && r->cc_credit > 0 && now - r->cc_credit_wc > 60000000)
-                r->cc_credit = 0;                   /* T-630: a new phase by now (the servo takes the rest) */
-            if (cc && r->cc_credit > 0) {           /* T-630: the late pictures' net catch-up beyond its best so far
-                                                     * uses up their credit (arrival jitter nets out, spends nothing) */
-                r->cc_cu += dus - gap;
-                if (r->cc_cu > r->cc_cumax) {
-                    int64_t x = FFMIN(r->cc_credit, r->cc_cu - r->cc_cumax);
-                    r->cc_cumax   = r->cc_cu;
-                    r->cc_credit -= x;
-                    d   -= av_rescale(x, 90000, 1000000);
-                    dus -= x;
-                }
+            if (cc) {                               /* T-630: the late pictures' catch-up pays their credit */
+                int64_t x = cc_spend(r, dus, gap, now);
+                d   -= av_rescale(x, 90000, 1000000);
+                dus -= x;
             }
             r->acc     += d;
             if (!r->untrusted)                      /* T-471 */
