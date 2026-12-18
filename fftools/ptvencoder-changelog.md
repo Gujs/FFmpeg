@@ -45,8 +45,9 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   silence, no hold lost (with a hold under 1 s — the default D of 0.5 s — part of that second has already left). A
   transport stop in the gap is not flowing time: the next timestamp classifies it (a hole on the release timeline, or
   a stall the hold absorbs); at an exit before one, the PCR's own step across the stop does (the hole rule on that
-  step). A timestamp that comes back behind the continuation by more than 0.1 s is late pictures: the schedule
-  continues and their catch-up (content faster than its arrivals) does not pay that time again; a whole step back of
+  step; only holes after the arrival of the last timestamp fed). A timestamp that comes back behind the continuation by more than 0.1 s is late pictures: the schedule
+  continues and their net catch-up (content minus arrivals, beyond its best so far, for 60 s) does not pay that time
+  again — arrival jitter nets out; a whole step back of
   more than 0.1 s is a jump; one a little behind is taken back by 0.1 s at most. The exits re-base on the previous real PCR: that step is the
   PCR's own (a hole at the exit stays a hole).
   Replays: 1 s, 3 s, 7 s gaps, 3 s gaps every 30 s, 7 s gaps every 40 s, 3 s holes inside 5 s and 10 s gaps, a 0.7 s
