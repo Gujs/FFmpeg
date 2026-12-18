@@ -41,11 +41,13 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
 - When the pictures stop but the input flows on (a video-only gap, the sound and the PCR still arriving), after 1 s
   (longer than an I-frame takes) the schedule runs on with the input's flowing time since the last timestamp (these
   pictures follow their arrivals; the PCR, the odd clock, moves up to 1.4 s within 2 s on ForwardOps / NATiV), up to
-  the 5 s exit; what arrived in that first second is spread by its arrival: no burst, no silence, no hold lost. A
+  the 5 s exit; what arrived in that first second is spread by the input's flowing time at its arrival: no burst, no
+  silence, no hold lost (with a hold under 1 s — the default D of 0.5 s — part of that second has already left). A
   transport stop in the gap is not flowing time: the next timestamp classifies it (a hole on the release timeline, or
-  a stall the hold absorbs); at the 5 s exit the PCR's advance across it does. A timestamp that comes back behind
-  the continuation by more than 0.1 s, or a whole step back of more than 0.1 s, is a jump (the schedule continues);
-  one a little behind is taken back by 0.1 s at most. The exits re-base on the previous real PCR: that step is the
+  a stall the hold absorbs); at an exit before one, the PCR's own step across the stop does (the hole rule on that
+  step). A timestamp that comes back behind the continuation by more than 0.1 s is late pictures: the schedule
+  continues and their catch-up (content faster than its arrivals) does not pay that time again; a whole step back of
+  more than 0.1 s is a jump; one a little behind is taken back by 0.1 s at most. The exits re-base on the previous real PCR: that step is the
   PCR's own (a hole at the exit stays a hole).
   Replays: 1 s, 3 s, 7 s gaps, 3 s gaps every 30 s, 7 s gaps every 40 s, 3 s holes inside 5 s and 10 s gaps, a 0.7 s
   stop inside a 3 s gap: hold 6.4-8.5 s of 8 at the end, no timeline resync.
