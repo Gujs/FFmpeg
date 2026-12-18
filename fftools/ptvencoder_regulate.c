@@ -561,6 +561,14 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
             r->stop_max >= dus - FFMAX(500000, dus / 4)) {
             r->cc_ph_cur = dus;                     /* the PCR's hole rule (T-437) on its own step */
             r->cc_ph    += dus;
+            if (r->cc_dts_has && r->cc_stop_pend < 1000000) {   /* the newest timestamp came AFTER this stop (no stop
+                                                     * since it): its evidence covers this hole — counted in its
+                                                     * snapshot, and in the fed one if it is that timestamp (else a
+                                                     * forced exit charges the hole a second time) */
+                r->cc_obs_ph += dus;
+                if (r->cc_fed == r->cc_dts_u)
+                    r->cc_fed_ph += dus;
+            }
         }
         r->cc_pcr_u += d;
         r->cc_prev_pcr = r->cc_last_pcr;
@@ -874,8 +882,8 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
              * pictures is taken back by 0.1 s at most: no burst); a stop of 1 s or more in it is a hole on the release
              * timeline */
             track = 1;
-            r->acc += FFMAX(d, -9000);
-            r->cc_credit = 0;
+            r->acc += FFMAX(d, -9000);              /* (a credit owed stays: a real-time step does not change the
+                                                     * pictures' lag, their later catch-up still pays it) */
             if (r->fe_on && !r->untrusted)
                 fe_feed(r, dtus, now);              /* T-471: the content's whole advance (the continuation fed none) */
             if (!r->pid_moved && !r->untrusted && stop >= 1000000 && stop < INT64_MAX / 4) {
