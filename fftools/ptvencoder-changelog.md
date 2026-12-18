@@ -33,7 +33,11 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   PID: `[PTV-REG] inK its video moved to another PID — paced by the PCR again` (all a jump: the schedule continues).
 - Every PCR still steps the schedule in content mode (the PCR's cadence rules T-441 / T-444, the PID move, the servo
   stay on the real PCR); a step's hole / jump evidence is the content's own (the arrival gap and the longest stop
-  between the arrivals of the two timestamps).
+  between the arrivals of the two timestamps). When the pictures stop but the input flows on (a video-only gap, the
+  sound and the PCR still arriving), the schedule continues at the arrivals' pace after 1 s (longer than an I-frame
+  takes), up to the 5 s exit: no burst, no silence; the first new timestamp after it is taken as a jump.
+- A switch in or out waits while a transport stop of 1 s or more is not yet classified (the old clock classifies it
+  first, as a hole or a stall); only new advancing timestamps feed the measure.
 - A source whose pictures are the odd one (a DTS step, video DTS swinging against a good PCR: Reelz, Mysteria) stays on
   its PCR. A real PCR jump, a video PID change or a reopen restarts the measure. Replays (recorded arrivals, -regulate 8):
   ForwardOps 30 min / 4 min and NATiV 30 min as listed above went to 0 slips after the switch (NATiV: 2 slips at 34 s,
