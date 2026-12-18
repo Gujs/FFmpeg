@@ -33,11 +33,17 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   PID: `[PTV-REG] inK its video moved to another PID — paced by the PCR again` (all a jump: the schedule continues).
 - Every PCR still steps the schedule in content mode (the PCR's cadence rules T-441 / T-444, the PID move, the servo
   stay on the real PCR); a step's hole / jump evidence is the content's own (the arrival gap and the longest stop
-  between the arrivals of the two timestamps). When the pictures stop but the input flows on (a video-only gap, the
-  sound and the PCR still arriving), the schedule continues at the arrivals' pace after 1 s (longer than an I-frame
-  takes), up to the 5 s exit: no burst, no silence; the first new timestamp after it is taken as a jump.
-- A switch in or out waits while a transport stop of 1 s or more is not yet classified (the old clock classifies it
-  first, as a hole or a stall); only new advancing timestamps feed the measure.
+  between the arrivals of the two timestamps). A step of more than 1 s whose timestamps advanced as far as the arrivals
+  did is real time — a hole, a video-only gap or both in part: the schedule advances by it (no hold lost); a transport
+  stop of 1 s or more inside it is a hole on the release timeline (T-589), logged as 'hole' when it is the whole step.
+  Any other step of more than 1 s is a jump: `[PTV-REG] inK pictures' timestamps jump ±X s — schedule continued`.
+- When the pictures stop but the input flows on (a video-only gap, the sound and the PCR still arriving), the schedule
+  continues after 1 s (longer than an I-frame takes) at twice the arrivals' pace until it has caught up (2 s), then at
+  their pace, up to the 5 s exit: no burst, no silence, no hold lost (replays: 1 s, 3 s, 7 s gaps, 3 s gaps every
+  30 s, 7 s gaps every 40 s, a 3 s hole inside a 5 s gap: hold 6.8-8.5 s of 8 at the end, no timeline resync).
+- A switch in or out waits while a transport stop of 1 s or more is not yet classified by the clock in use (the PCR's
+  step, or the pictures' next timestamp); only new advancing timestamps feed the measure. The hold is cut by the
+  window's phase once per window: a switch back in after a forced exit re-times without a second cut.
 - A source whose pictures are the odd one (a DTS step, video DTS swinging against a good PCR: Reelz, Mysteria) stays on
   its PCR. A real PCR jump, a video PID change or a reopen restarts the measure. Replays (recorded arrivals, -regulate 8):
   ForwardOps 30 min / 4 min and NATiV 30 min as listed above went to 0 slips after the switch (NATiV: 2 slips at 34 s,
