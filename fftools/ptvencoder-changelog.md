@@ -19,8 +19,8 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   N s) — paced by the pictures' clock`.
 - From then on the schedule takes, in place of each PCR, the pictures' own timestamps (the latest video DTS), as an
   ingest that rebuilds the PCR from the pictures would: an arrival stall is held through by the hold, a hole or a jump is
-  classified as with the PCR; only a new, advancing timestamp moves the schedule (a hole's or a reopen's evidence waits
-  for the first returning one). The switch is taken as a PCR jump (the schedule continues). What is already held is
+  classified as with the PCR; a repeated timestamp is a step of 0 (a hole's or a reopen's evidence waits for the first
+  timestamp seen after it). The switch is taken as a PCR jump (the schedule continues). What is already held is
   re-timed by the new clock (each datagram by the video DTS it arrived with, no datagram later than before, none
   before now), and the hold drops by how far the pictures sat behind their earliest place against the PCR in the
   2 min window (`held A -> B s` on the line; that much held content leaves at once — earlier content, absorbed by
@@ -28,8 +28,12 @@ repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from 
   switch). The servo's window restarts; the PCR's rate measure is withdrawn and T-471 measures the arrivals against the
   pictures' timestamps with its own quality check.
 - Back on the PCR after 10 min measured (fresh bins only) with the DTS - PCR range below 0.75 s: `[PTV-REG] inK its PCR
-  has followed its pictures for 10 min — paced by the PCR again`; at once after 5 s without video timestamps: `[PTV-REG]
-  inK no video timestamps for 5 s — paced by the PCR again` (both a jump: the schedule continues).
+  has followed its pictures for 10 min — paced by the PCR again`; at once after 5 s of flowing input without an advancing video
+  timestamp: `[PTV-REG] inK no video timestamps for 5 s — paced by the PCR again`, or when the video moves to another
+  PID: `[PTV-REG] inK its video moved to another PID — paced by the PCR again` (all a jump: the schedule continues).
+- Every PCR still steps the schedule in content mode (the PCR's cadence rules T-441 / T-444, the PID move, the servo
+  stay on the real PCR); a step's hole / jump evidence is the content's own (the arrival gap and the longest stop
+  between the arrivals of the two timestamps).
 - A source whose pictures are the odd one (a DTS step, video DTS swinging against a good PCR: Reelz, Mysteria) stays on
   its PCR. A real PCR jump, a video PID change or a reopen restarts the measure. Replays (recorded arrivals, -regulate 8):
   ForwardOps 30 min / 4 min and NATiV 30 min as listed above went to 0 slips after the switch (NATiV: 2 slips at 34 s,

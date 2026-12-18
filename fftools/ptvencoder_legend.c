@@ -600,7 +600,8 @@ void ptv_print_log_legend(void)
         "                 their earliest place against the PCR in the window, that much leaves at once\n"
         "                 (PTV_DIAG: [PTV-REGDIAG] '... clock content');\n"
         "                 'its PCR has followed its pictures for 10 min — paced by the PCR again' / 'no video\n"
-        "                 timestamps for 5 s — paced by the PCR again' = back on the PCR, the schedule\n"
+        "                 timestamps for 5 s — paced by the PCR again' (5 s of flowing input) / 'its video\n"
+        "                 moved to another PID — paced by the PCR again' = back on the PCR, the schedule\n"
         "                 continues. PTV_NO_REG_CONTENTCLOCK=1 = never switched\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CUSHION]  adaptive cushion tier moves + BANK escalations (target, sizing rationale)\n"

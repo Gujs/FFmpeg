@@ -123,7 +123,6 @@
 
 typedef struct RegItem {
     int64_t due;
-    int64_t wc;                                     /* 2.3 T-630: its arrival (wall) */
     int64_t dts;                                    /* T-630: the latest video DTS at its arrival (unwrapped 90 kHz), or
                                                      * AV_NOPTS_VALUE */
     int     len;
@@ -172,9 +171,13 @@ typedef struct Regulator {
     _Atomic int     fe_ok_pub;
     _Atomic int64_t fe_se_pub, fe_pub_wc;           /* rc8: the slope's standard error (ppm); when last published */
     /* 2.3 T-630: does the PCR follow the pictures (reader thread only) */
-    int             cc_off, cc_on, cc_jump, cc_pend, cc_why, cc_cnt, cc_vpid, cc_n, cc_head, cc_pa_has, cc_da_has, cc_dts_has;
+    int             cc_off, cc_on, cc_jump, cc_pend, cc_exit, cc_cnt, cc_vpid, cc_n, cc_head, cc_pa_has, cc_da_has, cc_dts_has;
     int64_t         cc_pcr_u, cc_last_pcr, cc_last_wc, cc_dts_u, cc_dts_wc, cc_bin_t, cc_pa, cc_da, cc_good, cc_back;
-    int64_t         cc_fed;                         /* the DTS the schedule took last (content mode), unwrapped */
+    int64_t         cc_fed, cc_fed_wc;              /* the DTS the schedule took last (content mode) + when it was seen */
+    int64_t         cc_obs_wc, cc_obs_stop, cc_stop_pend, cc_flow;   /* the content's own hole evidence: when the
+                                                     * newest DTS was seen, the longest arrival stop before it (since the
+                                                     * one fed), the longest since it; flowing arrival time since it */
+    int64_t         cc_gap, cc_stop;                /* that evidence for the schedule's step (reg_schedule) */
     int64_t         cc_x[REG_CC_NB], cc_pab[REG_CC_NB], cc_dab[REG_CC_NB];
     double          cc_lg[3];                       /* the switch line's PCR / pictures vs arrival ranges and span (s) */
 } Regulator;
@@ -415,7 +418,7 @@ static void cc_reset(Regulator *r)                  /* a new PCR line / video PI
  * already smoothed stays smoothed). The output's timeline took its delay while the PCR paced the pictures, so the new
  * schedule puts them as early against their DTS as the earliest of the window: H = the current hold less back (how far
  * the pictures now sit behind their earliest place against the PCR, i.e. the DTS - PCR below its window maximum). No
- * datagram leaves later than the PCR had it, none before now; one without a DTS (before the first) leaves now. The
+ * datagram leaves later than the PCR had it, none before now, none after the one behind it. The
  * hold drops by up to back, and that much held content leaves at once (earlier content: the output queues absorb it).
  * The 4 min ForwardOps replay: the switch at 80 s with 9 s held slipped the timeline 3 times on content that had
  * arrived before it. The schedule continues from H; the servo refills the rest of D at most 1 % slow (T-567). Returns
@@ -427,9 +430,12 @@ static int64_t cc_retime(Regulator *r, int64_t now, int64_t back)
     pthread_mutex_lock(&r->lock);
     for (i = 0; i < r->n; i++) {
         RegItem *it = &r->ring[(r->head + i) % r->cap];
-        int64_t due = it->dts == AV_NOPTS_VALUE ? now :
-                      now + h - av_rescale(FFMAX(r->cc_dts_u - it->dts, 0), 1000000, 90000);
-        it->due = FFMIN(it->due, FFMAX(due, now));
+        if (it->dts != AV_NOPTS_VALUE)
+            it->due = FFMIN(it->due, FFMAX(now + h - av_rescale(FFMAX(r->cc_dts_u - it->dts, 0), 1000000, 90000), now));
+    }
+    for (i = r->n - 2; i >= 0; i--) {               /* never after the one behind it (a DTS step back, no DTS) */
+        RegItem *a = &r->ring[(r->head + i) % r->cap], *b = &r->ring[(r->head + i + 1) % r->cap];
+        a->due = FFMIN(a->due, b->due);
     }
     pthread_cond_signal(&r->cond);
     pthread_mutex_unlock(&r->lock);
@@ -461,6 +467,7 @@ static void cc_close(Regulator *r, int64_t now)
     if (!fresh || gap || n < REG_CC_MIN) {          /* a bin without both measures, or a silence before it: the run */
         r->cc_cnt  = 0;                             /* starts again, and back on the PCR only after 10 min MEASURED */
         r->cc_good = now;
+        r->cc_pend = 0;
         return;
     }
     pmin = dmin = qmin = INT64_MAX;
@@ -489,7 +496,6 @@ static void cc_close(Regulator *r, int64_t now)
         r->cc_good = now;
     else if (now - r->cc_good >= REG_CC_BACK) {
         r->cc_pend = -1;
-        r->cc_why  = 0;
     }
 }
 
@@ -545,10 +551,8 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
             return;
         r->cc_vpid = pid;
         cc_reset(r);
-        if (r->cc_on) {                             /* another video: its timestamps are not the paced ones */
-            r->cc_pend = -1;
-            r->cc_why  = 1;
-        }
+        if (r->cc_on)                               /* another video: its timestamps are not the paced ones (an */
+            r->cc_exit = 1;                         /* exit no reset cancels) */
     }
     f = p[o + 7] & 0xc0;
     if (f == 0xc0 && o + 19 <= 188 && p[o + 8] >= 10)
@@ -569,9 +573,15 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
         t += 1LL << 33;
     if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - 90000) {   /* advancing (or a step back > 1 s = a new
                                                      * line); a repeat or a reordered smaller value is not taken */
-        r->cc_dts_u   = t;
-        r->cc_dts_has = 1;
-        r->cc_dts_wc  = now;                        /* the 5 s rule: timestamps that ADVANCE */
+        if (r->cc_dts_has && t < r->cc_dts_u)
+            cc_reset(r);                            /* a new line: the measure starts again */
+        r->cc_dts_u    = t;
+        r->cc_dts_has  = 1;
+        r->cc_dts_wc   = now;
+        r->cc_obs_wc   = now;                       /* the hole evidence attaches to the timestamp seen after it */
+        r->cc_obs_stop = FFMAX(r->cc_obs_stop, r->cc_stop_pend);
+        r->cc_stop_pend = 0;
+        r->cc_flow     = 0;
     }
     cc_tick(r, now);
     q = av_rescale(t, 1000000, 90000) - now;
@@ -589,35 +599,41 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
 static void cc_apply(Regulator *r, int64_t now)
 {
     int64_t h0, h;
-    if (r->cc_on && now - r->cc_dts_wc > 5000000) { /* the pictures' timestamps stopped */
-        r->cc_pend = -1;
-        r->cc_why  = 1;
-    }
-    if (!r->cc_pend)
-        return;
-    if (r->cc_pend > 0 && !r->cc_on && !r->untrusted && r->cc_dts_has && r->last_due != AV_NOPTS_VALUE) {
+    if (r->cc_on && !r->cc_exit && r->cc_flow > 5000000)
+        r->cc_exit = 2;                             /* 5 s of FLOWING input without an advancing video timestamp (a
+                                                     * transport hole is no such time: it is classified as a hole) */
+    if (r->cc_on && r->cc_exit) {
+        r->cc_on = 0;
+        if (r->cc_exit == 1)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its video moved to another PID — paced by the PCR again\n", r->k);
+        else
+            av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d no video timestamps for 5 s — paced by the PCR again\n", r->k);
+        if (r->last_due != AV_NOPTS_VALUE && r->last_due < now)
+            r->last_due = now;                      /* the stopped clock's overdue schedule starts again from now */
+    } else if (r->cc_pend < 0 && r->cc_on) {
+        r->cc_on = 0;
+        av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR has followed its pictures for %g min — paced by the PCR "
+               "again\n", r->k, REG_CC_BACK / 6e7);
+    } else if (r->cc_pend > 0 && !r->cc_on && !r->untrusted && r->cc_dts_has && now - r->cc_dts_wc < 1000000 &&
+               r->last_due != AV_NOPTS_VALUE) {     /* a fresh timestamp to start from */
         h0 = r->last_due - now;
-        r->cc_on   = 1;
-        r->cc_good = now;
-        r->cc_fed  = r->cc_dts_u;
+        r->cc_on       = 1;
+        r->cc_good     = now;
+        r->cc_fed      = r->cc_dts_u;
+        r->cc_fed_wc   = r->cc_obs_wc;
+        r->cc_obs_stop = 0;
         h = cc_retime(r, now, r->cc_back);
         av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR wanders against its pictures (PCR vs arrival %.1f s, "
                "pictures vs arrival %.1f s over %.0f s) — paced by the pictures' clock (held %.1f -> %.1f s)\n", r->k,
                r->cc_lg[0], r->cc_lg[1], r->cc_lg[2], h0 / 1e6, h / 1e6);
-    } else if (r->cc_pend < 0 && r->cc_on) {
-        r->cc_on  = 0;
-        r->cc_cnt = 0;
-        if (r->cc_why)
-            av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d no video timestamps for 5 s — paced by the PCR again\n", r->k);
-        else
-            av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR has followed its pictures for %g min — paced by the PCR "
-                   "again\n", r->k, REG_CC_BACK / 6e7);
     } else {
-        r->cc_pend = 0;
+        r->cc_pend = r->cc_exit = 0;
         return;
     }
-    r->cc_pend = 0;
+    r->cc_pend = r->cc_exit = 0;
+    r->cc_cnt  = 0;
     r->cc_jump = 1;                                 /* taken as a PCR jump: the schedule continues */
+    r->cc_stop = 0;
     r->sv_win  = r->sv_rho = r->sv_p = r->sv_frac = 0;   /* the servo starts again on the new clock */
     r->tr_win  = r->tr_prev = 0;                    /* T-441's runaway evidence was on the other clock */
     r->tr_cnt  = 0;
@@ -761,6 +777,11 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             fe_feed(r, 0, now);
     } else {
         int64_t d = pcr - r->last_pcr, gap = now - r->last_pcr_wc, dus;
+        if (r->cc_on && !r->cc_jump) {              /* T-630: the step's evidence is the pictures' own: the arrival gap
+                                                     * and the longest stop between the two timestamps' arrivals */
+            gap  = r->cc_gap;
+            stop = r->cc_stop;
+        }
         if (d < -(1LL << 32))
             d += 1LL << 33;                         /* the 33-bit wrap */
         dus = av_rescale(d, 1000000, 90000);
@@ -821,7 +842,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
         reg_retrust(r, now);
 }
 
-static void reg_push(Regulator *r, const uint8_t *data, int len, int64_t due, int64_t now)
+static void reg_push(Regulator *r, const uint8_t *data, int len, int64_t due)
 {
     RegItem *it;
     pthread_mutex_lock(&r->lock);
@@ -849,7 +870,6 @@ static void reg_push(Regulator *r, const uint8_t *data, int len, int64_t due, in
     }
     it = &r->ring[(r->head + r->n) % r->cap];
     it->due = due;
-    it->wc  = now;
     it->dts = r->cc_dts_has ? r->cc_dts_u : AV_NOPTS_VALUE;
     it->len = len;
     memcpy(it->data, data, len);
@@ -878,8 +898,12 @@ static void *reg_reader(void *arg)
             if (n <= 0)
                 break;                              /* a read error / the source's timeout: reopen */
             reg_bursty(r, now);
-            if (r->rd_last)                         /* T-441: the longest arrival stop since the last PCR */
+            if (r->rd_last) {                       /* T-441: the longest arrival stop since the last PCR */
                 r->stop_max = FFMAX(r->stop_max, now - r->rd_last);
+                r->cc_stop_pend = FFMAX(r->cc_stop_pend, now - r->rd_last);   /* T-630: the same, since the newest DTS */
+                if (now - r->rd_last < 1000000)
+                    r->cc_flow += now - r->rd_last;
+            }
             r->rd_last = now;
             have += n;
             while (have - i >= 188) {
@@ -891,7 +915,7 @@ static void *reg_reader(void *arg)
                 }
                 if ((pcr = ts_pcr(r, p, now)) >= 0) {
                     if (dl) {                       /* a PCR'd packet starts a new datagram at its own time */
-                        reg_push(r, dg, dl, due, now);
+                        reg_push(r, dg, dl, due);
                         dl = 0;
                     }
                     cc_pcr(r, pcr, now);            /* T-630: the PCR's measure first (a jump before the PES judges) */
@@ -901,9 +925,19 @@ static void *reg_reader(void *arg)
                     cc_apply(r, now);               /* T-630: the clock the schedule takes */
                     if (!r->cc_on)
                         reg_schedule(r, pcr, now);  /* T-444: also while untrusted — is it a clock again? */
-                    else if (r->cc_jump || (r->cc_dts_has && r->cc_dts_u != r->cc_fed)) {
-                        r->cc_fed = r->cc_dts_u;    /* T-630: only a new timestamp moves the schedule — the stop / gap
-                                                     * evidence of a hole or a reopen waits for the first returning one */
+                    else {                          /* T-630: every PCR still steps the schedule (the PCR's cadence
+                                                     * rules, servo, retrust stay on the real PCR), by the newest DTS: a
+                                                     * new one with the arrival gap / stop between the two timestamps'
+                                                     * arrivals (a hole's or a reopen's evidence waits for the first
+                                                     * timestamp seen after it), the same one = a step of 0 */
+                        if (!r->cc_jump && r->cc_dts_u != r->cc_fed) {
+                            r->cc_gap      = r->cc_obs_wc - r->cc_fed_wc;
+                            r->cc_stop     = r->cc_obs_stop;
+                            r->cc_obs_stop = 0;
+                            r->cc_fed      = r->cc_dts_u;
+                            r->cc_fed_wc   = r->cc_obs_wc;
+                        } else if (!r->cc_jump)
+                            r->cc_gap = r->cc_stop = 0;
                         reg_schedule(r, r->cc_dts_u & ((1LL << 33) - 1), now);
                     }
                     due = r->last_due;
@@ -921,7 +955,7 @@ static void *reg_reader(void *arg)
                 memcpy(dg + dl, p, 188);
                 dl += 188;
                 if (dl == REG_DGRAM) {
-                    reg_push(r, dg, dl, due, now);
+                    reg_push(r, dg, dl, due);
                     dl = 0;
                 }
                 i += 188;
@@ -934,11 +968,12 @@ static void *reg_reader(void *arg)
         r->by_last = 0;                             /* T-436: an outage is not a stall */
         r->rd_last  = 0;                            /* T-441: nor a sparse PCR */
         r->stop_max = INT64_MAX / 2;
-        cc_reset(r);                                /* T-630: the measure starts again (its clock stays) */
-        r->cc_last_wc = 0;
-        r->cc_vpid    = -1;
-        r->cc_dts_has = 0;
-        r->cc_dts_wc  = av_gettime_relative();
+        cc_reset(r);                                /* T-630: the measure starts again (its clock and video PID stay) */
+        r->cc_last_wc   = 0;
+        r->cc_dts_has   = 0;                        /* the first timestamp after it is taken whatever its value */
+        r->cc_dts_wc    = av_gettime_relative();
+        r->cc_stop_pend = INT64_MAX / 2;            /* the reopen sentinel, as stop_max: attached to that timestamp */
+        r->cc_flow      = 0;
     }
     return NULL;
 }
