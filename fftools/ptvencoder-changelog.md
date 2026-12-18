@@ -5,6 +5,36 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre12 — 2.3.0-pre11 + the regulator paces a source whose PCR wanders against its pictures by the pictures' clock (T-630)
+
+**T-630: three clocks, the odd one out is the faulty one.** Some sources' PCR keeps time against the arrivals (so T-441's
+no-clock rules pass it) but wanders against their own video DTS (glo-8 ForwardOps: PCR vs arrival 2.1 s, the pictures vs
+arrival 0.35 s; NATiV: 4.5 s vs 1.6 s). Paced by that PCR, the regulator's hold re-imposed the wander on the pictures:
+`[PTV-TL]` slips ("the picture came late") and repeated pictures (ForwardOps 30 min replay on pre11: 11-29 slips, 16-39
+repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from the pictures: 0 and 0.
+- Per 2 s bin the regulator keeps the earliest PCR - arrival and the smallest video DTS - arrival (the first video PID;
+  its PTS when a PES has no DTS). At every bin close, over the last 2 min of bins (from 30 s on): the DTS - PCR range
+  above 1.2 s AND the PCR - arrival range larger than the DTS - arrival range, 5 closes in a row (10 s) = the PCR is the
+  odd one. WARNING `[PTV-REG] inK its PCR wanders against its pictures (PCR vs arrival X s, pictures vs arrival Y s over
+  N s) — paced by the pictures' clock`.
+- From then on the schedule takes, in place of each PCR, the pictures' own timestamps (the latest video DTS), as an
+  ingest that rebuilds the PCR from the pictures would: an arrival stall is held through by the hold, a hole or a jump is
+  classified as with the PCR. The switch is taken as a PCR jump (the schedule continues). What is already held is
+  re-timed to the arrivals, no datagram later than before, and the hold drops by how far the DTS - PCR lagged behind
+  its 2 min maximum (`held A -> B s` on the line; that much held content leaves at once — earlier content, absorbed by
+  the output queues): without it the 8 s already held still carried the wander (4 min replay: 3 slips right after the
+  switch). The servo's window restarts; the PCR's rate measure is withdrawn and T-471 measures the arrivals against the
+  pictures' timestamps with its own quality check.
+- Back on the PCR after 10 min measured (fresh bins only) with the DTS - PCR range below 0.75 s: `[PTV-REG] inK its PCR
+  has followed its pictures for 10 min — paced by the PCR again`; at once after 5 s without video timestamps: `[PTV-REG]
+  inK no video timestamps for 5 s — paced by the PCR again` (both a jump: the schedule continues).
+- A source whose pictures are the odd one (a DTS step, video DTS swinging against a good PCR: Reelz, Mysteria) stays on
+  its PCR. A real PCR jump, a video PID change or a reopen restarts the measure. Replays (recorded arrivals, -regulate 8):
+  ForwardOps 30 min / 4 min and NATiV 30 min as listed above went to 0 slips after the switch (NATiV: 2 slips at 34 s,
+  before the rule can judge); Reelz and the rebuilt-PCR controls never switch. T-441 decides first: an input it
+  passes unregulated is not switched. `PTV_DIAG`: `[PTV-REGDIAG] … clock content`. `PTV_NO_REG_CONTENTCLOCK=1` = never
+  switched (2.3.0-pre11).
+
 ## 2.3.0-pre11 — 2.3.0-pre10 + a reopen that finds the streams in another order (T-620) + declared-audio fixes
 
 **T-620: a reopen finds the source's streams by PID.** Single input. A stream born after the open (a PMT update: a new

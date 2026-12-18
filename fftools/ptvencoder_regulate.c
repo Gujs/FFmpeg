@@ -62,7 +62,21 @@
  *   up to D (at most 1 %, T-567; ~1 min for D 0.5 s) — no step. Permanent, a glitch switched for good (cor-3 pre11: Western Bound
  *   Port. on a PCR step, T-443; TruBLU on a third PCR gap inside 5 min of source damage, 7 such gaps in 3 h otherwise,
  *   never three in 60 s) and over months every channel would end unregulated; Heartland's and Sportz's PCR never
- *   look like a clock for 10 min, so they stay as they arrive. */
+ *   look like a clock for 10 min, so they stay as they arrive.
+ * - 2.3 T-630: a PCR that keeps time against the arrivals but wanders against the pictures is not paced by — paced by
+ *   it, the hold re-imposes the wander on the pictures (ForwardOps: PCR vs arrival 2.1 s, the pictures vs arrival
+ *   0.35 s; the timeline slipped 11-29 times in 30 min, 16-39 pictures repeated; the same bytes with the PCR rebuilt
+ *   from the pictures: 0 and 0). Three clocks — the arrivals, the PCR, the video DTS: the odd one out is the faulty one.
+ *   Per 2 s bin, the earliest PCR - arrival and the smallest DTS - arrival; judged at every bin close over the last
+ *   2 min (from 30 s on): the DTS - PCR range above 1.2 s AND the PCR - arrival range larger than the DTS - arrival
+ *   range at 5 closes in a row (10 s) = the PCR is the odd one; from then on the schedule takes, in place of each PCR,
+ *   the pictures' own timestamps (the latest video DTS) — what an ingest that rebuilds the PCR from the pictures
+ *   delivers: arrival stalls are held through, holes and jumps classified as with the PCR. A source whose pictures are
+ *   the odd one (a DTS step, a wandering DTS) stays on its PCR. The switch in and out is taken as a PCR jump (the
+ *   schedule continues); at the switch in, the hold drops by how far the DTS - PCR lags its window maximum (cc_retime).
+ *   Back on the PCR after 10 min with the DTS - PCR range below 0.75 s, or at once after 5 s without video timestamps.
+ *   T-441 decides first (an input its rules unregulate is not switched). PTV_NO_REG_CONTENTCLOCK=1: never switched (the
+ *   2.3.0-pre11 behaviour). */
 
 #include <math.h>
 #include <stdarg.h>
@@ -100,9 +114,16 @@
 #define REG_FE_RMS   40000                          /* T-471: the fit's largest residual RMS (us) to be a measure */
 #define REG_ADV_WIN  10                             /* 2.3 T-552: the -regulate advice reads the last 10 one-minute windows */
 #define REG_ADV_CAP  12000000                       /* T-552: the largest D it advises (us) = the bank ceiling's default */
+#define REG_CC_NB    60                             /* 2.3 T-630: bins judged (2 min of REG_FE_BIN) */
+#define REG_CC_MIN   15                             /* T-630: bins before it judges (30 s) */
+#define REG_CC_IN    1200000                        /* T-630: the DTS - PCR range that switches to the pictures' clock (us) */
+#define REG_CC_OUT   750000                         /* T-630: below it for REG_CC_BACK = back on the PCR (us) */
+#define REG_CC_BACK  600000000                      /* T-630 (us) */
+#define REG_CC_RUN   5                              /* T-630: bin closes in a row (10 s) */
 
 typedef struct RegItem {
     int64_t due;
+    int64_t wc;                                     /* 2.3 T-630: its arrival (wall) */
     int     len;
     uint8_t data[REG_DGRAM];
 } RegItem;
@@ -148,6 +169,11 @@ typedef struct Regulator {
     _Atomic int64_t fe_ppm_pub;                     /* + = the source's clock runs fast */
     _Atomic int     fe_ok_pub;
     _Atomic int64_t fe_se_pub, fe_pub_wc;           /* rc8: the slope's standard error (ppm); when last published */
+    /* 2.3 T-630: does the PCR follow the pictures (reader thread only) */
+    int             cc_off, cc_on, cc_jump, cc_pend, cc_why, cc_cnt, cc_vpid, cc_n, cc_head, cc_pa_has, cc_da_has, cc_dts_has;
+    int64_t         cc_pcr_u, cc_last_pcr, cc_last_wc, cc_dts_u, cc_dts_wc, cc_bin_t, cc_pa, cc_da, cc_good, cc_back;
+    int64_t         cc_x[REG_CC_NB], cc_pab[REG_CC_NB], cc_dab[REG_CC_NB];
+    double          cc_lg[3];                       /* the switch line's PCR / pictures vs arrival ranges and span (s) */
 } Regulator;
 
 static Regulator  *regs[PTV_MAX_INPUT];
@@ -373,6 +399,218 @@ int ptv_regulate_rate(int k, int64_t *ppm, int64_t *se)
     return 1;
 }
 
+/* 2.3 T-630 */
+static void cc_reset(Regulator *r)                  /* a new PCR line / video PID / a reopen: the measure starts again */
+{
+    r->cc_n = r->cc_head = r->cc_cnt = r->cc_pa_has = r->cc_da_has = 0;
+    r->cc_bin_t = 0;
+}
+
+/* the switch re-times what is held (its content arrived while the PCR still paced it): each datagram at its arrival +
+ * H. The output's timeline took its delay while the PCR paced the pictures, so the new schedule puts them as early
+ * against their DTS as the earliest of the window: H = the current hold less back (how far the DTS - PCR now sits
+ * below its window maximum), and no datagram leaves later than the PCR had it (H <= the shortest hold held), none
+ * before now (H >= 0) — the hold drops by up to back, and that much held content leaves at once (earlier content: the
+ * output queues absorb it). The 4 min ForwardOps replay: the switch at 80 s with 9 s held slipped the timeline 3 times
+ * on content that had arrived before it. The schedule continues from H; the servo refills the rest of D at most 1 %
+ * slow (T-567). Returns H. */
+static int64_t cc_retime(Regulator *r, int64_t now, int64_t back)
+{
+    int64_t h = r->last_due - now - FFMAX(back, 0);
+    int i;
+    pthread_mutex_lock(&r->lock);
+    for (i = 0; i < r->n; i++) {
+        RegItem *it = &r->ring[(r->head + i) % r->cap];
+        h = FFMIN(h, it->due - it->wc);
+    }
+    h = FFMAX(h, 0);
+    for (i = 0; i < r->n; i++) {
+        RegItem *it = &r->ring[(r->head + i) % r->cap];
+        it->due = FFMIN(it->due, it->wc + h);
+    }
+    pthread_cond_signal(&r->cond);
+    pthread_mutex_unlock(&r->lock);
+    r->last_due = now + h;                          /* the jump continues the schedule from here */
+    return h;
+}
+
+/* a bin closes: kept if it saw both clocks; then judged — only on a fresh pair (a bin without the pictures or the PCR
+ * moves no decision and interrupts the 10 min back to the PCR); a bin older than the window no longer counts. A decision
+ * is applied at the next PCR (cc_apply), after the datagram being built has been queued */
+static void cc_close(Regulator *r, int64_t now)
+{
+    int64_t pmin, pmax, dmin, dmax, qmin, qmax, x0;
+    int i, n, fresh = r->cc_pa_has && r->cc_da_has;
+    if (fresh) {
+        r->cc_x[r->cc_head]   = r->cc_bin_t;
+        r->cc_pab[r->cc_head] = r->cc_pa;
+        r->cc_dab[r->cc_head] = r->cc_da;
+        r->cc_head = (r->cc_head + 1) % REG_CC_NB;
+        r->cc_n    = FFMIN(r->cc_n + 1, REG_CC_NB);
+    }
+    r->cc_pa_has = r->cc_da_has = 0;
+    r->cc_bin_t  = now;
+    while (r->cc_n && now - r->cc_x[(r->cc_head - r->cc_n + REG_CC_NB) % REG_CC_NB] > (REG_CC_NB + 5) * REG_FE_BIN)
+        r->cc_n--;
+    if (r->cc_off)
+        return;
+    if ((n = r->cc_n) < REG_CC_MIN)
+        r->cc_cnt = 0;
+    if (!fresh || n < REG_CC_MIN) {
+        r->cc_good = now;                           /* back on the PCR only after 10 min MEASURED */
+        return;
+    }
+    pmin = dmin = qmin = INT64_MAX;
+    pmax = dmax = qmax = INT64_MIN;
+    x0 = r->cc_x[(r->cc_head - n + REG_CC_NB) % REG_CC_NB];
+    for (i = 0; i < n; i++) {
+        int j = (r->cc_head - n + i + REG_CC_NB) % REG_CC_NB;
+        int64_t p = r->cc_pab[j], d = r->cc_dab[j];
+        pmin = FFMIN(pmin, p);     pmax = FFMAX(pmax, p);
+        dmin = FFMIN(dmin, d);     dmax = FFMAX(dmax, d);
+        qmin = FFMIN(qmin, d - p); qmax = FFMAX(qmax, d - p);
+    }
+    if (!r->cc_on) {
+        r->cc_cnt = !r->untrusted && qmax - qmin > REG_CC_IN && pmax - pmin > dmax - dmin ? r->cc_cnt + 1 : 0;
+        if (r->cc_cnt >= REG_CC_RUN) {
+            int jl = (r->cc_head - 1 + REG_CC_NB) % REG_CC_NB;
+            r->cc_pend  = 1;
+            r->cc_back  = qmax - (r->cc_dab[jl] - r->cc_pab[jl]);
+            r->cc_lg[0] = (pmax - pmin) / 1e6;
+            r->cc_lg[1] = (dmax - dmin) / 1e6;
+            r->cc_lg[2] = (r->cc_x[jl] - x0) / 1e6 + 2;
+        }
+        return;
+    }
+    if (qmax - qmin >= REG_CC_OUT)
+        r->cc_good = now;
+    else if (now - r->cc_good >= REG_CC_BACK) {
+        r->cc_pend = -1;
+        r->cc_why  = 0;
+    }
+}
+
+static void cc_tick(Regulator *r, int64_t now)
+{
+    if (!r->cc_bin_t)
+        r->cc_bin_t = now;
+    else if (now - r->cc_bin_t >= REG_FE_BIN)
+        cc_close(r, now);
+}
+
+/* every PCR on the regulated PID (its real value, whatever the schedule takes). A jump is classified before the bin
+ * closes: the measure starts again without judging the bin the jump fell in */
+static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
+{
+    int64_t o;
+    if (r->cc_last_wc) {
+        int64_t d = pcr - r->cc_last_pcr, dus;
+        if (d < -(1LL << 32))
+            d += 1LL << 33;
+        else if (d > 1LL << 32)
+            d -= 1LL << 33;
+        dus = av_rescale(d, 1000000, 90000);
+        if ((d < -9000 || d > 90000) &&             /* a jump (reg_schedule's rule), not a hole */
+            !(d > 90000 && FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4)))
+            cc_reset(r);
+        r->cc_pcr_u += d;
+    } else
+        r->cc_pcr_u = pcr;
+    r->cc_last_pcr = pcr;
+    r->cc_last_wc  = now;
+    cc_tick(r, now);
+    o = av_rescale(r->cc_pcr_u, 1000000, 90000) - now;
+    if (!r->cc_pa_has || o < r->cc_pa) {
+        r->cc_pa     = o;
+        r->cc_pa_has = 1;
+    }
+}
+
+/* a video PES start: its DTS (its PTS when it has none), unwrapped next to the PCR */
+static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
+{
+    int pid = ((p[1] & 0x1f) << 8) | p[2], o = 4, f;
+    int64_t t, q;
+    if (!(p[1] & 0x40) || !(p[3] & 0x10))
+        return;
+    if (p[3] & 0x20)
+        o += 1 + p[4];
+    if (o + 14 > 188 || p[o] || p[o + 1] || p[o + 2] != 1 || (p[o + 3] & 0xf0) != 0xe0)
+        return;
+    if (pid != r->cc_vpid) {                        /* the first video PID; another once it has had none for 5 s */
+        if (r->cc_vpid >= 0 && now - r->cc_dts_wc < 5000000)
+            return;
+        r->cc_vpid = pid;
+        cc_reset(r);
+    }
+    f = p[o + 7] & 0xc0;
+    if (f == 0xc0 && o + 19 <= 188 && p[o + 8] >= 10)
+        o += 14;
+    else if (f == 0x80 && p[o + 8] >= 5)
+        o += 9;
+    else                                            /* no timestamp, or not all of it in this packet */
+        return;
+    if (!(p[o] & 1) || !(p[o + 2] & 1) || !(p[o + 4] & 1))   /* the marker bits */
+        return;
+    t = ((int64_t)(p[o] >> 1 & 7) << 30) | (p[o + 1] << 22) | ((p[o + 2] >> 1) << 15) | (p[o + 3] << 7) | (p[o + 4] >> 1);
+    r->cc_dts_wc = now;
+    if (!r->cc_last_wc)                             /* no PCR yet */
+        return;
+    t += (r->cc_pcr_u - t) / (1LL << 33) * (1LL << 33);
+    while (t - r->cc_pcr_u > 1LL << 32)
+        t -= 1LL << 33;
+    while (r->cc_pcr_u - t > 1LL << 32)
+        t += 1LL << 33;
+    r->cc_dts_u   = t;
+    r->cc_dts_has = 1;
+    cc_tick(r, now);
+    q = av_rescale(t, 1000000, 90000) - now;
+    if (!r->cc_da_has || q < r->cc_da) {
+        r->cc_da     = q;
+        r->cc_da_has = 1;
+    }
+}
+
+/* at a PCR, the datagram being built already queued: the decision of the last bin close. In: the schedule takes the
+ * pictures' own timestamps (the latest video DTS) in place of the PCR — a stall in the arrivals is then held through
+ * by the hold as with a good PCR, a hole or a jump is classified as with the PCR. The switch is taken as a PCR jump
+ * (the schedule continues from H, see cc_retime); the servo's window restarts and the PCR's rate measure is withdrawn
+ * (T-471 then measures the arrivals against the pictures' timestamps, with its own quality check) */
+static void cc_apply(Regulator *r, int64_t now)
+{
+    int64_t h0 = r->last_due - now, h;
+    if (r->cc_on && now - r->cc_dts_wc > 5000000) { /* the pictures' timestamps stopped */
+        r->cc_pend = -1;
+        r->cc_why  = 1;
+    }
+    if (!r->cc_pend)
+        return;
+    if (r->cc_pend > 0 && !r->cc_on && !r->untrusted && r->cc_dts_has && r->last_due != AV_NOPTS_VALUE) {
+        r->cc_on   = 1;
+        r->cc_good = now;
+        h = cc_retime(r, now, r->cc_back);
+        av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR wanders against its pictures (PCR vs arrival %.1f s, "
+               "pictures vs arrival %.1f s over %.0f s) — paced by the pictures' clock (held %.1f -> %.1f s)\n", r->k,
+               r->cc_lg[0], r->cc_lg[1], r->cc_lg[2], h0 / 1e6, h / 1e6);
+    } else if (r->cc_pend < 0 && r->cc_on) {
+        r->cc_on  = 0;
+        r->cc_cnt = 0;
+        if (r->cc_why)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d no video timestamps for 5 s — paced by the PCR again\n", r->k);
+        else
+            av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR has followed its pictures for %g min — paced by the PCR "
+                   "again\n", r->k, REG_CC_BACK / 6e7);
+    } else {
+        r->cc_pend = 0;
+        return;
+    }
+    r->cc_pend = 0;
+    r->cc_jump = 1;                                 /* taken as a PCR jump: the schedule continues */
+    r->sv_win  = 0;
+    r->fe_ok   = 0;
+    atomic_store_explicit(&r->fe_ok_pub, 0, memory_order_relaxed);
+}
+
 /* 2.2 T-441: the PCR is no clock to pace by: what is held leaves now, every later packet as it arrives (T-444: until
  * its PCR is a clock again for REG_RETRUST) */
 static av_printf_format(3, 4) void reg_untrust(Regulator *r, int64_t now, const char *fmt, ...)
@@ -436,8 +674,8 @@ static void reg_servo(Regulator *r, int64_t wait, int64_t now)
             r->sv_rho = 0;
         if (g_diag)
             av_log(NULL, AV_LOG_INFO, "[PTV-REGDIAG] in%d earliest waited %.3f s (D %.3f) rho %+"PRId64"ppm held %d "
-                   "clock %+"PRId64"ppm%s (%d bins)\n", r->k, r->sv_max / 1e6, r->delay / 1e6, r->sv_rho, r->n,
-                   r->fe_ppm, r->fe_ok ? "" : "?", r->fe_n);
+                   "clock %+"PRId64"ppm%s (%d bins)%s\n", r->k, r->sv_max / 1e6, r->delay / 1e6, r->sv_rho, r->n,
+                   r->fe_ppm, r->fe_ok ? "" : "?", r->fe_n, r->cc_on ? " clock content" : "");
         r->sv_win = now;
         r->sv_max = wait;
     }
@@ -510,7 +748,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
         if (d < -(1LL << 32))
             d += 1LL << 33;                         /* the 33-bit wrap */
         dus = av_rescale(d, 1000000, 90000);
-        if (d > 90000 && FFABS(gap - dus) <= FFMAX(500000, dus / 4)) {
+        if (!r->cc_jump && d > 90000 && FFABS(gap - dus) <= FFMAX(500000, dus / 4)) {
             /* 2.2 T-437: the arrivals stopped as long as the PCR jumped — content lost in real time (an origin that skips
              * a segment: glo-3 SOFAST, a 5.1-5.6 s stop + the same PCR jump every ~30 s, 7 of 7 within 0.02 s). Kept on
              * its schedule: the hole plays at its moment and the hold stays D. Continuing the schedule here ate the hold at
@@ -531,7 +769,8 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
                        "kept on its schedule (%.1f s held)\n", r->k, dus / 1e6, (r->anchor_t + av_rescale(r->acc, 1000000,
                        90000) - now) / 1e6);
             }
-        } else if (d < -9000 || d > 90000) {        /* a jump: continue the schedule (see the top) */
+        } else if (r->cc_jump || d < -9000 || d > 90000) {   /* a jump: continue the schedule (see the top);
+                                                     * T-630: also the switch to / from the pictures' clock */
             /* 2.2 T-443: a step back of less than 0.1 s is the PCR's jitter, not a jump. WB Int / Port (cor-3,
              * fixture-media/cap-t443-3h) arrive at real time (arrival - PTS within 0.1 s) but their PCR wanders up to
              * +-1 s against both, in steps of -1.4 to -9.8 ms and +1.06 / +1.17 s, on a packet 0.5-1.9 s behind its
@@ -542,7 +781,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             fe_reset(r);                            /* T-471: a new PCR line (the last measure stays published) */
             if (!r->untrusted)
                 fe_feed(r, 0, now);
-            if (!r->untrusted && now - r->jump_log_wc >= 10000000) {
+            if (!r->cc_jump && !r->untrusted && now - r->jump_log_wc >= 10000000) {   /* T-630: its own line */
                 r->jump_log_wc = now;
                 av_log(NULL, AV_LOG_INFO, "[PTV-REG] in%d PCR jump %+.1f s — schedule continued (%.1f s held)\n",
                        r->k, d / 90000.0, (r->anchor_t - now) / 1e6);
@@ -559,13 +798,14 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
     r->last_pcr    = pcr;
     r->last_pcr_wc = now;
     r->pid_moved   = 0;
+    r->cc_jump     = 0;
     r->last_due    = r->anchor_t + av_rescale(r->acc, 1000000, 90000);
     reg_servo(r, r->last_due - now, now);
     if (r->untrusted && now - r->bad_wc >= r->retrust)
         reg_retrust(r, now);
 }
 
-static void reg_push(Regulator *r, const uint8_t *data, int len, int64_t due)
+static void reg_push(Regulator *r, const uint8_t *data, int len, int64_t due, int64_t now)
 {
     RegItem *it;
     pthread_mutex_lock(&r->lock);
@@ -593,6 +833,7 @@ static void reg_push(Regulator *r, const uint8_t *data, int len, int64_t due)
     }
     it = &r->ring[(r->head + r->n) % r->cap];
     it->due = due;
+    it->wc  = now;
     it->len = len;
     memcpy(it->data, data, len);
     r->n++;
@@ -631,12 +872,15 @@ static void *reg_reader(void *arg)
                     i++;
                     continue;
                 }
+                cc_pes(r, p, now);                  /* T-630 */
                 if ((pcr = ts_pcr(r, p, now)) >= 0) {
                     if (dl) {                       /* a PCR'd packet starts a new datagram at its own time */
-                        reg_push(r, dg, dl, due);
+                        reg_push(r, dg, dl, due, now);
                         dl = 0;
                     }
-                    reg_schedule(r, pcr, now);      /* T-444: also while untrusted — is it a clock again? */
+                    cc_pcr(r, pcr, now);            /* T-630: the measure, then the clock the schedule takes */
+                    cc_apply(r, now);
+                    reg_schedule(r, r->cc_on ? r->cc_dts_u & ((1LL << 33) - 1) : pcr, now);   /* T-444: also untrusted */
                     due = r->last_due;
                 }
                 if (r->untrusted)
@@ -652,7 +896,7 @@ static void *reg_reader(void *arg)
                 memcpy(dg + dl, p, 188);
                 dl += 188;
                 if (dl == REG_DGRAM) {
-                    reg_push(r, dg, dl, due);
+                    reg_push(r, dg, dl, due, now);
                     dl = 0;
                 }
                 i += 188;
@@ -665,6 +909,11 @@ static void *reg_reader(void *arg)
         r->by_last = 0;                             /* T-436: an outage is not a stall */
         r->rd_last  = 0;                            /* T-441: nor a sparse PCR */
         r->stop_max = INT64_MAX / 2;
+        cc_reset(r);                                /* T-630: the measure starts again (its clock stays) */
+        r->cc_last_wc = 0;
+        r->cc_vpid    = -1;
+        r->cc_dts_has = 0;
+        r->cc_dts_wc  = av_gettime_relative();
     }
     return NULL;
 }
@@ -758,6 +1007,8 @@ char *ptv_regulate_start(const char *url, int64_t delay_us, int k)
     r->pcr_pid  = -1;
     r->anchor_t = AV_NOPTS_VALUE;
     r->last_due = AV_NOPTS_VALUE;                   /* T-436: no schedule yet */
+    r->cc_vpid  = -1;
+    r->cc_off   = !!getenv("PTV_NO_REG_CONTENTCLOCK");   /* T-630: never switched (the 2.3.0-pre11 behaviour) */
     r->retrust  = getenv("PTV_TEST_REG_RETRUST") ? atoi(getenv("PTV_TEST_REG_RETRUST")) * 1000000LL : REG_RETRUST;
     r->cap_max  = (int)((delay_us / 1000000 + 10) * 2000);   /* D + 10 s at up to ~20 Mb/s */
     r->cap      = FFMIN(REG_CAP0, r->cap_max);      /* T-439: grows as it fills */

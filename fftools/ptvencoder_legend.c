@@ -590,7 +590,17 @@ void ptv_print_log_legend(void)
         "                 (not regulated); 'regulated again' (2.2.0-pre12) = its PCR was a clock for\n"
         "                 10 min, the hold builds back up to D over ~1 min; 'PCR moved: pid A -> B' = the\n"
         "                 source's PCR changed PID, the schedule follows it; 'no PCR in 5 s — passing the\n"
-        "                 input through' = no PCR in the first 5 s: the input passes delayed by D, not regulated\n");
+        "                 input through' = no PCR in the first 5 s: the input passes delayed by D, not regulated;\n"
+        "                 'its PCR wanders against its pictures (PCR vs arrival X s, pictures vs arrival Y s\n"
+        "                 over N s) — paced by the pictures' clock' (2.3.0-pre12 T-630) = its PCR keeps time\n"
+        "                 against the arrivals but its video DTS swings more than 1.2 s against it while\n"
+        "                 the pictures follow the arrivals: paced by that PCR the pictures would come late\n"
+        "                 (timeline slips, repeats); the schedule takes the pictures' own timestamps (video\n"
+        "                 DTS) instead; 'held A -> B s' = the hold drops by how far the PCR lagged behind the\n"
+        "                 pictures, that much leaves at once (PTV_DIAG: [PTV-REGDIAG] '... clock content');\n"
+        "                 'its PCR has followed its pictures for 10 min — paced by the PCR again' / 'no video\n"
+        "                 timestamps for 5 s — paced by the PCR again' = back on the PCR, the schedule\n"
+        "                 continues. PTV_NO_REG_CONTENTCLOCK=1 = never switched\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CUSHION]  adaptive cushion tier moves + BANK escalations (target, sizing rationale)\n"
         "  [PTV-CUSHREL]  (1.0.1-pre10) raised cushion tier released: frame_q starved >=60s with\n"
