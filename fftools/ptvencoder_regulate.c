@@ -194,8 +194,10 @@ typedef struct Regulator {
     int64_t         cc_credit, cc_cu, cc_cumax, cc_credit_wc;   /* a continuation the pictures came back behind (us):
                                                      * paid by their net catch-up beyond its best so far (content minus
                                                      * arrivals since then), for 60 s at most */
-    int             cc_pjump;                       /* the PCR jumped since the last content step was taken (a splice:
-                                                     * its content step is no catch-up, Codex round 11b) */
+    int             cc_pjump, cc_pts_only;          /* the PCR jumped across a stop (>= 1 s) and the content step after
+                                                     * it is not taken yet (a splice: no catch-up, Codex round 11b/c);
+                                                     * the video's timestamp is a PTS (no DTS) */
+    int64_t         cc_pjump_wc;                    /* when that PCR arrived */
     int             cc_charged;                     /* the window's phase was taken off the hold at a switch in: a
                                                      * switch back in on the same window (after a forced exit) re-times
                                                      * without a second cut */
@@ -576,7 +578,10 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
         if ((d < -9000 || d > 90000) &&             /* a jump (reg_schedule's rule), not a hole */
             !(d > 90000 && FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4))) {
             cc_reset(r);
-            r->cc_pjump = 1;
+            if (r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4) {   /* across a stop: a splice there */
+                r->cc_pjump    = 1;
+                r->cc_pjump_wc = now;
+            }
         }
         r->cc_ph_cur = 0;
         if (r->cc_on && r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4 && d > 90000 &&
@@ -627,6 +632,8 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
             r->cc_exit = 1;                         /* exit no reset cancels; a reopen's outage rule comes first) */
     }
     f = p[o + 7] & 0xc0;
+    r->cc_pts_only = f == 0x80;                     /* a PTS for DTS: B-frames may reorder it (a back step of a few
+                                                     * frames is no new line there) */
     if (f == 0xc0 && o + 19 <= 188 && p[o + 8] >= 10)
         o += 14;
     else if (f == 0x80 && p[o + 8] >= 5)
@@ -643,8 +650,9 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
         t -= 1LL << 33;
     while (r->cc_pcr_u - t > 1LL << 32)
         t += 1LL << 33;
-    if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - 9000) {   /* advancing (or a step back > 0.1 s = a new
-                                                     * line: a DTS never reorders, Fable review); a repeat is not taken */
+    if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - (r->cc_pts_only ? 90000 : 9000)) {   /* advancing
+                                                     * (or a step back > 0.1 s = a new line: a DTS never reorders, Fable
+                                                     * review; a PTS standing in for it > 1 s); a repeat is not taken */
         if (r->cc_dts_has && t < r->cc_dts_u)
             cc_reset(r);                            /* a new line: the measure starts again */
         r->cc_dts_u    = t;
@@ -883,7 +891,7 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             fe_feed(r, 0, now);
     } else {
         int64_t d = pcr - r->last_pcr, gap = now - r->last_pcr_wc, dus, dt, dtus;
-        int cc = r->cc_on && !r->cc_jump && r->cc_evid, track = 0;
+        int cc = r->cc_on && !r->cc_jump && r->cc_evid, track = 0, made = 0;
         if (cc) {                                   /* T-630: the step's evidence is the pictures' own: the arrival gap
                                                      * and the longest stop between the two timestamps' arrivals */
             gap  = r->cc_gap;
@@ -960,17 +968,20 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
             r->acc      = 0;
             /* T-630: pictures back behind the continuation (they were late, not lost): that much is paid — their
              * catch-up does not pay it again. Any other jump: a new line, nothing owed */
-            if (cc && !r->cc_jump && d < -9000 && dt >= -9000 && dt <= 90000)
-                r->cc_credit = -dus;
-            else if (!(cc && !r->cc_jump && dt > 90000 && r->cc_credit > 0))
-                r->cc_credit = 0;                   /* (a splice forward keeps a credit owed: the pictures' lag behind
-                                                     * their arrivals is the delivery's, not the content line's) */
-            r->cc_cu = r->cc_cumax = 0;
-            r->cc_credit_wc = now;
+            if (cc && !r->cc_jump && d < -9000 && dt >= -9000 && dt <= 90000) {
+                r->cc_credit    = -dus;
+                r->cc_cu        = r->cc_cumax = 0;
+                r->cc_credit_wc = now;
+                made            = 1;
+            } else if (!(cc && !r->cc_jump && dt > 90000 && r->cc_credit > 0 &&
+                         now - r->cc_credit_wc <= 60000000))
+                r->cc_credit = 0;                   /* (a splice forward keeps a credit owed — its deadline and its
+                                                     * net catch-up: the pictures' lag behind their arrivals is the
+                                                     * delivery's, not the content line's) */
             fe_reset(r);                            /* T-471: a new PCR line (the last measure stays published) */
             if (!r->untrusted)
                 fe_feed(r, 0, now);
-            if (!r->cc_jump && !r->cc_credit && !r->untrusted && now - r->jump_log_wc >= 10000000) {   /* T-630 */
+            if (!r->cc_jump && !made && !r->untrusted && now - r->jump_log_wc >= 10000000) {   /* T-630 */
                 r->jump_log_wc = now;
                 if (cc)
                     av_log(NULL, AV_LOG_INFO, "[PTV-REG] in%d pictures' timestamps jump %+.1f s — schedule continued "
@@ -997,8 +1008,9 @@ static void reg_schedule(Regulator *r, int64_t pcr, int64_t now)
     r->last_pcr_wc = now;
     r->pid_moved   = 0;
     r->cc_jump     = 0;
-    if (r->cc_evid)
-        r->cc_pjump = 0;                            /* the content step after the PCR's jump was taken */
+    if (r->cc_evid && r->cc_fed_wc >= r->cc_pjump_wc)
+        r->cc_pjump = 0;                            /* the content step after the PCR's jump was taken (a timestamp
+                                                     * seen before it, still pending, does not clear it) */
     r->cc_evid     = 0;
     r->cc_direct   = 0;
     r->last_due    = r->anchor_t + av_rescale(r->acc, 1000000, 90000);
