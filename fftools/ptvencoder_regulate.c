@@ -67,14 +67,19 @@
  *   it, the hold re-imposes the wander on the pictures (ForwardOps: PCR vs arrival 2.1 s, the pictures vs arrival
  *   0.35 s; the timeline slipped 11-29 times in 30 min, 16-39 pictures repeated; the same bytes with the PCR rebuilt
  *   from the pictures: 0 and 0). Three clocks — the arrivals, the PCR, the video DTS: the odd one out is the faulty one.
- *   Per 2 s bin, the earliest PCR - arrival and the smallest DTS - arrival; judged at every bin close over the last
- *   2 min (from 30 s on): the DTS - PCR range above 1.2 s AND the PCR - arrival range larger than the DTS - arrival
- *   range at 5 closes in a row (10 s) = the PCR is the odd one; from then on the schedule takes, in place of each PCR,
+ *   Per 2 s bin: whether they wander = the lowest DTS - PCR in the stream itself (each picture against a PCR of the
+ *   last 0.2 s); which one wanders = the earliest PCR - arrival and the earliest DTS - arrival. Judged at every bin
+ *   close over the last 2 min (from 30 s on), each as its 5th-95th percentile spread: the DTS - PCR spread above 1.2 s
+ *   AND the PCR - arrival spread larger than the DTS - arrival spread at 5 closes in a row (10 s) = the PCR is the odd
+ *   one (the DTS running over 1 s ahead of the PCR between measured pictures while the PCR ran under 0.5 s is a
+ *   relabel: taken out of the measure, which goes on); from then on the schedule takes, in place of each PCR,
  *   the pictures' own timestamps (the latest video DTS) — what an ingest that rebuilds the PCR from the pictures
  *   delivers: arrival stalls are held through, holes and jumps classified as with the PCR. A source whose pictures are
  *   the odd one (a DTS step, a wandering DTS) stays on its PCR. The switch in and out is taken as a PCR jump (the
- *   schedule continues); at the switch in, the hold drops by how far the DTS - PCR lags its window maximum (cc_retime).
- *   Back on the PCR after 10 min with the DTS - PCR range below 0.75 s, or at once after 5 s without video timestamps.
+ *   schedule continues); at the switch in, the hold drops by how far the DTS - PCR now lags its window's 95th
+ *   percentile (cc_retime; not again within 2 min on the same measure). Content mode is renewed while the DTS - PCR
+ *   spread stays at 0.75 s or more and the PCR is still the worse clock; otherwise back on the PCR after 10 min — at
+ *   once after 5 s without video timestamps, a video PID change or a reopen.
  *   T-441 decides first (an input its rules unregulate is not switched). PTV_NO_REG_CONTENTCLOCK=1: never switched (the
  *   2.3.0-pre11 behaviour). */
 
@@ -184,8 +189,8 @@ typedef struct Regulator {
     int             cc_evid;                        /* this step carries the content's evidence (a new timestamp) */
     int             cc_direct;                      /* this step is the continuation's: applied as it is */
     int64_t         cc_cont;                        /* the continuation fed while the video timestamps stand (90 kHz) */
-    int64_t         cc_prev_pcr, cc_exit_wc;        /* the PCR before the newest one (a forced exit re-bases on it);
-                                                     * when the last forced exit was */
+    int64_t         cc_prev_pcr;                    /* the PCR before the newest one (a forced exit re-bases on it) */
+    int64_t         cc_charged_wc;                  /* when the hold was last cut at a switch in */
     int64_t         cc_fx, cc_obs_fx, cc_fed_fx;    /* the input's flowing time (us; read steps < 1 s): now, at the
                                                      * newest DTS, at the DTS fed */
     int64_t         cc_ph, cc_obs_ph, cc_fed_ph, cc_ph_cur;   /* holes the PCR's own steps confirmed (us, a running
@@ -213,6 +218,10 @@ typedef struct Regulator {
     int64_t         cc_qa, cc_qab[REG_CC_NB];      /* round 12 redesign: the pictures' DTS - PCR in the stream itself
                                                      * (arrival-free), per bin its lowest */
     int             cc_qa_has;
+    int64_t         cc_doff;                        /* the relabel steps taken out of the measure (us): the pictures'
+                                                     * DTS is measured less them (Codex merged review) */
+    int64_t         cc_rl_dts, cc_rl_pcr;           /* the newest measured picture's DTS and its PCR (90 kHz, unwrapped) */
+    int             cc_rl_has;
     int64_t         cc_q_last, cc_q_dts, cc_qhi, cc_qbin;   /* the newest in-stream DTS - PCR sample (the phase now)
                                                      * and its DTS; at a decision: the window's 95th percentile and the
                                                      * last bin's lowest — the cut is taken at the switch (Codex) */
@@ -448,20 +457,11 @@ static void cc_reset(Regulator *r)                  /* a new PCR line / video PI
 {
     r->cc_n = r->cc_head = r->cc_cnt = r->cc_pa_has = r->cc_da_has = r->cc_qa_has = 0;
     r->cc_bin_t = 0;
-    r->cc_pend  = 0;
-    r->cc_charged = 0;                              /* a new window: its own phase */                                /* a decision on the old evidence is no decision */
+    r->cc_pend  = 0;                                /* a decision on the old evidence is no decision */
+    r->cc_charged = 0;                              /* a new window: its own phase */
+    r->cc_doff  = 0;
 }
 
-/* the switch re-times what is held (its content arrived while the PCR still paced it) by the new clock: each datagram at
- * now + H less how far its pictures' DTS lies before the current one — the content's own spacing (a stall the PCR had
- * already smoothed stays smoothed). The output's timeline took its delay while the PCR paced the pictures, so the new
- * schedule puts them as early against their DTS as the earliest of the window: H = the current hold less back (how far
- * the pictures now sit behind their earliest place against the PCR, i.e. the DTS - PCR below its window maximum). No
- * datagram leaves later than the PCR had it, none before now, none after the one behind it. The
- * hold drops by up to back, and that much held content leaves at once (earlier content: the output queues absorb it).
- * The 4 min ForwardOps replay: the switch at 80 s with 9 s held slipped the timeline 3 times on content that had
- * arrived before it. The schedule continues from H; the servo refills the rest of D at most 1 % slow (T-567). Returns
- * H. */
 static void cc_spread(Regulator *r, int64_t cus)
 {
     int i;
@@ -475,9 +475,6 @@ static void cc_spread(Regulator *r, int64_t cus)
     pthread_mutex_unlock(&r->lock);
 }
 
-/* T-630: what the late pictures' net catch-up beyond its best so far pays of their credit (us) — a content step of
- * step us over gap us of arrivals (arrival jitter nets out, spends nothing); a tracked real-time step counts with its
- * whole step, as any other (Codex round 11) */
 static void cc_cr_clear(Regulator *r)
 {
     r->cc_cr_n   = 0;
@@ -522,6 +519,9 @@ static void cc_owe(Regulator *r, int64_t us, int64_t now)
     r->cc_cu      = r->cc_cumax = 0;
 }
 
+/* T-630: what the late pictures' net catch-up beyond its best so far pays of their credit (us) — a content step of
+ * step us over gap us of arrivals (arrival jitter nets out, spends nothing); a tracked real-time step counts with its
+ * whole step, as any other (Codex round 11) */
 static int64_t cc_spend(Regulator *r, int64_t step, int64_t gap, int64_t now)
 {
     int64_t x = 0;
@@ -543,6 +543,16 @@ static int64_t cc_spend(Regulator *r, int64_t step, int64_t gap, int64_t now)
     return x;
 }
 
+/* the switch re-times what is held (its content arrived while the PCR still paced it) by the new clock: each datagram at
+ * now + H less how far its pictures' DTS lies before the current one — the content's own spacing (a stall the PCR had
+ * already smoothed stays smoothed). The output's timeline took its delay while the PCR paced the pictures, so the new
+ * schedule puts them as early against their DTS as the earliest of the window: H = the current hold less back (how far
+ * the pictures now sit behind their earliest place against the PCR, i.e. the DTS - PCR below its window maximum). No
+ * datagram leaves later than the PCR had it, none before now, none after the one behind it. The
+ * hold drops by up to back, and that much held content leaves at once (earlier content: the output queues absorb it).
+ * The 4 min ForwardOps replay: the switch at 80 s with 9 s held slipped the timeline 3 times on content that had
+ * arrived before it. The schedule continues from H; the servo refills the rest of D at most 1 % slow (T-567). Returns
+ * H. */
 static int64_t cc_retime(Regulator *r, int64_t now, int64_t back)
 {
     int64_t h = FFMAX(r->last_due - now - FFMAX(back, 0), 0), pdts = r->cc_dts_u, pdue = r->last_due;   /* (from the
@@ -714,6 +724,7 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
     } else {
         r->cc_pcr_u    = pcr;
         r->cc_prev_pcr = pcr;
+        r->cc_rl_has   = 0;                         /* a new PCR base: no relabel measured across it */
     }
     r->cc_last_pcr = pcr;
     r->cc_last_wc  = now;
@@ -781,22 +792,37 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
     } else                                          /* a repeat / a reordered smaller value: not a measure either */
         return;
     cc_tick(r, now);
-    q = av_rescale(t, 1000000, 90000) - now;
-    if (!r->cc_da_has || q > r->cc_da) {           /* the bin's earliest picture (round 12 redesign) */
-        r->cc_da     = q;
-        r->cc_da_has = 1;
-    }
     if (now - r->cc_last_wc <= 200000) {           /* DTS - PCR in the stream (both unwrapped next to each other), only
                                                      * against a PCR of the last 0.2 s (the spec: 0.1 s apart): the first
                                                      * pictures after a hole are not measured against the PCR before it
                                                      * (Codex, redesign review) */
-        q = av_rescale(t - r->cc_pcr_u, 1000000, 90000);
+        if (r->cc_rl_has && r->cc_pcr_u - r->cc_rl_pcr < 45000 && t - r->cc_rl_dts - (r->cc_pcr_u - r->cc_rl_pcr) > 90000)
+            r->cc_doff += av_rescale(t - r->cc_rl_dts - (r->cc_pcr_u - r->cc_rl_pcr), 1000000, 90000);   /* since the
+                                                     * last measured picture the DTS ran over 1 s ahead while the PCR
+                                                     * ran under 0.5 s: a relabel — the DTS stepped, it did not wander;
+                                                     * taken out of the measure, which goes on (a restart would delay a
+                                                     * due switch by its 30 s, dj70). Also one hidden in an arrival stall
+                                                     * (its PCR did not run either). A PCR that ran on (a video gap, a
+                                                     * hole: both measured against fresh PCRs) is no relabel — and a
+                                                     * relabel without a stall shows in the pictures' own arrival measure
+                                                     * (Codex merged review, checks 1-4). Real sources move DTS - PCR at
+                                                     * most 0.78 s picture to picture (Reelz, healthy PCR); wandering
+                                                     * PCRs 0.42 s (NATiV), 0.28 s (ForwardOps) */
+        r->cc_rl_dts = t;
+        r->cc_rl_pcr = r->cc_pcr_u;
+        r->cc_rl_has = 1;
+        q = av_rescale(t - r->cc_pcr_u, 1000000, 90000) - r->cc_doff;
         r->cc_q_last = q;
         r->cc_q_dts  = t;
         if (!r->cc_qa_has || q < r->cc_qa) {
             r->cc_qa     = q;
             r->cc_qa_has = 1;
         }
+    }
+    q = av_rescale(t, 1000000, 90000) - r->cc_doff - now;
+    if (!r->cc_da_has || q > r->cc_da) {           /* the bin's earliest picture (round 12 redesign) */
+        r->cc_da     = q;
+        r->cc_da_has = 1;
     }
 }
 
@@ -845,7 +871,6 @@ static void cc_apply(Regulator *r, int64_t now)
             }
         }
         r->cc_fed_ph = r->cc_ph;
-        r->cc_exit_wc = now;
     } else if (r->cc_pend && (r->stop_max >= 1000000 ||
                (r->cc_on && FFMAX(r->cc_stop_pend, r->cc_obs_stop) >= 1000000))) {
         return;                                     /* a transport stop not yet classified by the clock in use (the
@@ -854,8 +879,8 @@ static void cc_apply(Regulator *r, int64_t now)
     } else if (r->cc_pend < 0 && r->cc_on) {
         r->cc_on = 0;
         r->cc_charged = 0;                          /* recovered: a later wander is a new phase */
-        av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR has followed its pictures for %g min — paced by the PCR "
-               "again\n", r->k, REG_CC_BACK / 6e7);
+        av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR has followed its pictures (or kept time as well as "
+               "they did) for %g min — paced by the PCR again\n", r->k, REG_CC_BACK / 6e7);
     } else if (r->cc_pend > 0 && !r->cc_on && !r->untrusted && r->cc_dts_has && now - r->cc_dts_wc < 1000000 &&
                r->last_due != AV_NOPTS_VALUE) {     /* a fresh timestamp to start from */
         h0 = FFMAX(r->last_due - now, 0);
@@ -871,15 +896,18 @@ static void cc_apply(Regulator *r, int64_t now)
          * already recovered is not cut again); none when the newest picture has no sample (no PCR of the last
          * 0.2 s to measure it by) (Codex, redesign review) */
         r->cc_back = r->cc_q_dts == r->cc_dts_u ? FFMAX(r->cc_qhi - FFMAX(r->cc_qbin, r->cc_q_last), 0) : 0;
-        if (r->cc_charged && now - r->cc_exit_wc >= REG_CC_NB * 2000000LL)
-            r->cc_charged = 0;                      /* a cut older than the window is the window's no more */
+        if (r->cc_charged && now - r->cc_charged_wc >= REG_CC_NB * 2000000LL)
+            r->cc_charged = 0;                      /* a cut older than the window is the window's no more (from the
+                                                     * cut itself: exits do not extend it, Codex merged review) */
         if (r->cc_charged)
             r->cc_back = 0;                         /* the window's phase was cut at the last switch in */
         h = cc_retime(r, now, r->cc_back);
-        if (h < h0)
-            r->cc_charged = 1;                      /* (only a cut taken counts — the hold dropped: a switch that cut
+        if (h < h0) {                               /* (only a cut taken counts — the hold dropped: a switch that cut
                                                      * nothing, or whose cut the held tail undid, leaves the next one
                                                      * its own, Codex) */
+            r->cc_charged    = 1;
+            r->cc_charged_wc = now;
+        }
         av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR wanders against its pictures (PCR vs arrival %.1f s, "
                "pictures vs arrival %.1f s over %.0f s) — paced by the pictures' clock (held %.1f -> %.1f s)\n", r->k,
                r->cc_lg[0], r->cc_lg[1], r->cc_lg[2], h0 / 1e6, h / 1e6);
@@ -901,6 +929,8 @@ static void cc_apply(Regulator *r, int64_t now)
     r->sv_win  = r->sv_rho = r->sv_p = r->sv_frac = 0;   /* the servo starts again on the new clock */
     r->tr_win  = r->tr_prev = 0;                    /* T-441's runaway evidence was on the other clock */
     r->tr_cnt  = 0;
+    r->lt_win  = r->lt_cnt = r->lt_n = 0;           /* nor are the late packets counted on it (Codex merged review) */
+    r->lt_worst = 0;
     if (r->untrusted)                               /* T-444: its 10 min start again on the clock now paced by */
         r->bad_wc = now;
     r->fe_ok   = 0;
