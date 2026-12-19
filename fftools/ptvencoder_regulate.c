@@ -194,10 +194,12 @@ typedef struct Regulator {
     int64_t         cc_credit, cc_cu, cc_cumax, cc_credit_wc;   /* a continuation the pictures came back behind (us):
                                                      * paid by their net catch-up beyond its best so far (content minus
                                                      * arrivals since then), for 60 s at most */
-    int             cc_pjump, cc_pts_only;          /* the PCR jumped across a stop (>= 1 s) and the content step after
-                                                     * it is not taken yet (a splice: no catch-up, Codex round 11b/c);
-                                                     * the video's timestamp is a PTS (no DTS) */
-    int64_t         cc_pjump_wc;                    /* when that PCR arrived */
+    int             cc_pjump, cc_pts_only, cc_dts_pts;   /* the PCR jumped across a stop (>= 1 s) and the content step
+                                                     * after it is not taken yet (a splice: no catch-up, Codex round
+                                                     * 11b-d); this PES's timestamp is a PTS (no DTS); the newest
+                                                     * accepted one was */
+    int64_t         cc_pjump_wc, cc_resume_wc;      /* the first arrival after that stop; the first after the newest
+                                                     * stop >= 1 s */
     int             cc_charged;                     /* the window's phase was taken off the hold at a switch in: a
                                                      * switch back in on the same window (after a forced exit) re-times
                                                      * without a second cut */
@@ -580,7 +582,7 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
             cc_reset(r);
             if (r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4) {   /* across a stop: a splice there */
                 r->cc_pjump    = 1;
-                r->cc_pjump_wc = now;
+                r->cc_pjump_wc = r->cc_resume_wc;   /* a timestamp seen from there on is the splice's own */
             }
         }
         r->cc_ph_cur = 0;
@@ -650,12 +652,13 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
         t -= 1LL << 33;
     while (r->cc_pcr_u - t > 1LL << 32)
         t += 1LL << 33;
-    if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - (r->cc_pts_only ? 90000 : 9000)) {   /* advancing
+    if (!r->cc_dts_has || t > r->cc_dts_u || t < r->cc_dts_u - (r->cc_pts_only || r->cc_dts_pts ? 90000 : 9000)) {   /* advancing
                                                      * (or a step back > 0.1 s = a new line: a DTS never reorders, Fable
-                                                     * review; a PTS standing in for it > 1 s); a repeat is not taken */
+                                                     * review; with a PTS standing in at either end > 1 s); a repeat is not taken */
         if (r->cc_dts_has && t < r->cc_dts_u)
             cc_reset(r);                            /* a new line: the measure starts again */
         r->cc_dts_u    = t;
+        r->cc_dts_pts  = r->cc_pts_only;
         r->cc_dts_has  = 1;
         r->cc_dts_wc   = now;
         r->cc_obs_wc   = now;                       /* the hole evidence attaches to the timestamp seen after it */
@@ -1085,6 +1088,8 @@ static void *reg_reader(void *arg)
                 }
                 if (r->cc_on && !r->cc_exit && r->cc_flow > 5000000)
                     r->cc_exit = 2;                 /* latched now: a timestamp in this read must not hide it */
+                if (now - r->rd_last >= 1000000)
+                    r->cc_resume_wc = now;          /* T-630: the first arrival after a stop */
             }
             r->rd_last = now;
             have += n;
