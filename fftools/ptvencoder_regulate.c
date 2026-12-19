@@ -209,14 +209,13 @@ typedef struct Regulator {
                                                      * without a second cut */
     int64_t         cc_x[REG_CC_NB], cc_pab[REG_CC_NB], cc_dab[REG_CC_NB];
     double          cc_lg[3];                       /* the switch line's PCR / pictures vs arrival ranges and span (s) */
-    int             cc_bin_stop, cc_drain;          /* round 12 (Fable): an arrival stop >= 1 s ended in this bin — its
-                                                     * minima may be a stall's backlog, not either clock's: skipped (not
-                                                     * kept, not judged, the run kept); so is every bin until the
-                                                     * arrivals are back on time (cc_drain: the PCR's lead over its
-                                                     * arrival within 0.2 s of the one before the stop, 30 s at most — a
-                                                     * hole is at once; a backlog drained at 2x takes its time, Codex
-                                                     * round 12b/c/f) */
-    int64_t         cc_o_last, cc_drain_o, cc_drain_wc, cc_pend_wc;
+    int64_t         cc_pend_wc;                     /* when the pending decision was taken (round 12) */
+    int64_t         cc_qa, cc_qab[REG_CC_NB];      /* round 12 redesign: the pictures' DTS - PCR in the stream itself
+                                                     * (arrival-free), per bin its lowest */
+    int             cc_qa_has;
+    int64_t         cc_q_last, cc_q_dts, cc_qhi, cc_qbin;   /* the newest in-stream DTS - PCR sample (the phase now)
+                                                     * and its DTS; at a decision: the window's 95th percentile and the
+                                                     * last bin's lowest — the cut is taken at the switch (Codex) */
     int             cc_reo_has;                     /* round 12 (Codex): the last PCR before a reopen, the exit's re-base */
     int64_t         cc_reo_pcr;
 } Regulator;
@@ -447,7 +446,7 @@ int ptv_regulate_rate(int k, int64_t *ppm, int64_t *se)
 /* 2.3 T-630 */
 static void cc_reset(Regulator *r)                  /* a new PCR line / video PID / a reopen: the measure starts again */
 {
-    r->cc_n = r->cc_head = r->cc_cnt = r->cc_pa_has = r->cc_da_has = 0;
+    r->cc_n = r->cc_head = r->cc_cnt = r->cc_pa_has = r->cc_da_has = r->cc_qa_has = 0;
     r->cc_bin_t = 0;
     r->cc_pend  = 0;
     r->cc_charged = 0;                              /* a new window: its own phase */                                /* a decision on the old evidence is no decision */
@@ -586,31 +585,48 @@ static int64_t cc_retime(Regulator *r, int64_t now, int64_t back)
     return h;
 }
 
+/* the spread of a window's per-bin values: 5th to 95th percentile (round 12 redesign, robust statistics instead of event
+ * rules: a stall, a backlog drain or a hole spoils a few bins, which fall outside it — no stop is detected or classified;
+ * at least the lowest and the highest bin are left out) */
+static int64_t cc_spread_of(const int64_t *v, int n, int64_t *hi)
+{
+    int64_t a[REG_CC_NB], t;
+    int i, j, k = FFMAX(n * 5 / 100, 1);           /* (at least one each end: one bin never decides) */
+    for (i = 0; i < n; i++) {                       /* insertion sort: 60 values every 2 s */
+        t = v[i];
+        for (j = i; j > 0 && a[j - 1] > t; j--)
+            a[j] = a[j - 1];
+        a[j] = t;
+    }
+    if (hi)
+        *hi = a[n - 1 - k];
+    return a[n - 1 - k] - a[k];
+}
+
 /* a bin closes: kept if it saw both clocks; then judged — only on a fresh pair (a bin without the pictures or the PCR
  * moves no decision and interrupts the 10 min back to the PCR); a bin older than the window no longer counts. A decision
- * is applied at the next PCR (cc_apply), after the datagram being built has been queued */
+ * is applied at the next PCR (cc_apply), after the datagram being built has been queued.
+ * Round 12 redesign (owner 2026-12-19: one design, as a professional encoder): WHETHER the PCR and the pictures wander
+ * against each other is measured in the stream itself (the video DTS - the PCR, arrival-free: no stall, drain or jitter
+ * can move it); WHICH clock wanders is judged against the arrivals by each bin's earliest packet (the servo's de-jitter
+ * estimator: late packets never count). Each spread is the window's 5th-95th percentile */
 static void cc_close(Regulator *r, int64_t now)
 {
-    int64_t pmin, pmax, dmin, dmax, qmin, qmax, x0;
-    int i, n, stopbin = r->cc_bin_stop, fresh = r->cc_pa_has && r->cc_da_has && !stopbin;
-    int gap = now - r->cc_bin_t > 2 * REG_FE_BIN;
+    int64_t P[REG_CC_NB], D[REG_CC_NB], Q[REG_CC_NB], pr, dr, qr, qhi, x0;
+    int i, n, fresh = r->cc_pa_has && r->cc_da_has && r->cc_qa_has, gap = now - r->cc_bin_t > 2 * REG_FE_BIN;
     if (fresh) {
         r->cc_x[r->cc_head]   = r->cc_bin_t;
         r->cc_pab[r->cc_head] = r->cc_pa;
         r->cc_dab[r->cc_head] = r->cc_da;
+        r->cc_qab[r->cc_head] = r->cc_qa;
         r->cc_head = (r->cc_head + 1) % REG_CC_NB;
         r->cc_n    = FFMIN(r->cc_n + 1, REG_CC_NB);
     }
-    r->cc_pa_has   = r->cc_da_has = 0;
-    r->cc_bin_stop = r->cc_drain;                   /* (still draining: the next bin too) */
+    r->cc_pa_has = r->cc_da_has = r->cc_qa_has = 0;
     r->cc_bin_t  = now;
     while (r->cc_n && now - r->cc_x[(r->cc_head - r->cc_n + REG_CC_NB) % REG_CC_NB] > (REG_CC_NB + 5) * REG_FE_BIN)
         r->cc_n--;
-    if (r->cc_off || (stopbin && !gap))             /* (a stop's bin is skipped: neither counted nor restarting the run
-                                                     * — a hole just before the switch moves it by a bin, not by the
-                                                     * whole run: key vt-t630/holesw; no hole/stall classification is
-                                                     * needed, Codex round 12e; a silence longer than two bins still
-                                                     * restarts it, as before) */
+    if (r->cc_off)
         return;
     n = r->cc_n;
     if (!fresh || gap || n < REG_CC_MIN) {          /* a bin without both measures, or a silence before it: the run */
@@ -619,35 +635,35 @@ static void cc_close(Regulator *r, int64_t now)
         r->cc_pend = 0;
         return;
     }
-    pmin = dmin = qmin = INT64_MAX;
-    pmax = dmax = qmax = INT64_MIN;
     x0 = r->cc_x[(r->cc_head - n + REG_CC_NB) % REG_CC_NB];
     for (i = 0; i < n; i++) {
         int j = (r->cc_head - n + i + REG_CC_NB) % REG_CC_NB;
-        int64_t p = r->cc_pab[j], d = r->cc_dab[j];
-        pmin = FFMIN(pmin, p);     pmax = FFMAX(pmax, p);
-        dmin = FFMIN(dmin, d);     dmax = FFMAX(dmax, d);
-        qmin = FFMIN(qmin, d - p); qmax = FFMAX(qmax, d - p);
+        P[i] = r->cc_pab[j];
+        D[i] = r->cc_dab[j];
+        Q[i] = r->cc_qab[j];
     }
+    pr = cc_spread_of(P, n, NULL);
+    dr = cc_spread_of(D, n, NULL);
+    qr = cc_spread_of(Q, n, &qhi);
     if (!r->cc_on) {
-        r->cc_cnt = !r->untrusted && qmax - qmin > REG_CC_IN && pmax - pmin > dmax - dmin ? r->cc_cnt + 1 : 0;
+        r->cc_cnt = !r->untrusted && qr > REG_CC_IN && pr > dr ? r->cc_cnt + 1 : 0;
         if (r->cc_cnt >= REG_CC_RUN) {
-            int jl = (r->cc_head - 1 + REG_CC_NB) % REG_CC_NB;
-            r->cc_pend  = 1;
+            r->cc_pend    = 1;
             r->cc_pend_wc = now;
-            r->cc_back  = qmax - (r->cc_dab[jl] - r->cc_pab[jl]);
-            r->cc_lg[0] = (pmax - pmin) / 1e6;
-            r->cc_lg[1] = (dmax - dmin) / 1e6;
-            r->cc_lg[2] = (now - x0) / 1e6;
+            r->cc_qhi     = qhi;
+            r->cc_qbin    = r->cc_qab[(r->cc_head - 1 + REG_CC_NB) % REG_CC_NB];
+            r->cc_lg[0]   = pr / 1e6;
+            r->cc_lg[1]   = dr / 1e6;
+            r->cc_lg[2]   = (now - x0) / 1e6;
         }
         return;
     }
-    if (qmax - qmin >= REG_CC_OUT && pmax - pmin > dmax - dmin)   /* still wandering, and the PCR the worse clock
-                                                     * (round 12, Fable: a PCR keeping time as well as the pictures goes
-                                                     * back to it after 10 min, however far the pictures swing) */
+    if (qr >= REG_CC_OUT && pr > dr)                /* still wandering, and the PCR the worse clock (round 12, Fable: a
+                                                     * PCR keeping time as well as the pictures goes back to it after
+                                                     * 10 min, however far the pictures swing) */
         r->cc_good = now;
     else if (now - r->cc_good >= REG_CC_BACK) {
-        r->cc_pend = -1;
+        r->cc_pend    = -1;
         r->cc_pend_wc = now;
     }
 }
@@ -675,18 +691,12 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
         if ((d < -9000 || d > 90000) &&             /* a jump (reg_schedule's rule), not a hole */
             !(d > 90000 && FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4))) {
             cc_reset(r);
-            r->cc_drain_o += dus;                   /* (the lead moves with the jump: the drain is judged on) */
             if (r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4) {   /* across a stop: a splice there */
                 r->cc_pjump    = 1;
                 r->cc_pjump_wc = r->cc_resume_wc;   /* a timestamp seen from there on is the splice's own */
             }
         }
         r->cc_ph_cur = 0;
-        if (r->cc_drain && r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4 && d > 90000 &&
-            FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4) && r->stop_max >= dus - FFMAX(500000, dus / 4))
-            r->cc_drain_o -= FFMAX(now - r->cc_last_wc - dus, 0);   /* a hole: the lead it lost against the stop
-                                                     * (its PCR step a little shorter than the arrival gap) is no
-                                                     * backlog (Codex 12g: NATiV, 0.23 s) */
         if (r->cc_on && r->stop_max >= 1000000 && r->stop_max < INT64_MAX / 4 && d > 90000 &&
             FFABS(now - r->cc_last_wc - dus) <= FFMAX(500000, dus / 4) &&
             r->stop_max >= dus - FFMAX(500000, dus / 4)) {
@@ -709,14 +719,7 @@ static void cc_pcr(Regulator *r, int64_t pcr, int64_t now)
     r->cc_last_wc  = now;
     cc_tick(r, now);
     o = av_rescale(r->cc_pcr_u, 1000000, 90000) - now;
-    if (r->cc_drain) {
-        if (o >= r->cc_drain_o - 200000 || now - r->cc_drain_wc > 30000000)
-            r->cc_drain = 0;                        /* on time again */
-        else
-            r->cc_bin_stop = 1;
-    }
-    r->cc_o_last = o;
-    if (!r->cc_pa_has || o < r->cc_pa) {
+    if (!r->cc_pa_has || o > r->cc_pa) {           /* the bin's earliest packet (round 12 redesign) */
         r->cc_pa     = o;
         r->cc_pa_has = 1;
     }
@@ -779,9 +782,21 @@ static void cc_pes(Regulator *r, const uint8_t *p, int64_t now)
         return;
     cc_tick(r, now);
     q = av_rescale(t, 1000000, 90000) - now;
-    if (!r->cc_da_has || q < r->cc_da) {
+    if (!r->cc_da_has || q > r->cc_da) {           /* the bin's earliest picture (round 12 redesign) */
         r->cc_da     = q;
         r->cc_da_has = 1;
+    }
+    if (now - r->cc_last_wc <= 200000) {           /* DTS - PCR in the stream (both unwrapped next to each other), only
+                                                     * against a PCR of the last 0.2 s (the spec: 0.1 s apart): the first
+                                                     * pictures after a hole are not measured against the PCR before it
+                                                     * (Codex, redesign review) */
+        q = av_rescale(t - r->cc_pcr_u, 1000000, 90000);
+        r->cc_q_last = q;
+        r->cc_q_dts  = t;
+        if (!r->cc_qa_has || q < r->cc_qa) {
+            r->cc_qa     = q;
+            r->cc_qa_has = 1;
+        }
     }
 }
 
@@ -851,8 +866,20 @@ static void cc_apply(Regulator *r, int64_t now)
         r->cc_fed_ph   = r->cc_ph;
         r->cc_fed_fx   = r->cc_obs_fx;
         r->cc_obs_stop = 0;
-        h = cc_retime(r, now, r->cc_charged && now - r->cc_exit_wc < REG_CC_NB * 2000000LL ? 0 : r->cc_back);
-        r->cc_charged = 1;
+        /* the cut: how far the pictures sit behind their earliest place against the PCR NOW — the window's 95th
+         * percentile less the phase now (the last bin's lowest or the newest sample, the smaller cut: a trough
+         * already recovered is not cut again); none when the newest picture has no sample (no PCR of the last
+         * 0.2 s to measure it by) (Codex, redesign review) */
+        r->cc_back = r->cc_q_dts == r->cc_dts_u ? FFMAX(r->cc_qhi - FFMAX(r->cc_qbin, r->cc_q_last), 0) : 0;
+        if (r->cc_charged && now - r->cc_exit_wc >= REG_CC_NB * 2000000LL)
+            r->cc_charged = 0;                      /* a cut older than the window is the window's no more */
+        if (r->cc_charged)
+            r->cc_back = 0;                         /* the window's phase was cut at the last switch in */
+        h = cc_retime(r, now, r->cc_back);
+        if (h < h0)
+            r->cc_charged = 1;                      /* (only a cut taken counts — the hold dropped: a switch that cut
+                                                     * nothing, or whose cut the held tail undid, leaves the next one
+                                                     * its own, Codex) */
         av_log(NULL, AV_LOG_WARNING, "[PTV-REG] in%d its PCR wanders against its pictures (PCR vs arrival %.1f s, "
                "pictures vs arrival %.1f s over %.0f s) — paced by the pictures' clock (held %.1f -> %.1f s)\n", r->k,
                r->cc_lg[0], r->cc_lg[1], r->cc_lg[2], h0 / 1e6, h / 1e6);
@@ -1217,13 +1244,6 @@ static void *reg_reader(void *arg)
                     r->cc_exit = 2;                 /* latched now: a timestamp in this read must not hide it */
                 if (now - r->rd_last >= 1000000) {
                     r->cc_resume_wc = now;          /* T-630: the first arrival after a stop */
-                    r->cc_bin_stop  = 1;
-                    if (!r->cc_drain) {             /* (a stop while still draining keeps the first one's target,
-                                                     * Codex 12g) */
-                        r->cc_drain_o  = r->cc_o_last;
-                        r->cc_drain_wc = now;
-                    }
-                    r->cc_drain     = 1;
                 }
             }
             r->rd_last = now;
@@ -1310,7 +1330,6 @@ static void *reg_reader(void *arg)
         r->rd_last  = 0;                            /* T-441: nor a sparse PCR */
         r->stop_max = INT64_MAX / 2;
         cc_reset(r);                                /* T-630: the measure starts again (its clock and video PID stay) */
-        r->cc_drain = 0;                            /* (a new epoch: its PCR's lead is not comparable) */
         if (r->cc_on) {
             r->cc_exit    = 3;                      /* a new epoch: back on the PCR (its reopen rule) */
             if (r->cc_last_wc) {                    /* round 12 (Codex): the exit re-bases on the last PCR before it */
