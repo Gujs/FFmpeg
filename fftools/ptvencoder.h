@@ -1253,6 +1253,7 @@ typedef struct AudioState {
 #define PTV_AFMT_QMAX 8
     AVFrame         *afmt_q[PTV_AFMT_QMAX];           /* 2.0.0-pre9.6: frames confirming a format change, held for the rebuild */
     int              afmt_qn;
+    int64_t          afmt_qd[PTV_AFMT_QMAX];           /* 2.3.0-pre13 T-637: each held frame's ring D (NOPTS: none) */
     int              afmt_draining;                    /* 2.0.0-pre9.6: the old graph is being drained before a rebuild */
     int64_t          afmt_drop_us;                     /* its withheld partial tail (µs) */
     int64_t          afmt_drain_end_us;                /* door-domain content end the drain is cut at (µs) */
@@ -1326,6 +1327,11 @@ typedef struct AudioState {
     AVFrame         *hring[PTV_HRING];
     int              hring_h, hring_n;
     int64_t          hring_us;
+    /* 2.3.0-pre13 T-637: each kept frame's D at its read (the map moves in the hold: the video's resync); the flush
+     * places a kept frame by it, as an unheld read would have (hring_dset while that frame passes the door) */
+    int64_t          hring_d[PTV_HRING];
+    int64_t          hring_dcur;
+    int              hring_dset;
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
     /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that follow where the video is

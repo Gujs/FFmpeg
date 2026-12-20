@@ -2125,7 +2125,7 @@ static int64_t hs_door(AudioState *a, const AVFrame *frame, int64_t hs, int64_t 
     /* 2.3 v2: the program delay of this frame's own label (lab = its raw label, us). D moves only at a program
      * decision, so there is nothing to keep over a short gap and nothing to freeze in a video-only hold */
     if (pm_on(a)) {
-        a->hsg_hs = ptv_pmap_us(lab);
+        a->hsg_hs = a->hring_dset ? a->hring_dcur : ptv_pmap_us(lab);   /* T-637: a kept frame keeps its read's D */
         return a->hsg_hs;
     }
     if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
@@ -2176,8 +2176,10 @@ static void afmt_q_add(AudioState *a, const AVFrame *frame)
 {
     if (a->afmt_qn < PTV_AFMT_QMAX) {
         AVFrame *c = av_frame_clone(frame);
-        if (c)
+        if (c) {
+            a->afmt_qd[a->afmt_qn] = a->hring_dset ? a->hring_dcur : AV_NOPTS_VALUE;   /* T-637: replayed with it */
             a->afmt_q[a->afmt_qn++] = c;
+        }
     }
 }
 
@@ -2289,6 +2291,20 @@ static int cv_feed(AudioState *a, const AVFrame *in)
 
 static int audio_feed(AudioState *a, AVFrame *frame);
 
+/* T-637: feed one frame with its own ring D (NOPTS: none — a synthesized frame, or a frame read outside a hold); the
+ * outer frame's D is restored after (the feeds nest: a held frame's replay, the silence a frame's pass synthesizes) */
+static int feed_with_d(AudioState *a, AVFrame *frame, int64_t d)
+{
+    int set = a->hring_dset, ret;
+    int64_t cur = a->hring_dcur;
+    a->hring_dset = d != AV_NOPTS_VALUE;
+    a->hring_dcur = d;
+    ret = audio_feed(a, frame);
+    a->hring_dset = set;
+    a->hring_dcur = cur;
+    return ret;
+}
+
 static void hring_clear(AudioState *a)
 {
     while (a->hring_n > 0) {
@@ -2317,6 +2333,8 @@ static void hring_keep(AudioState *a, const AVFrame *frame)
         a->hring_n--;
     }
     a->hring[(a->hring_h + a->hring_n) % PTV_HRING] = c;
+    a->hring_d[(a->hring_h + a->hring_n) % PTV_HRING] = c->pts != AV_NOPTS_VALUE ?
+        ptv_pmap_us(av_rescale_q(c->pts, a->ist_tb, AV_TIME_BASE_Q)) : AV_NOPTS_VALUE;   /* T-637: D at its read */
     a->hring_n++;
     a->hring_us += hring_dur(c);
 }
@@ -2325,10 +2343,12 @@ static void hring_keep(AudioState *a, const AVFrame *frame)
 static void hring_flush(AudioState *a)
 {
     AVFrame *f[PTV_HRING];
+    int64_t d[PTV_HRING];
     int i, n = a->hring_n;
     int64_t us = a->hring_us;
     for (i = 0; i < n; i++) {                       /* emptied first: each frame below passes this check again */
         f[i] = a->hring[(a->hring_h + i) % PTV_HRING];
+        d[i] = a->hring_d[(a->hring_h + i) % PTV_HRING];
         a->hring[(a->hring_h + i) % PTV_HRING] = NULL;
     }
     a->hring_h = a->hring_n = 0;
@@ -2336,7 +2356,7 @@ static void hring_flush(AudioState *a)
     av_log(NULL, AV_LOG_INFO, "[PTV-SRC] a%d(in%d) the source is back: the last %.1f s of its sound from the hold "
            "(%d frames) fed first\n", a->dbg_k, a->dbg_in, us / 1e6, n);
     for (i = 0; i < n; i++) {
-        audio_feed(a, f[i]);
+        feed_with_d(a, f[i], d[i]);                 /* T-637: placed by its D at read, not the map's D now */
         av_frame_free(&f[i]);
     }
 }
@@ -2437,6 +2457,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                 char ochl[64], nchl[64], gchl[64];
                 int qi, qn = a->afmt_qn, qret = 0;
                 AVFrame *q[PTV_AFMT_QMAX];
+                int64_t qd[PTV_AFMT_QMAX];
                 if (a->cv_rate > 0)
                     av_channel_layout_describe(&a->cv_chl, ochl, sizeof ochl);
                 else
@@ -2455,6 +2476,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                 av_channel_layout_uninit(&a->afmt_pending_chl);
                 a->afmt_pending_rate = 0; a->afmt_pending_fmt = AV_SAMPLE_FMT_NONE;
                 memcpy(q, a->afmt_q, qn * sizeof(*q));
+                memcpy(qd, a->afmt_qd, qn * sizeof(*qd));
                 a->afmt_qn = 0;
                 if (ptv_cv_setup(a, frame->sample_rate, frame->format, &frame->ch_layout) < 0) {
                     av_log(NULL, AV_LOG_ERROR, "[PTV-AFMT] a%d(in%d) converter for the new format failed — frames "
@@ -2506,7 +2528,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                 }
                 for (qi = 0; qi < qn; qi++) {
                     if (qret >= 0)
-                        qret = audio_feed(a, q[qi]);
+                        qret = feed_with_d(a, q[qi], qd[qi]);
                     av_frame_free(&q[qi]);
                 }
                 return qret < 0 ? qret : audio_feed(a, frame);
@@ -2702,7 +2724,9 @@ static int audio_feed(AudioState *a, AVFrame *frame)
             if (a->afmt_qn) {
                 int qi, qn = a->afmt_qn, qret = 0;
                 AVFrame *q[PTV_AFMT_QMAX];
+                int64_t qd[PTV_AFMT_QMAX];
                 memcpy(q, a->afmt_q, qn * sizeof(*q));
+                memcpy(qd, a->afmt_qd, qn * sizeof(*qd));
                 a->afmt_qn = 0;
                 /* a source gap AT the switch (audio_format_switch: 0.15 s of missing audio at the splice) is real missing
                  * content, but the rebuilt graph has no history for aresample to pad it from: fill it with silence on the
@@ -2727,7 +2751,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                             if (av_frame_get_buffer(z, 0) >= 0) {
                                 av_samples_set_silence(z->extended_data, 0, n, z->ch_layout.nb_channels, z->format);
                                 z->pts = z->best_effort_timestamp = av_rescale_q(at, AV_TIME_BASE_Q, a->ist_tb);
-                                qret = audio_feed(a, z);
+                                qret = feed_with_d(a, z, AV_NOPTS_VALUE);   /* T-637: synthesized, no ring D */
                             }
                             av_frame_free(&z);
                             at   += av_rescale(n, 1000000, q[0]->sample_rate);
@@ -2737,7 +2761,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                 }
                 for (qi = 0; qi < qn; qi++) {
                     if (qret >= 0)
-                        qret = audio_feed(a, q[qi]);
+                        qret = feed_with_d(a, q[qi], qd[qi]);
                     av_frame_free(&q[qi]);
                 }
                 if (qret < 0)
@@ -3990,7 +4014,7 @@ static void nbs_fill_quantum(AudioState *a)
                                    s->ch_layout.nb_channels, s->format);
             s->pts = s->best_effort_timestamp =
                 av_rescale_q(base + i * dur_us, AV_TIME_BASE_Q, a->ist_tb);
-            ret = audio_feed(a, s);
+            ret = feed_with_d(a, s, AV_NOPTS_VALUE);   /* T-637: synthesized, no ring D */
         }
         av_frame_free(&s);
     }
