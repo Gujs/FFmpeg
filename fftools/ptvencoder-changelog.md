@@ -5,6 +5,82 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre12 — 2.3.0-pre11 + the regulator paces a source whose PCR wanders against its pictures by the pictures' clock (T-630) + a big video step closes on the evidence rule (T-636)
+
+**T-630: three clocks, the odd one out is the faulty one.** Some sources' PCR keeps time against the arrivals (so T-441's
+no-clock rules pass it) but wanders against their own video DTS (glo-8 ForwardOps: PCR vs arrival 2.1 s, the pictures vs
+arrival 0.35 s; NATiV: 4.5 s vs 1.6 s). Paced by that PCR, the regulator's hold re-imposed the wander on the pictures:
+`[PTV-TL]` slips ("the picture came late") and repeated pictures (ForwardOps 30 min replay on pre11: 11-29 slips, 16-39
+repeats; NATiV: 16 slips, 37 repeats). The same bytes with the PCR rebuilt from the pictures: 0 and 0.
+- Whether the clocks wander is measured in the stream itself: at each picture's DTS, its DTS - PCR against a PCR
+  received in the last 0.2 s (no arrival time in it). Which clock wanders: per 2 s bin the earliest PCR - arrival and
+  the earliest video DTS - arrival (the first video PID; its PTS when a PES has no DTS). Spreads are the 5th-95th
+  percentile over the last 2 min of bins (at least one bin trimmed at each end; from 30 s on). The PCR is the odd one
+  when the DTS - PCR spread is above 1.2 s AND the PCR - arrival spread is larger than the DTS - arrival spread, 5 bin
+  closes in a row (10 s). A relabel is taken out of the measure: the DTS running more than 1 s ahead of the PCR between
+  two measured pictures while the PCR ran under 0.5 s adds to an offset the later pictures are measured without.
+  WARNING `[PTV-REG] inK its PCR wanders against its pictures (PCR vs arrival X s, pictures vs arrival Y s over N s) —
+  paced by the pictures' clock`.
+- From then on the schedule takes, in place of each PCR, the pictures' own timestamps (the latest video DTS), as an
+  ingest that rebuilds the PCR from the pictures would: an arrival stall is held through by the hold, a hole or a jump is
+  classified as with the PCR; a repeated timestamp is a step of 0 (a hole's or a reopen's evidence waits for the first
+  timestamp seen after it). The switch is taken as a PCR jump (the schedule continues). What is already held is
+  re-timed by the new clock (each datagram by the video DTS it arrived with, no datagram later than before, none
+  before now), and the hold drops by how far the pictures sit behind their earliest place against the PCR now (the
+  window's 95th percentile; `held A -> B s` on the line; that much held content leaves at once — earlier content,
+  absorbed by the output queues; charged only when the hold actually dropped): without it the 8 s already held still carried the wander (4 min replay: 3 slips right after the
+  switch). The servo's window restarts; the PCR's rate measure is withdrawn and T-471 measures the arrivals against the
+  pictures' timestamps with its own quality check.
+- Back on the PCR after 10 min measured (fresh bins only) with the DTS - PCR spread below 0.75 s, or with the PCR
+  keeping time against the arrivals as well as the pictures did: `[PTV-REG] inK its PCR has followed its pictures (or
+  kept time as well as they did) for 10 min — paced by the PCR again`; at once after 5 s of flowing input without an advancing video
+  timestamp: `[PTV-REG] inK no video timestamps for 5 s — paced by the PCR again`, or when the video moves to another
+  PID: `[PTV-REG] inK its video moved to another PID — paced by the PCR again`, or when the input reopens (a new
+  epoch): `[PTV-REG] inK its input reopened — paced by the PCR again` (the schedule continues).
+- Every PCR still steps the schedule in content mode (the PCR's cadence rules T-441 / T-444, the PID move, the servo
+  stay on the real PCR); a step's hole / jump evidence is the content's own (the arrival gap and the longest stop
+  between the arrivals of the two timestamps). A step of more than 1 s whose timestamps advanced as far as the arrivals
+  did is real time — a hole, a video-only gap or both in part: the schedule advances by it (no hold lost); a transport
+  stop of 1 s or more inside it is a hole on the release timeline (T-589), logged as 'hole' when it is the whole step.
+  Any other step of more than 1 s is a jump: `[PTV-REG] inK pictures' timestamps jump ±X s — schedule continued`.
+- When the pictures stop but the input flows on (a video-only gap, the sound and the PCR still arriving), after 1 s
+  (longer than an I-frame takes) the schedule runs on with the input's flowing time since the last timestamp (these
+  pictures follow their arrivals; the PCR, the odd clock, moves up to 1.4 s within 2 s on ForwardOps / NATiV), up to
+  the 5 s exit; what arrived in that first second is spread by the input's flowing time at its arrival: no burst, no
+  silence, no hold lost (with a hold under 1 s — the default D of 0.5 s — part of that second has already left). A
+  transport stop in the gap is not flowing time: the next timestamp classifies it (a hole on the release timeline, or
+  a stall the hold absorbs); at an exit before one, the PCR's own step across the stop does (the hole rule on that
+  step; only holes after the arrival of the last timestamp fed). A timestamp that comes back behind the continuation by more than 0.1 s is late pictures: the schedule
+  continues and their net catch-up (content minus arrivals, beyond its best so far, for 60 s) does not pay that time
+  again — arrival jitter nets out; a whole step back of
+  more than 0.1 s is a jump; one a little behind is taken back by 0.1 s at most. The exits re-base on the previous real PCR: that step is the
+  PCR's own (a hole at the exit stays a hole).
+  Replays: 1 s, 3 s, 7 s gaps, 3 s gaps every 30 s, 7 s gaps every 40 s, 3 s holes inside 5 s and 10 s gaps, a 0.7 s
+  stop inside a 3 s gap: hold 6.4-8.5 s of 8 at the end, no timeline resync.
+- A switch in or out waits while a transport stop of 1 s or more is not yet classified by the clock in use (the PCR's
+  step, or the pictures' next timestamp); only new advancing timestamps feed the measure. The hold is cut once per
+  measure: no second cut within 2 min of one (counted from the cut itself). The late-picture counters restart at a
+  switch.
+- A source whose pictures are the odd one (a DTS step, video DTS swinging against a good PCR: Reelz, Mysteria) stays on
+  its PCR. A real PCR jump, a video PID change or a reopen restarts the measure. Replays (recorded arrivals, -regulate 8):
+  ForwardOps 30 min / 4 min and NATiV 30 min as listed above went to 0 slips after the switch (NATiV: 2 slips at 34 s,
+  before the rule can judge); Reelz and the rebuilt-PCR controls never switch. T-441 decides first: an input it
+  passes unregulated is not switched. `PTV_DIAG`: `[PTV-REGDIAG] … clock content`. `PTV_NO_REG_CONTENTCLOCK=1` = never
+  switched (2.3.0-pre11).
+
+**T-636: a big step the video opens on running pictures closes on the 1 s evidence rule.** A +3 s video relabel on Reelz
+(audio sent ~1.8 s behind its pictures) waited the T-451 big-step window's full 3 s cap: the pictures were held 2.82 s
+(video_q empty 3.0 s, frame_q 2.3 s) and 68-69 pictures repeated. Now a big step (> 2 s) that the video opens, on
+running pictures, closes as soon as it has 1 s of evidence when the window's own closing test — the classification it
+would make at its end (a probe; the state is restored when it does not close), the audio count, and the T-463 rule
+that the video decides a big step alone — says the video decides alone. Never after an outage, never on a partner
+crossing of a single packet. Reelz +3 s relabel: 68 -> 7 repeats, the same decisions, in sync. Accepted: a video-only
+excursion of more than 2 s that returns within 1-3 s now commits after 1 s, as every smaller step already did.
+
+**Known, not in pre12:** T-637 (after a stall declared shortly before the source returns, the hold's silence fill can
+cover up to ~1.6 s of late real audio over moving pictures; load-dependent, seen once in 15 runs), T-635 (detector
+residuals), T-634, T-638 (two gate rows' media not frozen).
+
 ## 2.3.0-pre11 — 2.3.0-pre10 + a reopen that finds the streams in another order (T-620) + declared-audio fixes
 
 **T-620: a reopen finds the source's streams by PID.** Single input. A stream born after the open (a PMT update: a new

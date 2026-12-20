@@ -698,12 +698,170 @@ static int tl_await_picture(const DemuxArgs *d, const PtvTimeline *t)
     return v->dense && !v->win_passed && !has_held(t, d->vstream);
 }
 
+/* 2.2.1 T-463: the video decides a big step alone (close_window) — shared with window_over (T-636: a window closes early
+ * only when this decision will be taken; else the full wait, Codex) */
+static int tl_video_alone(const DemuxArgs *d, const PtvTimeline *t)
+{
+    int si, vs = d->vstream;
+    const TlStream *v = &t->st[vs];
+    int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
+    int nowall = atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 || (int64_t)g_preroll_ms >= 4000;
+    int64_t vsil = FFMAX(stream_silence(t, v, vs),
+                         t->gap_end_wc && t->open_wc - t->gap_end_wc <= 1000000 ? t->gap_us : 0);
+    /* the video's own step is big (back, or forward beyond its own silence) — whoever opened the window: an audio's
+     * unrelated run arriving first opened it (vt-arun: the video went out "labels as sent") */
+    int vdec = jv < -TL_BIG_US || (!nowall && jv - vsil > TL_BIG_US);
+    /* an audio repaired for the same step first is evidence by itself (no wall evidence under a bank: no win_big) */
+    for (si = 0; si < t->nst && !vdec; si++)
+        if (t->st[si].dense && si != vs && llabs(jv) > TL_BIG_US && own_off(&t->st[si]) &&
+            llabs(own_off(&t->st[si]) + jv) < TL_SAME_US)
+            vdec = 1;
+    for (si = 0; si < t->nst && vdec; si++) {
+        const TlStream *s = &t->st[si];
+        /* T-466: where the audio was when the window OPENED — in the video's hole it had flowed up to the new labels
+         * already (sync_vnull); held packets of a window that waited for it advance old_end_us by the wait (a 3 s
+         * clock step forward of the video alone, the audio on its own clock, read as a hole after a 1.94 s window:
+         * labels as sent, lip sync -3 s for good — vt-ap-own) */
+        if (s->dense && si != vs && d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+            jv > 0 && s->ok && s->open_us > v->new_first_us - TL_BIG_US &&
+            !(own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US))   /* T-480: not an audio that took this very step
+                                                                     * first (muted on its raw clock: its path is on
+                                                                     * the new labels already — vt-nowall-afwd) */
+            vdec = 0;
+    }
+    return vdec;
+}
+
+/* T-636: a partner whose newest held packets are ONE packet off its old path — a crossing that has not shown its second
+ * packet yet (closed now, the lone packet would be judged a corrupt outlier and dropped) */
+static int partner_lone_run(const DemuxArgs *d, const PtvTimeline *t)
+{
+    int si, i;
+    for (si = 0; si < t->nst; si++) {
+        const TlStream *s = &t->st[si];
+        int64_t ol = s->last_us, step = s->step_us ? s->step_us : 20000, tol = tol_us(s), rl = AV_NOPTS_VALUE;
+        int trail = 0;
+        if (si == t->trig || !s->dense || (!partner(d, t, si) && !has_held(t, si)))
+            continue;                          /* (a returning stream the final classification includes too, Codex) */
+        for (i = 0; i < t->nheld; i++) {
+            const TlPkt *h = &t->held[i];
+            if (h->si != si || h->s_us == AV_NOPTS_VALUE)
+                continue;
+            if (trail && llabs(h->s_us - (rl + step)) <= tol) {
+                rl = h->s_us;
+                trail++;
+            } else if (!s->ok || llabs(h->s_us - (ol + step)) <= tol) {
+                ol = h->s_us;                  /* (the run is kept across it, as classify_stream keeps it) */
+            } else {
+                rl = h->s_us;
+                trail = 1;
+            }
+        }
+        if (trail == 1)
+            return 1;
+    }
+    return 0;
+}
+
 static int window_over(const DemuxArgs *d, const PtvTimeline *t, int64_t nw)
 {
     int64_t ev = evidence_from(d, t);
     if (t->win_big)                            /* T-451: a big step waits for its partners up to the full window */
         return nw - win_from(t) >= TL_WIN_SIL_US;
     return nw - win_from(t) >= TL_WIN_SIL_US || (ev != INT64_MAX && nw - ev >= TL_WIN_US);
+}
+
+static int window_resolved(DemuxArgs *d, PtvTimeline *t, int final);
+static void tl_aud_count(const DemuxArgs *d, const PtvTimeline *t, int sil_out, int *n_cross, int *n_flow, int64_t *hk_w);
+
+/* T-636: a big step the video opened on running pictures closes on the normal evidence rule (TL_WIN_US) when the close
+ * will take the T-463 path — the video decides it alone, a flowing audio not crossed is awaited on its new path and joins
+ * it later. Waited for (T-451's full window), the held pictures froze the output for the whole window: Reelz, a +3 s
+ * video relabel, 2.82 s window, 68 repeats (its audio is sent ~1.8 s behind its pictures). The test is close_window's
+ * own: the final classification, its partner count (tl_aud_count) and its video-alone rule (tl_video_alone); never after
+ * an outage (no T-463 there), never on a partner's crossing that has shown one packet only (Codex T-636 checks 1-5).
+ * A probe that does not close restores the classification state it ran on (below). */
+static int tl_early_close(DemuxArgs *d, PtvTimeline *t, int64_t nw)
+{
+    int n_cross = 0, n_flow = 0, vs = d->vstream;
+    int64_t hk_w = 0, ev;
+    if (!t->win_big || t->trig != vs || vs < 0 || vs >= t->nst || after_outage(t) || nw - win_from(t) >= TL_WIN_SIL_US)
+        return 0;
+    ev = evidence_from(d, t);
+    if (ev == INT64_MAX || nw - ev < TL_WIN_US || partner_lone_run(d, t))
+        return 0;
+    {                                          /* a probe that does not close leaves the classification as it was
+                                                * (Codex T-636 check 6: its res / path marks leaked into a later close) */
+        TlStream *sv = av_malloc_array(t->nst, sizeof(*sv));
+        uint8_t  *pv = av_malloc(FFMAX(t->nheld, 1));
+        int i, nst = t->nst, wb = t->win_big, ok;
+        if (!sv || !pv) {
+            av_free(sv);
+            av_free(pv);
+            return 0;
+        }
+        memcpy(sv, t->st, nst * sizeof(*sv));
+        for (i = 0; i < t->nheld; i++)
+            pv[i] = t->held[i].path;
+        window_resolved(d, t, 1);
+        ok = t->st[vs].res == 1 && t->win_big;
+        if (ok) {
+            tl_aud_count(d, t, 0, &n_cross, &n_flow, &hk_w);
+            ok = !n_cross && n_flow && tl_video_alone(d, t);
+        }
+        if (!ok) {
+            memcpy(t->st, sv, nst * sizeof(*sv));
+            for (i = 0; i < t->nheld; i++)
+                t->held[i].path = pv[i];
+            t->win_big = wb;
+        }
+        av_free(sv);
+        av_free(pv);
+        return ok;
+    }
+}
+
+/* close_window's partner count (shared with tl_early_close, T-636): audio streams that crossed with the video (n_cross)
+ * and audio streams that flowed or hold packets (n_flow); hk_w = a kept hole's silence (T-579 wall evidence) */
+static void tl_aud_count(const DemuxArgs *d, const PtvTimeline *t, int sil_out, int *n_cross, int *n_flow, int64_t *hk_w)
+{
+    int si, vs = d->vstream;
+    for (si = 0; si < t->nst; si++) {
+        const TlStream *s = &t->st[si];
+        if (!s->dense || si == vs)
+            continue;
+        if (d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && ((flowing(t, s) && !sil_out) || has_held(t, si)))
+            (*n_flow)++;
+        /* 2.2 T-451: a partner of a program event crossed by the video's amount — an audio crossing the other way in the
+         * same window (its return leg while the video's step arrives) is no partner: taken as one, the video's -14768 s
+         * departure and the audio's +14768 s return made a "step back erased" (sync_excursion: audio dead after) */
+        if (s->res == 1 && vs >= 0 && vs < t->nst && t->st[vs].res == 1) {
+            const TlStream *v = &t->st[vs];
+            int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
+            int64_t ja = s->new_first_us - (s->old_end_us + (s->step_us ? s->step_us : 20000));
+            /* 2.2.1 T-481: an audio that already kept this outage's hole alone (its first packets after it, within its own
+             * silence) shows only the rest of the step here — the same outage, one program event: its kept hole counts
+             * (vt-t479v: video +6.04 s, the audio +2.84 s kept then +3.02 s — a 4.6 s video PTS hole as two events) */
+            int64_t hk = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
+            if (llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
+                (hk && llabs(ja + hk - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)))
+                (*n_cross)++;
+        } else if (s->res == 1)
+            (*n_cross)++;
+        else if (vs >= 0 && vs < t->nst && t->st[vs].res == 1 && s->hk_wc && t->open_wc - s->hk_wc <= 3000000) {
+            /* 2.3 T-579 (one hole, one behaviour: proposed 2026-12-11, owner "ok, continue" 2026-12-13): the audio kept this outage's hole alone before the
+             * window opened (its first packets after it, within its own silence) and flows on its new path — it does not
+             * cross here, but it is the video's partner all the same: one program event, as when the video crosses first.
+             * Taken as no partner, the video went out "single-stream step, labels as sent": no D decision, a deep queue
+             * waited the hole out behind the house (sync_gap_3 under a fast-source backlog: [PTV-FQBP] -> [PTV-FRAMEQ]) */
+            const TlStream *v = &t->st[vs];
+            int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
+            if (llabs(s->hk_us - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)) {
+                (*n_cross)++;
+                *hk_w = FFMAX(*hk_w, s->hk_sil);   /* its silence is wall evidence of the same outage (below) */
+            }
+        }
+    }
 }
 
 static int window_resolved(DemuxArgs *d, PtvTimeline *t, int final)
@@ -880,42 +1038,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
     t->reacq_pend = 0;
     for (si = 0; si < t->nst; si++)
         t->st[si].mute_old = t->st[si].mute;
-    for (si = 0; si < t->nst; si++) {
-        TlStream *s = &t->st[si];
-        if (!s->dense || si == vs)
-            continue;
-        if (d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && ((flowing(t, s) && !sil_out) || has_held(t, si)))
-            n_aud_flow++;
-        /* 2.2 T-451: a partner of a program event crossed by the video's amount — an audio crossing the other way in the
-         * same window (its return leg while the video's step arrives) is no partner: taken as one, the video's -14768 s
-         * departure and the audio's +14768 s return made a "step back erased" (sync_excursion: audio dead after) */
-        if (s->res == 1 && vs >= 0 && vs < t->nst && t->st[vs].res == 1) {
-            const TlStream *v = &t->st[vs];
-            int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
-            int64_t ja = s->new_first_us - (s->old_end_us + (s->step_us ? s->step_us : 20000));
-            /* 2.2.1 T-481: an audio that already kept this outage's hole alone (its first packets after it, within its own
-             * silence) shows only the rest of the step here — the same outage, one program event: its kept hole counts
-             * (vt-t479v: video +6.04 s, the audio +2.84 s kept then +3.02 s — a 4.6 s video PTS hole as two events) */
-            int64_t hk = s->hk_wc && t->open_wc - s->hk_wc <= 3000000 ? s->hk_us : 0;
-            if (llabs(ja - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000) ||
-                (hk && llabs(ja + hk - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)))
-                n_aud_cross++;
-        } else if (s->res == 1)
-            n_aud_cross++;
-        else if (vs >= 0 && vs < t->nst && t->st[vs].res == 1 && s->hk_wc && t->open_wc - s->hk_wc <= 3000000) {
-            /* 2.3 T-579 (one hole, one behaviour: proposed 2026-12-11, owner "ok, continue" 2026-12-13): the audio kept this outage's hole alone before the
-             * window opened (its first packets after it, within its own silence) and flows on its new path — it does not
-             * cross here, but it is the video's partner all the same: one program event, as when the video crosses first.
-             * Taken as no partner, the video went out "single-stream step, labels as sent": no D decision, a deep queue
-             * waited the hole out behind the house (sync_gap_3 under a fast-source backlog: [PTV-FQBP] -> [PTV-FRAMEQ]) */
-            const TlStream *v = &t->st[vs];
-            int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
-            if (llabs(s->hk_us - jv) <= FFMAX(TL_SAME_US, llabs(jv) / 1000)) {
-                n_aud_cross++;
-                hk_w = FFMAX(hk_w, s->hk_sil);   /* its silence is wall evidence of the same outage (below) */
-            }
-        }
-    }
+    tl_aud_count(d, t, sil_out, &n_aud_cross, &n_aud_flow, &hk_w);
     for (si = 0; si < t->nheld; si++)
         if (t->held[si].path == 1 && t->held[si].wc < first_new_wc)
             first_new_wc = t->held[si].wc;
@@ -930,30 +1053,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
     if (vs >= 0 && vs < t->nst && t->st[vs].res == 1 && !n_aud_cross && n_aud_flow && !after_outage(t)) {
         const TlStream *v = &t->st[vs];
         int64_t jv = v->new_first_us - (v->old_end_us + (v->step_us ? v->step_us : 20000));
-        int nowall = atomic_load_explicit(&g_bank_us, memory_order_relaxed) > 0 || (int64_t)g_preroll_ms >= 4000;
-        int64_t vsil = FFMAX(stream_silence(t, v, vs),
-                             t->gap_end_wc && t->open_wc - t->gap_end_wc <= 1000000 ? t->gap_us : 0);
-        /* the video's own step is big (back, or forward beyond its own silence) — whoever opened the window: an audio's
-         * unrelated run arriving first opened it (vt-arun: the video went out "labels as sent") */
-        int vdec = jv < -TL_BIG_US || (!nowall && jv - vsil > TL_BIG_US);
-        /* an audio repaired for the same step first is evidence by itself (no wall evidence under a bank: no win_big) */
-        for (si = 0; si < t->nst && !vdec; si++)
-            if (t->st[si].dense && si != vs && llabs(jv) > TL_BIG_US && own_off(&t->st[si]) &&
-                llabs(own_off(&t->st[si]) + jv) < TL_SAME_US)
-                vdec = 1;
-        for (si = 0; si < t->nst && vdec; si++) {
-            const TlStream *s = &t->st[si];
-            /* T-466: where the audio was when the window OPENED — in the video's hole it had flowed up to the new labels
-             * already (sync_vnull); held packets of a window that waited for it advance old_end_us by the wait (a 3 s
-             * clock step forward of the video alone, the audio on its own clock, read as a hole after a 1.94 s window:
-             * labels as sent, lip sync -3 s for good — vt-ap-own) */
-            if (s->dense && si != vs && d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
-                jv > 0 && s->ok && s->open_us > v->new_first_us - TL_BIG_US &&
-                !(own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US))   /* T-480: not an audio that took this very step
-                                                                         * first (muted on its raw clock: its path is on
-                                                                         * the new labels already — vt-nowall-afwd) */
-                vdec = 0;
-        }
+        int vdec = tl_video_alone(d, t);
         for (si = 0; si < t->nst && vdec; si++) {
             TlStream *s = &t->st[si];
             if (!s->dense || si == vs || d->ifmt->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
@@ -1557,7 +1657,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
                 s->wit_wc = nw;
                 s->wit_n  = s->ret_n;
             }
-            if (window_over(d, t, nw) || window_resolved(d, t, 0)) {
+            if (window_over(d, t, nw) || window_resolved(d, t, 0) || tl_early_close(d, t, nw)) {
                 ret = ptv_demux_dispatch(d, pkt);
                 return ret < 0 ? ret : close_window(d, t);
             }
@@ -1586,7 +1686,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             t->reacq_pend = 0;
             t->reacq_wc   = nw;
         }
-        if (window_over(d, t, nw) || t->nheld >= TL_HELD_MAX || window_resolved(d, t, 0))
+        if (window_over(d, t, nw) || t->nheld >= TL_HELD_MAX || window_resolved(d, t, 0) || tl_early_close(d, t, nw))
             return close_window(d, t);
         return 0;
     }
