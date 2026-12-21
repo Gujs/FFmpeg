@@ -1458,7 +1458,8 @@ static int audio_drain_fg(AudioState *a)
                  * (pre3 steer); glue_off + corr are path-independent. Sign law preserved on
                  * both paths: +corr at the door delays audio content ⇒ raises m_a ⇒
                  * dR/dcorr = −1 (§2). */
-                int64_t inj    = a->glue_off_us + a->corr.corr_us + a->sstep_us + hs +   /* T-488: + sstep */
+                int64_t inj    = a->afs ? 0 :        /* 2.4 T-643: the reader's label is raw already */
+                                 a->glue_off_us + a->corr.corr_us + a->sstep_us + hs +   /* T-488: + sstep */
                                  a->vph_us;          /* 2.2.2 T-499: + the picture-phase term (0 on a mosaic track) */
                 int64_t slip   = 0, m, nowr;
                 if (!a->afs && a->fg_swr && a->fg_swr_flt &&   /* 2.4 T-643: continuous stamps — no slip */
@@ -1589,6 +1590,8 @@ static int audio_drain_fg(AudioState *a)
                     int64_t rf = a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO ?    /* rc8: per-stream relabel erases */
                                  atomic_exchange_explicit(&g_rl_force_us[a->dbg_k], 0, memory_order_relaxed) : 0;
                     a->rl_neutral_us += rf;
+                    if (a->afs)                      /* 2.4 T-643: the writer's relabel verdicts, handed over */
+                        a->rl_neutral_us += atomic_exchange_explicit(&a->afs_rl_pend, 0, memory_order_relaxed);
                     if (!a->rs_ma_seed) { a->rs_ma_res = m - step_us; a->rs_ma_seed = 1; }
                     else {
                         int64_t dv = a->frame_size > 0                    /* EMA ≈ 30s of audio frames */
@@ -1775,7 +1778,8 @@ static int audio_drain_fg(AudioState *a)
                     a->sc.paired = 1;                                /* T-480: this frame's reading is fresh */
                 } else
                     a->av_off_valid = 0;                             /* rc8: no pairing now — the DIAG lines say -- */
-                synchk_update(a, av_gettime_relative());             /* T-480 step 4: the post-event sync check */
+                if (!a->afs)                         /* 2.4 T-643: off under AFS (its inputs are the writer's) */
+                    synchk_update(a, av_gettime_relative());         /* T-480 step 4: the post-event sync check */
             }
             /* v0.9.2 — aresample WORK RATE (always-on, primary track only). The honest measure is the
              * RATE of change of the audio's realized output-vs-content span: d(outspan − content)/d(wall)
@@ -1808,7 +1812,7 @@ static int audio_drain_fg(AudioState *a)
              * Reports what the per-slot actuator is correcting (lag), how much it applied, the residual
              * (err), and acquire drop/pad. Multiview audio-follow only; absolute lip-sync is NOT self-
              * reported — it is measured externally by the wire oracle (drift-continuous.py). */
-            if (g_diag) {
+            if (g_diag && !a->afs) {                 /* 2.4 T-643: the source span is the writer's (and not the sound's) */
                 int64_t nowp = av_gettime_relative();
                 if (a->avsync_stat_last == 0) a->avsync_stat_last = nowp;
                 else if (nowp - a->avsync_stat_last >= g_stats_period_us) {
@@ -1918,7 +1922,7 @@ static int audio_drain_fg(AudioState *a)
              * emission's label precedes the last emitted one (the exact packet the muxer would
              * EINVAL), dumping the composition state so the preceding loud label-edit lines
              * (AGLUE/CONV/WALLEV/ANCHOR/flush) name the emitter. */
-            if (g_muxdiag && a->out_pts_set && filt->pts <= a->out_last_pts) {
+            if (g_muxdiag && !a->afs && a->out_pts_set && filt->pts <= a->out_last_pts) {
                 int64_t now_md = av_gettime_relative();
                 if (now_md - a->md_warn_wc >= 500000) {
                     a->md_warn_wc = now_md;
@@ -2547,6 +2551,8 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                     }
                     if (ea_then != AV_NOPTS_VALUE && ea_now != ea_then) {
                         a->glue_off_us -= ea_now - ea_then;
+                        if (a->afs)                           /* 2.4 T-643: a label edit — the reader's sensor re-seeds */
+                            atomic_fetch_add_explicit(&a->afs_gen, 1, memory_order_relaxed);
                         a->acomp_exp_us = AV_NOPTS_VALUE;     /* deliberate, not a click risk */
                         av_log(NULL, AV_LOG_WARNING, "[PTV-AFMT] a%d(in%d) splice edit %+"PRId64"ms returned to the "
                                "labels at the switch (mosaic slot: the source's labels are its A/V truth)\n",
@@ -3496,7 +3502,10 @@ static void rl_eval(AudioState *a, int64_t now)
      * uncorrected for hours, ~+400 ms on air after several. Clear relabels score <= 0.21 (synthetic -0.17, fleet
      * -0.53 .. 0.21); between 0.3 and 0.8 = no verdict: the sensor keeps the source's A/V and the corrector decides. */
     else if (c_rep < g_rl_relabel_max) {
-        a->rl_neutral_us += a->rl_S_us;
+        if (a->afs)                                     /* 2.4 T-643: the reader's sensor takes it */
+            atomic_fetch_add_explicit(&a->afs_rl_pend, a->rl_S_us, memory_order_relaxed);
+        else
+            a->rl_neutral_us += a->rl_S_us;
         av_log(NULL, AV_LOG_WARNING, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms erase was a RELABEL: the audio after the seam "
                "does not repeat the %"PRId64" ms before it (corr %.2f) — the sensor follows the erase "
                "(PTV_NO_RLCHECK reverts)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, a->rl_S_us / 1000, c_rep);

@@ -388,12 +388,16 @@ void *afs_reader_thread(void *arg)
     int64_t     P = 0, h0 = AV_NOPTS_VALUE, w = 0, hu = 0, pt = 0, td = 0, horizon = INT64_MAX;
 
     av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) audio frame sync: one %d-sample frame per house tick, sound placed "
-           "at its label, holes silent (the door, the fills and the corrector are off)\n", a->dbg_k, a->dbg_in, fs);
+           "at its label, holes silent (the door, the fills, the corrector and the post-event sync check are off)\n",
+           a->dbg_k, a->dbg_in, fs);
     a->afs_base_samp = 0;
     while (!anchor_read(&w, &hu, &pt, &td)) {        /* the house clock has not ticked yet */
         eof = take_ring(a, st);
-        if (atomic_load_explicit(&anc_end, memory_order_acquire))
+        if (atomic_load_explicit(&anc_end, memory_order_acquire)) {
+            if (anchor_read(&w, &hu, &pt, &td))      /* it ticked just before it ended */
+                break;
             goto finish;                             /* it never will: nothing can be placed */
+        }
         av_usleep(2000);
     }
     for (;;) {
