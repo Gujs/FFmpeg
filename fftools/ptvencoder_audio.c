@@ -2367,13 +2367,11 @@ static int audio_feed(AudioState *a, AVFrame *frame)
 {
     uint8_t **out = NULL;
     int out_max, got, ret = 0;
-    int64_t jr_us = AV_NOPTS_VALUE, jr_dur = 0;    /* T-511 */
     int hold_end = 0;                              /* T-640 */
     if (a->cv_feeding && !a->hold_feeding && !a->nbs_feeding) {
         hold_end = a->cv_hold_end;                 /* a converted real frame: its source frame's decision, taken once */
         a->cv_hold_end = 0;                        /* (a fill fed inside this pass must not inherit it) */
     }
-    int jr_cvt = 0;
     a->gs_ok = 0;                                  /* T-478: no snapshot for this frame yet */
     if (a->cv_feeding)
         goto graph_in;                             /* a converted frame: vetted by its source frame's pass */
@@ -2833,15 +2831,6 @@ graph_in:
             char snr[48];
             ptv_self_shed_note(a, snr, sizeof snr);
         }
-        jr_us = frame->pts != AV_NOPTS_VALUE && !a->hold_feeding && !a->nbs_feeding ?   /* T-511: a real frame's raw label */
-                av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
-        jr_dur = frame->sample_rate > 0 ? av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0;
-        jr_cvt = a->cv_trim_left > 0;   /* a converter replay frame (its trim decides it, even the last one) */
-        if (jr_cvt) {                   /* and no carry across it: a replay frame dropped whole returns before the
-                                         * carry block, the frame after it must not read the splice's rest as jitter */
-            a->jit_us      = 0;
-            a->jit_raw_end = AV_NOPTS_VALUE;
-        }
         if (g_aglue_ms > 0 && frame->pts != AV_NOPTS_VALUE && !a->hold_feeding) {   /* pre6: fill is stamped at the door */
             int64_t raw_us = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
             int64_t now_wc = av_gettime_relative();
@@ -3039,28 +3028,6 @@ graph_in:
             }
             a->nbs_cu_n = 0;
             nbs_release(a);
-        }
-        /* 2.3 T-511: a source whose AUDIO LABELS jitter while its sound runs on unbroken (cow-1 WildTV: steps of -8 ms /
-         * +15 ms every few seconds, label minus sample count within -5..+17 ms) — the trim below dropped 8 ms of real sound
-         * at every back step (~380 cuts an hour on air). A small back step of the RAW label outside any event keeps its
-         * samples and is placed on from the door (carried in jit_us, at most PTV_JIT_MAX_US); the next forward step of the
-         * raw label gives it back. Only the raw label's own steps are carried: a step of the map (house_skew, the sync
-         * check, corr) still reaches the trim below as before; a fill, a trim under way, the 5 s after a fill, a
-         * deliberate reset (acomp_exp_us NOPTS) or a bigger step drops the carry — the labels rule again. */
-        if (jr_us != AV_NOPTS_VALUE && frame->sample_rate > 0) {
-            int quiet = a->acomp_exp_us != AV_NOPTS_VALUE && a->jit_raw_end != AV_NOPTS_VALUE &&
-                        !a->hold_fill_us && !a->bk_trim_us && !jr_cvt && a->cv_trim_left <= 0 &&
-                        !(a->hfe_wc && av_gettime_relative() - a->hfe_wc < 5000000);
-            int64_t st = quiet ? jr_us - a->jit_raw_end : 0;   /* < 0: the label stepped back */
-            if (!quiet || (st < -1000 && a->jit_us - st > PTV_JIT_MAX_US))
-                a->jit_us = 0;
-            else if (st < -1000)
-                a->jit_us -= st;
-            else if (st > 1000 && a->jit_us)
-                a->jit_us -= FFMIN(st, a->jit_us);
-            a->jit_raw_end = jr_us + jr_dur;   /* the frame as it arrived (a trim above may have shortened it) */
-            if (a->jit_us)
-                frame->pts += av_rescale_q(a->jit_us, AV_TIME_BASE_Q, a->ist_tb);
         }
         /* 2.0.0 T-356: the graph input never steps BACK unless a deliberate relabel reset the expectation (those paths
          * set acomp_exp_us = NOPTS). A video-only outage that reaches LOST: audio kept its own clock, then the rejoin
@@ -4015,8 +3982,6 @@ static void nbs_fill_quantum(AudioState *a)
         return;
     if (!a->nbs_fill_active) {
         a->nbs_fill_active = 1;
-        a->jit_us      = 0;                 /* T-511: no label jitter carried across the track's own fill */
-        a->jit_raw_end = AV_NOPTS_VALUE;
         a->nbs_last_wall_us = 0;
         a->nbs_last_house_us = 0;
         a->nbs_carry_us     = 0;

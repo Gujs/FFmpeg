@@ -205,7 +205,6 @@ typedef struct DlvGate {
 #define PTV_APARK_SPAN_US 6000000   /* 2.1 T-411 pre6: the sound line's depth in content (the slot's picture queue: ~5.3 s) */
 #define PTV_HRING 256       /* T-586: frames kept from a hold (bounded by PTV_HRING_US) */
 #define PTV_HRING_US 2000000
-#define PTV_JIT_MAX_US 20000  /* T-511: source audio label back-jitter carried at most (under the 25 ms sync band) */
 #define PTV_AQ_PREROLL 1024 /* per-track pre-h0 audio buffer (frames, ~21s @47fps): preserve a slot's audio head
                             * while its video decodes its first frame (sets h0), instead of dropping
                             * it (which made that slot's audio start ~h0-acquire-delay late). Bounded
@@ -1162,8 +1161,6 @@ typedef struct AudioState {
      * sample insert/drop (click risk), invisibly. Track the expected next input pts and log
      * (rate-limited) when the actual deviates. */
     int64_t          acomp_exp_us;                    /* expected next graph-input pts (us); NOPTS until first frame */
-    int64_t          jit_us;                          /* T-511: source label back-jitter carried (us, 0..PTV_JIT_MAX_US) */
-    int64_t          jit_raw_end;                     /* T-511: end of the last real frame's raw label (us) */
     int              cv_hold_end;                     /* T-640: a hold close decided before the converter (fed through it) */
     int64_t          acomp_cnt;                       /* input pts steps >25ms seen (hard-comp proxy count) */
     int64_t          acomp_log_us;                    /* log rate limit: last [PTV-ACOMP] line (wall) */

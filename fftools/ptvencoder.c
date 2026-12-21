@@ -6901,7 +6901,6 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         as[k].v_arrive_wc = &inputs[asrc_in[k]].v_arrive_wc;  /* pre17: §3 per-input liveness — the corrector
                                                                * reads THIS input's arrival watermark */
         as[k].acomp_exp_us = AV_NOPTS_VALUE;             /* [PTV-ACOMP] no expected-pts reference yet */
-        as[k].jit_raw_end  = AV_NOPTS_VALUE;             /* T-511 */
         as[k].tick_dur_us = av_rescale(1000000, out_fps.den, out_fps.num);  /* 1.0.1: house tick = the PLL's vlag quantum (one house clock for all slots) */
         for (r = 0; r < n_rung; r++) {
             as[k].mux_q[r] = rung[r].mux_q;
