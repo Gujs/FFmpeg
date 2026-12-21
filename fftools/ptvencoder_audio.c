@@ -2368,7 +2368,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
     uint8_t **out = NULL;
     int out_max, got, ret = 0;
     int64_t jr_us = AV_NOPTS_VALUE, jr_dur = 0;    /* T-511 */
-    int hold_end = 0;                              /* T-640 */
+    int hold_end = a->cv_feeding ? a->cv_hold_end : 0;   /* T-640 (a converted frame: its source frame's decision) */
     int jr_cvt = 0;
     a->gs_ok = 0;                                  /* T-478: no snapshot for this frame yet */
     if (a->cv_feeding)
@@ -2432,8 +2432,12 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                     av_channel_layout_uninit(&a->afmt_pending_chl);
                     a->afmt_pending_rate = 0; a->afmt_pending_fmt = AV_SAMPLE_FMT_NONE;
                 }
-                if (a->cv_swr)
-                    return cv_feed(a, frame);
+                if (a->cv_swr) {
+                    a->cv_hold_end = hold_end;     /* T-640: closed once the converted sound has passed the door */
+                    ret = cv_feed(a, frame);
+                    a->cv_hold_end = 0;
+                    return ret;
+                }
                 goto graph_in;
             }
             same_pending = a->afmt_stable && fmt_is(frame, a->afmt_pending_rate, a->afmt_pending_fmt, &a->afmt_pending_chl);
@@ -4007,6 +4011,8 @@ static void nbs_fill_quantum(AudioState *a)
         return;
     if (!a->nbs_fill_active) {
         a->nbs_fill_active = 1;
+        a->jit_us      = 0;                 /* T-511: no label jitter carried across the track's own fill */
+        a->jit_raw_end = AV_NOPTS_VALUE;
         a->nbs_last_wall_us = 0;
         a->nbs_last_house_us = 0;
         a->nbs_carry_us     = 0;

@@ -1164,6 +1164,7 @@ typedef struct AudioState {
     int64_t          acomp_exp_us;                    /* expected next graph-input pts (us); NOPTS until first frame */
     int64_t          jit_us;                          /* T-511: source label back-jitter carried (us, 0..PTV_JIT_MAX_US) */
     int64_t          jit_raw_end;                     /* T-511: end of the last real frame's raw label (us) */
+    int              cv_hold_end;                     /* T-640: a hold close decided before the converter (fed through it) */
     int64_t          acomp_cnt;                       /* input pts steps >25ms seen (hard-comp proxy count) */
     int64_t          acomp_log_us;                    /* log rate limit: last [PTV-ACOMP] line (wall) */
     /* v0.9.16.x lip-sync instrumentation (PTV_DIAG): where do audio label steps get eaten?
