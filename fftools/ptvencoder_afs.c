@@ -4,14 +4,16 @@
  * The audio thread (the writer) decodes, converts to the graph's input format and appends each frame to a ring. A
  * reader thread per track runs on the house clock: once per audio frame it places what the ring holds for that
  * output span, fills the rest with silence and feeds exactly one frame into the -af graph, then on to the encoders.
- * A frame goes to label - h0 + D(label) (+ the shown picture's phase) on single input, label - h0 + L on a mosaic
- * slot; within half a frame of the previous frame's end it joins it. Sound that arrives after its place is dropped,
- * missing sound is silence: the track never stops and never waits.
+ * A run of continuous sound starts at label - h0 + D(label) (+ the shown picture's phase) on single input, label - h0
+ * + L on a mosaic slot, and then plays on contiguously: the phase loop (slice 2, contract 8) keeps it on its place by a
+ * resampling ratio within +-1 % (time constant 30 s) and one faded step when it is half a frame off (for 1 s on single
+ * input, at once on a mosaic slot). A hole or a label step starts a new run at its place. Sound that arrives after its
+ * place is dropped, missing sound is silence: the track never stops and never waits.
  *
  * Ownership: label edits (glue_off) and decoder events are the writer's and ride on each ring item; placement, the
  * graph, the encoders and the sensor are the reader's.
  *
- * Slice 1 has no phase loop (rate follow) and no corrector: snap-or-step only.
+ * No corrector yet (slice 3).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +33,8 @@
 #include "libavfilter/avfilter.h"
 #include "libavfilter/buffersrc.h"
 #include "libavfilter/buffersink.h"
+#include "libavutil/opt.h"
+#include "libswresample/swresample.h"
 
 #include "ptvencoder.h"
 
@@ -41,6 +45,11 @@ int g_afs;
 #define AFS_REC       512           /* output frames whose content label is kept for the sync sensor */
 #define AFS_FILL_MIN  100000        /* afill= shows a silence run from this long (us) */
 #define AFS_TAIL_US   500000        /* at the end: sound placed up to this far past the last picture */
+#define AFS_WIN       64            /* phase loop: per-tick errors in the median (~1.4 s at 1024 / 48 kHz) */
+#define AFS_WIN_MIN   16            /* ... at least this many before the ratio follows them */
+#define AFS_TAU_US    30000000.0    /* phase loop time constant (critically damped PI: Kp = 2/tau, Ki = 1/tau^2) */
+#define AFS_RATIO_MAX 0.01          /* +-1 % */
+#define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
 typedef struct AfsItem {
     AVFrame *f;
@@ -48,10 +57,8 @@ typedef struct AfsItem {
     int64_t  off_us;                /* the writer's label edit when it was decoded (glue_off) */
     int      gen;                   /* the writer's label-edit generation (the sensor re-seeds on a change) */
     int      afmt, reop;            /* the writer's format-switch / decoder-reopen counts (the phase term) */
-    int64_t  pos;                   /* its first sample's output position (samples) */
-    int64_t  door;                  /* the door it was placed with (D or L, us, without the phase) */
     int      off;                   /* samples already used or dropped */
-    int      fixed;                 /* pos is final: part of it is on air or dropped */
+    int      fixed;                 /* part of it is fed or dropped: it belongs to a run */
 } AfsItem;
 
 typedef struct AfsFifo {
@@ -68,8 +75,23 @@ typedef struct AfsState {
     int64_t  bad_n;                 /* frames not in the graph's format (never expected) */
     /* the reader's own */
     AfsFifo  q;
-    int64_t  cont;                  /* the last placed frame's end (samples) */
-    int      cont_set;
+    /* the run (phase loop): continuous sound through one resampler */
+    SwrContext *swr;
+    AVFrame  *scr;                  /* scratch for dropped output */
+    int      run;                   /* a run is on air */
+    int64_t  src_raw;               /* label (raw, us) of the next source sample to feed */
+    int64_t  src_off;               /* its label edit (glue_off) */
+    int      src_gen, src_afmt, src_reop;
+    int64_t  door_prev;             /* last tick's door + phase (us): its movement is fed forward */
+    int      door_set;
+    double   integ;                 /* the loop's integral term (a ratio - 1) */
+    int64_t  e_win[AFS_WIN];        /* per-tick errors of accepted ticks (us) */
+    int      e_n, e_i;
+    int64_t  dwell_p;               /* where the error first reached half a frame (samples), -1 = not */
+    double   ratio, acc;            /* the held ratio - 1, the fractional sample delta carried */
+    int64_t  pend_sil, pend_drop;   /* a faded step still to apply (samples) */
+    int      fade_in;               /* samples of the run still to fade in */
+    int64_t  steps, resets, max_ppm, step_log_wc;
     int64_t  rec_p[AFS_REC], rec_c[AFS_REC], rec_o[AFS_REC], rec_d[AFS_REC];
     int      rec_g[AFS_REC];
     uint8_t  rec_ok[AFS_REC];
@@ -284,86 +306,294 @@ static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
     }
 }
 
-/* fill out (silence, fs samples) with the sound placed in [P, P + fs). A frame keeps following the door (D, L, the
- * phase) until part of it is on air or dropped; the phase is read once per tick */
-static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int64_t h0)
+/* the sample pointers of f at sample offset off */
+static void frame_ptrs(const AVFrame *f, int off, uint8_t **p)
 {
-    int     fs = out->nb_samples, ch = out->ch_layout.nb_channels, rate = a->fg_in_rate;
-    int64_t wpos = P, covered = 0, c0 = 0, o0 = 0, d0 = 0, vph = 0;
-    int     have_c = 0, contig = 1, g0 = 0, ri = (int)((P / fs) % AFS_REC), vph_set = 0;
-    AfsItem *it;
-    while ((it = fifo_front(&st->q))) {
-        int     nb = it->f->nb_samples, n;
-        int64_t s0, c;
-        if (!it->fixed) {
-            int64_t t, pos;
-            if (!vph_set) {
-                a->afs_afmt = it->afmt;
-                a->afs_reop = it->reop;
-                vph = afs_vph_us(a, out);
-                vph_set = 1;
+    int bps = av_get_bytes_per_sample(f->format), ch = f->ch_layout.nb_channels, c;
+    if (av_sample_fmt_is_planar(f->format)) {
+        for (c = 0; c < ch && c < 64; c++)
+            p[c] = f->extended_data[c] + (size_t)off * bps;
+    } else
+        p[0] = f->extended_data[0] + (size_t)off * bps * ch;
+}
+
+/* a linear fade over [from, from + n) of f: gain g0 at from, moving by dg per sample */
+static void fade(AVFrame *f, int from, int n, double g0, double dg)
+{
+    int planar = av_sample_fmt_is_planar(f->format), ch = f->ch_layout.nb_channels, c, i, k;
+    int np = planar ? ch : 1, step = planar ? 1 : ch;
+    enum AVSampleFormat pf = av_get_packed_sample_fmt(f->format);
+    for (c = 0; c < np; c++) {
+        for (i = 0; i < n; i++) {
+            double g = g0 + dg * i;
+            for (k = 0; k < step; k++) {
+                size_t j = (size_t)(from + i) * step + k;
+                switch (pf) {
+                case AV_SAMPLE_FMT_FLT: ((float   *)f->extended_data[c])[j] *= (float)g;                    break;
+                case AV_SAMPLE_FMT_DBL: ((double  *)f->extended_data[c])[j] *= g;                           break;
+                case AV_SAMPLE_FMT_S16: ((int16_t *)f->extended_data[c])[j] = lrint(((int16_t *)f->extended_data[c])[j] * g); break;
+                case AV_SAMPLE_FMT_S32: ((int32_t *)f->extended_data[c])[j] = lrint(((int32_t *)f->extended_data[c])[j] * g); break;
+                default: break;                                 /* u8/s64: never the graph's input format */
+                }
             }
-            it->door = afs_door_us(a, it->lab_us);
-            t   = it->lab_us + it->off_us - h0 + it->door + vph;
-            pos = av_rescale(t, rate, 1000000);
-            if (st->cont_set && llabs(pos - st->cont) < fs / 2)
-                pos = st->cont;                      /* joins the previous frame: no click, no gap */
-            it->pos = pos;
         }
-        if (it->pos + nb <= wpos) {                  /* wholly before what is still open: too late */
-            note_late(a, st, nb - it->off, it->pos + nb <= 0);
-            fifo_pop(&st->q, 1);
-            continue;
+    }
+}
+
+static void win_reset(AfsState *st)
+{
+    st->e_n = st->e_i = 0;
+    st->dwell_p = -1;
+}
+
+static int64_t win_median(AfsState *st)
+{
+    int64_t v[AFS_WIN], t;
+    int     i, j, n = st->e_n;
+    memcpy(v, st->e_win, n * sizeof(*v));
+    for (i = 1; i < n; i++)                              /* insertion sort, n <= 64 */
+        for (j = i; j > 0 && v[j - 1] > v[j]; j--) {
+            t = v[j]; v[j] = v[j - 1]; v[j - 1] = t;
         }
-        s0 = it->pos + it->off;
-        if (s0 < wpos) {                             /* its head is late: cut */
-            int k = (int)(wpos - s0);
-            note_late(a, st, k, wpos <= 0);         /* before the first tick: pre-anchor, not late */
-            it->off   += k;
-            it->fixed  = 1;
+    return v[n / 2];
+}
+
+/* the run's sound into dst [off, off + n): feeds the queue's next frames while they continue the run (within half a
+ * frame of its label, else a hole or a step ends it). Returns what came out; short = the run has ended there */
+static int pull_run(AudioState *a, AfsState *st, AVFrame *dst, int off, int n)
+{
+    int      rate = a->fg_in_rate, half_us = (int)av_rescale(a->frame_size > 0 ? a->frame_size : 1024, 500000, rate);
+    int      got = 0, r;
+    uint8_t *op[64], *ip[64];
+    const uint8_t *none[64] = { 0 };
+    AfsItem *it;
+    for (;;) {
+        frame_ptrs(dst, off + got, op);
+        r = swr_convert(st->swr, op, n - got, none, 0);  /* what the resampler holds (a non-NULL empty input: no flush) */
+        if (r > 0)
+            got += r;
+        if (got >= n)
+            return got;
+        if (!(it = fifo_front(&st->q)))
+            return got;                                  /* nothing came: an outage, the run ends */
+        if (!it->fixed) {                                /* a new frame: does it continue the run? */
+            if (llabs(it->lab_us + it->off_us - (st->src_raw + st->src_off)) > half_us)
+                return got;                              /* a hole or a label step */
+            if (it->gen != st->src_gen || it->afmt != st->src_afmt || it->reop != st->src_reop) {
+                win_reset(st);                           /* a seam: the error median never spans it */
+                st->src_gen  = it->gen;
+                st->src_afmt = it->afmt;
+                st->src_reop = it->reop;
+            }
+            st->src_off = it->off_us;                    /* the small jump (label jitter) goes into the error */
+            it->fixed   = 1;
+        }
+        {
+            int k = FFMIN(AFS_CHUNK, it->f->nb_samples - it->off);
+            frame_ptrs(it->f, it->off, ip);
+            frame_ptrs(dst, off + got, op);
+            r = swr_convert(st->swr, op, n - got, (const uint8_t **)ip, k);
+            if (r > 0)
+                got += r;
+            it->off    += k;
             st->q.samp -= k;
-            s0 = wpos;
+            st->src_raw = it->lab_us + av_rescale(it->off, 1000000, rate);
+            if (it->off >= it->f->nb_samples)
+                fifo_pop(&st->q, 1);
         }
-        if (s0 >= P + fs)                            /* not due yet */
-            break;
-        n = (int)FFMIN(nb - it->off, P + fs - s0);
-        av_samples_copy(out->extended_data, it->f->extended_data, (int)(s0 - P), it->off, n, ch, out->format);
-        c = it->lab_us + it->off_us + av_rescale(it->off, 1000000, rate);   /* the content at s0 */
-        if (!have_c) {
-            contig = s0 == P;
-            c0 = c - av_rescale(s0 - P, 1000000, rate);
-            o0 = it->off_us;
-            d0 = it->door;
-            g0 = it->gen;
-            have_c = 1;
-        } else if (s0 != wpos || llabs(c - (c0 + av_rescale(s0 - P, 1000000, rate))) > 1000 ||
-                   it->off_us != o0 || it->door != d0 || it->gen != g0) {
-            contig = 0;                              /* a hole or a label step inside the tick: no reading */
-        }
-        covered     += n;
-        it->off     += n;
-        it->fixed    = 1;
-        st->q.samp  -= n;
-        wpos         = s0 + n;
-        st->cont     = it->pos + nb;
-        st->cont_set = 1;
-        if (a->multiview && a->tl_ahead) {          /* the newest content placed (the compositor's boundaries) */
-            int64_t hd  = it->lab_us + it->off_us + av_rescale(it->off, 1000000, rate);
+        if (a->multiview && a->tl_ahead) {              /* the newest content placed (the compositor's boundaries) */
+            int64_t hd  = st->src_raw + st->src_off;
             int64_t cur = atomic_load_explicit(a->tl_ahead, memory_order_relaxed);
             while (hd > cur && !atomic_compare_exchange_weak_explicit(a->tl_ahead, &cur, hd,
                                                                      memory_order_relaxed, memory_order_relaxed))
                 ;
         }
-        if (it->off < nb)
+    }
+}
+
+static void step_log(AudioState *a, AfsState *st, const char *what, int64_t e)
+{
+    int64_t now = av_gettime_relative();
+    if (st->steps > 1 && now - st->step_log_wc < 10000000)
+        return;
+    st->step_log_wc = now;
+    av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) %s %+.1f ms — the sound moved to its place in one faded step "
+           "(%"PRId64" so far)\n", a->dbg_k, a->dbg_in, what, e / 1000.0, st->steps);
+}
+
+/* fill out (silence, fs samples) for [P, P + fs): the run plays on, or a new run starts at its place */
+static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int64_t h0)
+{
+    int     fs = out->nb_samples, rate = a->fg_in_rate, F = FFMIN(rate / 200, fs);   /* the 5 ms fade */
+    int64_t wpos = P, covered = 0, c0 = 0, o0 = 0, d0 = 0, vph = 0, e = 0, half_us = av_rescale(fs, 500000, rate);
+    int     g0 = 0, ri = (int)((P / fs) % AFS_REC), junction = 0, measured = 0;
+    AfsItem *it;
+
+    if (st->run) {
+        a->afs_afmt = st->src_afmt;
+        a->afs_reop = st->src_reop;
+    } else if ((it = fifo_front(&st->q))) {
+        a->afs_afmt = it->afmt;
+        a->afs_reop = it->reop;
+    }
+    vph = afs_vph_us(a, out);                            /* the picture phase, once per tick (T-499 ramps it) */
+
+    if (st->run && !st->pend_sil && !st->pend_drop) {    /* the phase loop: where the run's sound is vs its place */
+        int64_t c    = st->src_raw - swr_get_delay(st->swr, 1000000);   /* the label of the next sample out */
+        int64_t door = afs_door_us(a, c), tgt = door + vph, mv = st->door_set ? tgt - st->door_prev : 0;
+        int     step = 0, dstep = 0;
+        double  ff = 0;
+        e  = c + st->src_off - h0 + tgt - av_rescale(P, 1000000, rate);
+        c0 = c + st->src_off; o0 = st->src_off; d0 = door; g0 = st->src_gen;
+        measured = 1;
+        if (llabs(mv) > half_us)
+            step = dstep = 1;                            /* a program / lag step, a phase reset: not slewed */
+        else {
+            ff = (double)mv * rate / 1000000;           /* the target's ramp (T-499's p, a small D move): fed forward */
+            if (llabs(e) >= half_us) {
+                if (a->multiview)
+                    step = 1;                            /* a mosaic slot: at once (its residual stays within half a frame) */
+                else if (st->dwell_p < 0)
+                    st->dwell_p = P;
+                else if (P - st->dwell_p >= rate)
+                    step = 1;                            /* single input: half a frame off for 1 s */
+            } else
+                st->dwell_p = -1;
+        }
+        st->door_prev = tgt;
+        st->door_set  = 1;
+        if (step) {
+            int got = pull_run(a, st, out, 0, F);        /* fade the run out ... */
+            fade(out, 0, got, 1.0, -1.0 / FFMAX(F, 1));
+            wpos += got;
+            covered += got;
+            if (got == F) {
+                if (e > 0)
+                    st->pend_sil  = av_rescale(e, rate, 1000000);    /* ... silence to its place ... */
+                else
+                    st->pend_drop = av_rescale(-e, rate, 1000000);   /* ... or the sound it is behind dropped ... */
+                st->fade_in = F;                                     /* ... and faded in again */
+            }
+            st->steps++;
+            step_log(a, st, dstep ? (a->multiview ? "the slot's lag stepped: off by" : "the program delay stepped: off by")
+                                  : "the sound was off its place by", e);
+            win_reset(st);
+            junction = 1;
+            measured = 0;
+        } else if (st->e_n >= AFS_WIN_MIN) {             /* the slew: a critically damped PI on the median error */
+            double m  = (double)win_median(st);
+            double dt = (double)fs / rate;
+            st->integ = av_clipd(st->integ + m * dt / (AFS_TAU_US * AFS_TAU_US / 1e6), -AFS_RATIO_MAX, AFS_RATIO_MAX);
+            st->ratio = av_clipd(2 * m / AFS_TAU_US + st->integ, -AFS_RATIO_MAX, AFS_RATIO_MAX);
+        }                                                /* (else: the ratio is held — a new run, a seam, a step) */
+        {
+            int d;
+            st->acc += fs * st->ratio + av_clipd(ff, -fs * AFS_RATIO_MAX, fs * AFS_RATIO_MAX);
+            d = (int)st->acc;
+            st->acc -= d;
+            swr_set_compensation(st->swr, d, fs);
+            st->max_ppm = FFMAX(st->max_ppm, llrint(fabs(st->ratio + ff / fs) * 1e6));
+        }
+    }
+
+    while (wpos < P + fs) {
+        if (st->run) {
+            int got, k;
+            if (st->pend_sil) {                          /* a faded step: its silence (out is silent already) */
+                k = (int)FFMIN(st->pend_sil, P + fs - wpos);
+                st->pend_sil -= k;
+                wpos += k;
+                junction = 1;
+                continue;
+            }
+            if (st->pend_drop) {                         /* a faded step: the sound it was behind */
+                k   = (int)FFMIN(st->pend_drop, fs);
+                got = pull_run(a, st, st->scr, 0, k);
+                st->pend_drop -= got;
+                note_late(a, st, got, 0);
+                junction = 1;
+                if (got == k)
+                    continue;
+                st->pend_drop = 0;                       /* the run ended inside it */
+            } else {
+                got = pull_run(a, st, out, (int)(wpos - P), (int)(P + fs - wpos));
+                if (st->fade_in && got > 0) {
+                    k = FFMIN(st->fade_in, got);
+                    fade(out, (int)(wpos - P), k, (double)(F - st->fade_in) / F, 1.0 / F);
+                    st->fade_in -= k;
+                }
+                wpos    += got;
+                covered += got;
+                if (wpos >= P + fs)
+                    break;
+                {   /* the run ended (a hole, a step, an outage): what the resampler still holds, then a new run */
+                    uint8_t *op[64];
+                    frame_ptrs(out, (int)(wpos - P), op);
+                    got = swr_convert(st->swr, op, (int)(P + fs - wpos), NULL, 0);
+                    if (got > 0) {
+                        wpos    += got;
+                        covered += got;
+                    }
+                }
+            }
+            st->run = 0;
+            st->pend_sil = st->pend_drop = 0;
+            st->fade_in = 0;
+            junction = 1;
+            win_reset(st);
+            continue;
+        }
+        if (!(it = fifo_front(&st->q)))
             break;
-        fifo_pop(&st->q, 1);
+        {   /* a new run starts at its place */
+            int     nb = it->f->nb_samples;
+            int64_t door = afs_door_us(a, it->lab_us), s0;
+            int64_t pos  = av_rescale(it->lab_us + it->off_us - h0 + door + vph, rate, 1000000);
+            if (pos + nb <= wpos) {                      /* wholly before what is still open: too late */
+                note_late(a, st, nb - it->off, pos + nb <= 0);
+                fifo_pop(&st->q, 1);
+                continue;
+            }
+            s0 = pos + it->off;
+            if (s0 < wpos) {                             /* its head is late: cut */
+                int k = (int)(wpos - s0);
+                note_late(a, st, k, wpos <= 0);         /* before the first tick: pre-anchor, not late */
+                it->off    += k;
+                st->q.samp -= k;
+                s0 = wpos;
+            }
+            if (s0 >= P + fs)                            /* not due yet */
+                break;
+            if (swr_init(st->swr) < 0)
+                break;
+            wpos         = s0;
+            st->run      = 1;
+            st->src_raw  = it->lab_us + av_rescale(it->off, 1000000, rate);
+            st->src_off  = it->off_us;
+            st->src_gen  = it->gen;
+            st->src_afmt = it->afmt;
+            st->src_reop = it->reop;
+            st->door_prev = door + vph;
+            st->door_set  = 1;
+            it->fixed    = 1;
+            st->acc      = 0;
+            swr_set_compensation(st->swr, (int)(fs * st->ratio), fs);   /* the held ratio */
+            win_reset(st);
+            st->resets++;
+            junction = 1;
+        }
+    }
+    if (measured && !junction && covered == fs) {        /* timing history: accepted ticks only */
+        st->e_win[st->e_i] = e;
+        st->e_i = (st->e_i + 1) % AFS_WIN;
+        st->e_n = FFMIN(st->e_n + 1, AFS_WIN);
     }
     st->rec_p[ri]  = P;
     st->rec_c[ri]  = c0;
     st->rec_o[ri]  = o0;
     st->rec_d[ri]  = d0;
     st->rec_g[ri]  = g0;
-    st->rec_ok[ri] = have_c && contig && covered == fs;   /* one contiguous run over the whole frame only */
+    st->rec_ok[ri] = measured && !junction && covered == fs;   /* one contiguous run over the whole frame only */
     st->sil_samp   = covered ? 0 : st->sil_samp + fs;
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
         int64_t sil = av_rescale(st->sil_samp, 1000000, rate);
@@ -391,6 +621,16 @@ void *afs_reader_thread(void *arg)
            "at its label, holes silent (the door, the fills, the corrector and the post-event sync check are off)\n",
            a->dbg_k, a->dbg_in, fs);
     a->afs_base_samp = 0;
+    st->dwell_p = -1;
+    if (swr_alloc_set_opts2(&st->swr, &a->fg_in_chl, a->fg_in_fmt, rate, &a->fg_in_chl, a->fg_in_fmt, rate, 0, NULL) < 0 ||
+        av_opt_set_int(st->swr, "swr_flags", SWR_FLAG_RESAMPLE, 0) < 0 || swr_init(st->swr) < 0 ||
+        !(st->scr = av_frame_alloc()))
+        goto fail;
+    st->scr->format      = a->fg_in_fmt;
+    st->scr->sample_rate = rate;
+    st->scr->nb_samples  = fs;
+    if (av_channel_layout_copy(&st->scr->ch_layout, &a->fg_in_chl) < 0 || av_frame_get_buffer(st->scr, 0) < 0)
+        goto fail;
     while (!anchor_read(&w, &hu, &pt, &td)) {        /* the house clock has not ticked yet */
         eof = take_ring(a, st);
         if (atomic_load_explicit(&anc_end, memory_order_acquire)) {
@@ -470,11 +710,13 @@ finish:
     if (av_buffersrc_add_frame(a->afsrc, NULL) >= 0)
         audio_drain_fg_afs(a);
     audio_encode_push_afs(a, NULL);
-    if (st->late_samp || st->ovf_samp || st->qovf_samp || st->end_samp)
-        av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) end: %.1f ms of late sound dropped, %.1f ms over the %d s "
-               "ring dropped, %.1f ms past the last picture not placed\n", a->dbg_k, a->dbg_in,
-               st->late_samp * 1000.0 / rate, (st->ovf_samp + st->qovf_samp) * 1000.0 / rate, AFS_CAP_SEC,
-               st->end_samp * 1000.0 / rate);
+    av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) end: %.1f ms of late sound dropped, %.1f ms over the %d s ring "
+           "dropped, %.1f ms past the last picture not placed; phase loop: %"PRId64" runs, %"PRId64" faded steps, "
+           "ratio at most %+"PRId64" ppm off\n", a->dbg_k, a->dbg_in,
+           st->late_samp * 1000.0 / rate, (st->ovf_samp + st->qovf_samp) * 1000.0 / rate, AFS_CAP_SEC,
+           st->end_samp * 1000.0 / rate, st->resets, st->steps, st->max_ppm);
+    swr_free(&st->swr);
+    av_frame_free(&st->scr);
     for (i = 0; i < a->n_out; i++) {                 /* EOF marker to each muxer */
         AVPacket *e = NULL;
         av_thread_message_queue_send(a->mux_q[i], &e, 0);
