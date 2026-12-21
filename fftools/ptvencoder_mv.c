@@ -166,9 +166,58 @@ static int64_t mv_test_step_at(int k, int64_t nat, int64_t h0)
  * pictures without their sound for 8 s). The boundary is just past the newest content the sound has been placed for:
  * before it both keep the old lag, from it on both the new one — a step down skips the same content on both, a step up
  * holds the picture and pads the sound at the same point. */
+/* 2.4 T-643 (g_afs only): a step record into the slot's durable schedule (PtvTlSched, ptvencoder.h). A revision of the
+ * pending step replaces its record while no reader has acted on it, else it is a new record from the lag the readers
+ * took. Records every live reader is past retire first; a reader that placed nothing for 2 s is not waited for */
+static void mv_tls_put(PtvTlSched *t, int revise, int kind, int64_t at, int64_t skip, int64_t lo, int64_t ln,
+                       int64_t now_us)
+{
+    PtvTlStep *r = NULL;
+    int64_t    lim = INT64_MAX;
+    int        i;
+    pthread_mutex_lock(&t->lock);
+    for (i = 0; revise && t->pend_seq && i < t->n; i++) {
+        PtvTlStep *x = &t->rec[(t->head + i) % PTV_TLS_N];
+        if (x->seq == t->pend_seq) {
+            if (!x->passed)
+                r = x;
+            else
+                lo = x->ln;                             /* the readers took the pending step: from its lag on */
+        }
+    }
+    if (r)
+        r->rev++;
+    else {
+        for (i = 0; i < PTV_TLS_RD; i++)
+            if (t->rd[i].used && now_us - t->rd[i].active_wc < 2000000)
+                lim = FFMIN(lim, t->rd[i].done_seq);
+        while (t->n && t->rec[t->head].seq <= lim) {
+            t->head = (t->head + 1) % PTV_TLS_N;
+            t->n--;
+        }
+        if (t->n == PTV_TLS_N) {                        /* full: the oldest goes (a reader that missed it resyncs) */
+            t->head = (t->head + 1) % PTV_TLS_N;
+            t->n--;
+            t->overwritten++;
+        }
+        r = &t->rec[(t->head + t->n++) % PTV_TLS_N];
+        memset(r, 0, sizeof(*r));
+        r->seq = t->next_seq++;
+    }
+    r->kind = kind;
+    r->gen  = t->gen;
+    r->at   = at;
+    r->skip = skip;
+    r->lo   = lo;
+    r->ln   = ln;
+    t->pend_seq = r->seq;
+    pthread_mutex_unlock(&t->lock);
+}
+
 static void mv_tl_step(CompositorCtx *c, int k, MvTlSlot *s, int64_t lag, int64_t h0, int64_t now_us, int64_t at)
 {
     int64_t ah = atomic_load_explicit(&c->inputs[k].tl_ahead_us, memory_order_relaxed);
+    int     was = s->stepping;
     if (at != AV_NOPTS_VALUE) {                     /* a boundary given: the picture waiting there (an overflow left
                                                      * the pictures before it behind — nothing to wait for) */
         s->nat       = s->stepping ? FFMIN(s->nat, at) : at;
@@ -204,6 +253,10 @@ static void mv_tl_step(CompositorCtx *c, int k, MvTlSlot *s, int64_t lag, int64_
     atomic_store_explicit(&c->inputs[k].tl_skip_us, s->skip_from < s->nat && h0 != AV_NOPTS_VALUE ? s->skip_from + h0 : INT64_MAX,
                           memory_order_relaxed);
     atomic_store_explicit(&c->inputs[k].tl_at_us, h0 != AV_NOPTS_VALUE ? s->nat + h0 : INT64_MIN, memory_order_release);
+    if (g_afs && h0 != AV_NOPTS_VALUE)              /* 2.4 T-643: the same step, durable, for the AFS readers */
+        mv_tls_put(&c->inputs[k].tl_sched, was, at != AV_NOPTS_VALUE, s->nat + h0,
+                   s->skip_from < s->nat ? s->skip_from + h0 : INT64_MAX, s->real, s->real - s->late + (lag - s->lag),
+                   now_us);
 }
 
 /* the first picture at or past the boundary is shown: the step is the slot's lag from now on */
@@ -220,6 +273,11 @@ static void mv_tl_commit(CompositorCtx *c, int k, MvTlSlot *s)
     atomic_store_explicit(&c->inputs[k].tl_lag_us, s->real, memory_order_relaxed);
     atomic_store_explicit(&c->inputs[k].tl_skip_us, INT64_MAX, memory_order_relaxed);   /* no boundary: nothing skipped */
     atomic_store_explicit(&c->inputs[k].tl_at_us, INT64_MAX, memory_order_release);
+    if (g_afs) {                                    /* 2.4 T-643: the step is committed: no revision any more */
+        pthread_mutex_lock(&c->inputs[k].tl_sched.lock);
+        c->inputs[k].tl_sched.pend_seq = 0;
+        pthread_mutex_unlock(&c->inputs[k].tl_sched.lock);
+    }
 }
 
 static int64_t mv_tl_lag(const MvTlSlot *s, int64_t fs)
@@ -279,6 +337,14 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
         if (s->last_src != AV_NOPTS_VALUE && fs - s->last_src > 500000) {
             s->nmin   = 0;
             s->win_wc = 0;
+        }
+        if (g_afs && s->last_src != AV_NOPTS_VALUE && fs < s->last_src - 1000000) {
+            PtvTlSched *t = &c->inputs[k].tl_sched; /* 2.4 T-643: the content went back: a timeline rebind — the step
+                                                     * records of the old timeline are void */
+            pthread_mutex_lock(&t->lock);
+            t->gen++;
+            t->n = t->pend_seq = 0;
+            pthread_mutex_unlock(&t->lock);
         }
         s->last_src = fs;
         /* the picture nearest the tick: due half a picture ahead of it — half a tick, or half the slot's own period

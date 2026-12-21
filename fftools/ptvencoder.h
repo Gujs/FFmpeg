@@ -1052,6 +1052,29 @@ typedef struct CcCtx {
                                                * fixed at the start) */
 } CcCtx;
 
+/* 2.4 T-643 (PTV_AFS=1, mosaic): a slot's durable lag-step schedule. The compositor appends one record per lag step (its
+ * content boundary, the skipped interval, the old and new realized lag), in order; every audio frame sync reader of the
+ * slot consumes them with its own cursor, at the sample. A pending step the compositor revises (its boundary moved
+ * earlier, its lag changed) is replaced in place only while no reader has acted on it. A record retires once every live
+ * reader is past it (a silent or ended reader is not waited for); a timeline rebind (the slot's content labels went
+ * back) drops the older generation. Only written when g_afs */
+#define PTV_TLS_N   16
+#define PTV_TLS_RD  8
+typedef struct PtvTlStep {
+    int64_t seq;                    /* 1, 2, .. per slot */
+    int     rev;                    /* revisions of the same pending step */
+    int     kind;                   /* 0 = ordinary (past the placed sound), 1 = overflow (cuts at once) */
+    int     passed;                 /* a reader has acted on it: never revised in place */
+    int64_t gen, at, skip, lo, ln;  /* timeline generation; boundary, skip from (INT64_MAX = none), lags (us) */
+} PtvTlStep;
+typedef struct PtvTlSched {
+    pthread_mutex_t lock;
+    PtvTlStep rec[PTV_TLS_N];       /* ring, oldest at head */
+    int       head, n;
+    int64_t   next_seq, gen, pend_seq, overwritten;
+    struct { int used; int64_t done_seq, active_wc; } rd[PTV_TLS_RD];
+} PtvTlSched;
+
 typedef struct AudioState {
     AVThreadMessageQueue *audio_q;
     AVThreadMessageQueue *mux_q[PTV_MAX_RUNG];   /* one per output muxer (fan-out) */
@@ -1430,6 +1453,7 @@ typedef struct AudioState {
     _Atomic int64_t *tl_nlag, *tl_at, *tl_ahead;  /* the lag after a boundary, the boundary, the sound's head */
     _Atomic int64_t *tl_alim;                     /* ... the sound's content bound (mosaic): decoded frames past it park */
     _Atomic int64_t *tl_skip;                     /* ... content the picture skipped before the boundary (dropped) */
+    PtvTlSched      *tl_sched;                    /* 2.4 T-643: its slot's lag-step schedule (AFS readers, mosaic) */
     AVFrame         *apark[PTV_APARK];            /* ... the parked frames (FIFO ring), oldest at apark_h */
     int              apark_h, apark_n;
     int64_t          apark_drop_us, apark_log_wc;   /* 2.1 T-411 pre6: sound dropped from the full line; last log */
@@ -1825,6 +1849,7 @@ typedef struct Input {
                                               * from the picture (us; INT64_MAX = none) — the sound drops it too */
     _Atomic int64_t       tl_alim_us;        /* ... the newest content the sound MAY place (us; INT64_MAX = no bound):
                                               * the shown picture + the primed margin + 1 s while the cell advances */
+    PtvTlSched            tl_sched;          /* 2.4 T-643: the slot's lag-step records for the AFS readers (g_afs only) */
     int                   deferred;          /* 2.0.2 T-386: not live at the mosaic start — placeholder cell, silent
                                               * audio track, binds when its source arrives */
     int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (the first live sibling's) */

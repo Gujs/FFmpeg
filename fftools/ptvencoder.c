@@ -5796,6 +5796,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             atomic_store(&inputs[k].hold.depth_cap, 64);   /* T-414: capped from go-live until the compose sets its own */
             atomic_store(&inputs[k].tl_alim_us, INT64_MAX);
             atomic_store(&inputs[k].tl_skip_us, INT64_MAX);
+            pthread_mutex_init(&inputs[k].tl_sched.lock, NULL);   /* 2.4 T-643 (written only when g_afs) */
+            inputs[k].tl_sched.next_seq = 1;
         }
         /* Take raw 33-bit timestamps; demux_unwrap extends them (libav's
          * correct_ts_overflow extends inconsistently across the B-frame reorder). */
@@ -6889,6 +6891,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         as[k].tl_ahead   = n_input > 1 ? &inputs[asrc_in[k]].tl_ahead_us : NULL;
         as[k].tl_alim    = n_input > 1 ? &inputs[asrc_in[k]].tl_alim_us : NULL;
         as[k].tl_skip    = n_input > 1 ? &inputs[asrc_in[k]].tl_skip_us : NULL;
+        as[k].tl_sched   = n_input > 1 ? &inputs[asrc_in[k]].tl_sched : NULL;   /* 2.4 T-643 */
         if (n_input > 1)
             atomic_store_explicit(&inputs[asrc_in[k]].tl_at_us, INT64_MAX, memory_order_relaxed);
         as[k].house_lag_true = (n_input > 1) ? &inputs[asrc_in[k]].house_lag_true : NULL;  /* multiview: true lag; single: NULL→house_skew */
@@ -7173,6 +7176,8 @@ end:
         pthread_mutex_destroy(&inputs[k].h0_lock);
         pthread_mutex_destroy(&inputs[k].hold.lock);
         pthread_mutex_destroy(&inputs[k].vring.lock);
+        if (inputs[k].tl_sched.next_seq)
+            pthread_mutex_destroy(&inputs[k].tl_sched.lock);
     }
     av_buffer_unref(&hw_device);
     cuda_dev_join();                                     /* 2.2 T-435: made but not taken (no CUDA filter, early exit) */
