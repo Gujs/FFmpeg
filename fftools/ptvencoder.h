@@ -1052,27 +1052,30 @@ typedef struct CcCtx {
                                                * fixed at the start) */
 } CcCtx;
 
-/* 2.4 T-643 (PTV_AFS=1, mosaic): a slot's durable lag-step schedule. The compositor appends one record per lag step (its
- * content boundary, the skipped interval, the old and new realized lag), in order; every audio frame sync reader of the
- * slot consumes them with its own cursor, at the sample. A pending step the compositor revises (its boundary moved
- * earlier, its lag changed) is replaced in place only while no reader has acted on it. A record retires once every live
- * reader is past it (a silent or ended reader is not waited for); a timeline rebind (the slot's content labels went
- * back) drops the older generation. Only written when g_afs */
+/* 2.4 T-643 (PTV_AFS=1, mosaic): a slot's lag for its audio frame sync readers, the ONLY way they learn it: the lag now
+ * and one record per lag step (its content boundary, the skipped interval, the old and new realized lag), in order, all
+ * under the lock. Every reader takes the records with its own cursor, at the sample, and claims a record (its seq and rev,
+ * under the lock) before it acts on it: a pending step the compositor revises (its boundary moved earlier, its lag changed)
+ * is replaced in place only while no reader has claimed it, so every reader cuts the same content. A record retires once
+ * every live reader is past it (a silent or ended reader is not waited for: it resyncs on the lag now); a timeline rebind
+ * (the slot's content labels went back) voids the older ones. Only written when g_afs */
 #define PTV_TLS_N   16
 #define PTV_TLS_RD  8
 typedef struct PtvTlStep {
-    int64_t seq;                    /* 1, 2, .. per slot */
+    int64_t seq;                    /* 1, 2, .. per slot, never reused */
     int     rev;                    /* revisions of the same pending step */
-    int     kind;                   /* 0 = ordinary (past the placed sound), 1 = overflow (cuts at once) */
-    int     passed;                 /* a reader has acted on it: never revised in place */
-    int64_t gen, at, skip, lo, ln;  /* timeline generation; boundary, skip from (INT64_MAX = none), lags (us) */
+    int     passed;                 /* a reader has claimed it: never revised in place */
+    int64_t at, skip, lo, ln;       /* boundary, skip from (INT64_MAX = none), lag before and from it (us) */
 } PtvTlStep;
 typedef struct PtvTlSched {
     pthread_mutex_t lock;
-    PtvTlStep rec[PTV_TLS_N];       /* ring, oldest at head */
+    int64_t   lag;                  /* the realized lag of the pictures shown now (us) */
+    PtvTlStep rec[PTV_TLS_N];       /* ring, oldest at head, seq without gaps */
     int       head, n;
-    int64_t   next_seq, gen, pend_seq, overwritten;
-    struct { int used; int64_t done_seq, active_wc; } rd[PTV_TLS_RD];
+    int64_t   next_seq, pend_seq;   /* the next record's seq; the step the pictures have not reached yet (0 = none) */
+    int64_t   first_seq;            /* the first record of the present timeline */
+    struct { int used; int64_t done_seq, active_wc, head; } rd[PTV_TLS_RD];   /* the readers: taken up to, last seen
+                                                                               * with sound (wall), newest label on air */
 } PtvTlSched;
 
 typedef struct AudioState {
@@ -2351,7 +2354,7 @@ void   *afs_reader_thread(void *arg);
 int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us, int64_t *door_us, int *gen);
 void    afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur);
 void    afs_anchor_end(void);                       /* the house clock stopped for good (its threads joined) */
-int64_t afs_door_us(AudioState *a, int64_t lab_us); /* where a label goes: D or L */
+int64_t afs_door_us(AudioState *a, int64_t lab_us); /* where a label goes: D (single input) */
 int64_t afs_vph_us(AudioState *a, const AVFrame *f);   /* + the shown picture's phase (single input) */
 int     audio_drain_fg_afs(AudioState *a);          /* the reader's graph drain (the classic drain, AFS branches) */
 int     audio_encode_push_afs(AudioState *a, AVFrame *frame);

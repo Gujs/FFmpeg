@@ -4377,17 +4377,11 @@ int audio_encode_push_afs(AudioState *a, AVFrame *frame)
     return audio_encode_push(a, frame);
 }
 
-/* where the sound of label lab_us goes, relative to lab - h0: a mosaic slot's realized picture lag L (the lag after a
- * pending boundary for content past it), single input D of its own label (the phase: afs_vph_us) */
+/* where the sound of label lab_us goes, relative to lab - h0: single input D of its own label (the phase: afs_vph_us). A
+ * mosaic slot's lag comes from its schedule only (PtvTlSched) */
 int64_t afs_door_us(AudioState *a, int64_t lab_us)
 {
     int64_t d = 0;
-    if (a->multiview && a->tl_lag && a->tl_at) {
-        int64_t at = atomic_load_explicit(a->tl_at, memory_order_acquire);
-        int     bnd = at != INT64_MAX && at != INT64_MIN;
-        return bnd && lab_us >= at ? atomic_load_explicit(a->tl_nlag, memory_order_relaxed)
-                                   : atomic_load_explicit(a->tl_lag, memory_order_relaxed);
-    }
     if (a->house_skew && !(a->multiview && g_audio_follow))
         d = pm_on(a) ? ptv_pmap_us(lab_us) : *a->house_skew;
     return d;

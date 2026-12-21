@@ -5797,7 +5797,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             atomic_store(&inputs[k].tl_alim_us, INT64_MAX);
             atomic_store(&inputs[k].tl_skip_us, INT64_MAX);
             pthread_mutex_init(&inputs[k].tl_sched.lock, NULL);   /* 2.4 T-643 (written only when g_afs) */
-            inputs[k].tl_sched.next_seq = 1;
+            inputs[k].tl_sched.next_seq = inputs[k].tl_sched.first_seq = 1;
         }
         /* Take raw 33-bit timestamps; demux_unwrap extends them (libav's
          * correct_ts_overflow extends inconsistently across the B-frame reorder). */

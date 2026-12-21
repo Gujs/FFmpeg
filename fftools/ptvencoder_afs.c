@@ -94,6 +94,7 @@ typedef struct AfsState {
     int      e_n, e_i;
     int64_t  dwell_p;               /* where the error first reached half a frame (samples), -1 = not */
     int64_t  pend_sil, pend_drop;   /* a faded step still to apply (samples) */
+    int      fade_len;              /* a fade (5 ms, samples) */
     int      fade_in, fade_out;     /* samples of the run still to fade in / out */
     int64_t  step_e;                /* the step the fade-out leads to (us) */
     int      step_door;             /* ... caused by a door / phase jump */
@@ -101,14 +102,15 @@ typedef struct AfsState {
     int64_t  steps, resets, max_ppm, step_log_wc, tail_drop;
     int      seam;                  /* the output crossed a change of generation / edit / format / decoder */
     int64_t  meta_lost;             /* frame starts the list had to discard (never expected) */
-    /* a mosaic slot's lag steps (the slot's schedule, PtvTlSched): the next record not yet taken */
-    int      rd;                    /* this reader's place in the slot's schedule (-1 = not registered) */
-    int64_t  sg_gen, done_seq;      /* the timeline generation read; records taken up to this seq */
+    /* a mosaic slot's lag and its steps, as last read from the slot's schedule (PtvTlSched) */
+    int      rd;                    /* this reader's place in the schedule (-1 = none) */
+    int64_t  done_seq;              /* records taken up to this seq (-1 = the schedule not read yet) */
+    int64_t  lag;                   /* the lag of the sound on air (us) */
     PtvTlStep cr;                   /* the record ahead */
     int      cr_valid;
-    int      ev_on, ev_n, ev_late;  /* fading into its event point: samples of fade left, the point was already passed */
-    int      ev_fadein;             /* the next run starts on a lag step's content: faded in */
+    int      ev_on, ev_n;           /* fading into its point: samples of fade left */
     double   ev_g;                  /* ... the fade's gain now */
+    int64_t  head;                  /* the newest label + edit on air (us) */
     int64_t  tail_lab;              /* the tail's first label + edit (us) */
     int64_t  skip_samp, bsteps, sched_lost, rebinds;   /* skipped with the picture (samples); lag steps taken; records
                                                         * missed (overwritten / retired); timeline rebinds */
@@ -378,8 +380,6 @@ static int64_t win_median(AfsState *st)
     return v[n / 2];
 }
 
-/* the metadata of the next sample out of the run: its label (raw, us), edit, generation. The resampler may still hold
- * samples of an earlier frame than the one fed last: the frame starts are kept until the output passes them */
 /* the source sample index of the next sample out of the run, to a 1/1024 sample (the resampler's phase included) */
 static double out_idx(AudioState *a, AfsState *st)
 {
@@ -519,91 +519,87 @@ static int end_run(AudioState *a, AfsState *st, int keep)
 
 #define AFS_LOOK 128                /* source samples the resampler needs past the next output sample (and margin) */
 
-/* the newest content on air (the compositor's boundaries are placed past it) */
-static void ahead_update(AudioState *a, int64_t hd)
+/* a mosaic slot's lag and its steps (2.2.3 T-523 semantics, the classic delay line's): the content before a step's skip
+ * keeps the old lag, [skip, at) is skipped as the picture skips it, from at on the new lag. The slot's schedule is read
+ * here and nowhere else, lock held: the record after this reader's cursor (cr), the lag of the sound before it (lag) */
+static void sched_read(AfsState *st, PtvTlSched *t)
 {
-    int64_t cur;
-    if (!a->multiview || !a->tl_ahead)
-        return;
-    cur = atomic_load_explicit(a->tl_ahead, memory_order_relaxed);
-    while (hd > cur && !atomic_compare_exchange_weak_explicit(a->tl_ahead, &cur, hd, memory_order_relaxed,
-                                                             memory_order_relaxed))
-        ;
-}
-
-/* a mosaic slot's lag steps (2.2.3 T-523 semantics, the classic delay line's), from the slot's durable schedule: the
- * content before a step's skip keeps the old lag, [skip, at) is skipped as the picture skips it, from at on the new lag.
- * The records are read in order with this reader's own cursor; one ahead at a time (cr) */
-static void sched_sync(AudioState *a, AfsState *st, int active)
-{
-    PtvTlSched *t = a->tl_sched;
-    int i;
-    if (!t || !a->multiview)
-        return;
-    pthread_mutex_lock(&t->lock);
-    if (st->rd < 0) {
-        for (i = 0; i < PTV_TLS_RD && st->rd < 0; i++)
-            if (!t->rd[i].used) {
-                t->rd[i].used = 1;
-                st->rd = i;
-            }
-        st->sg_gen = t->gen;
-    }
-    if (t->gen != st->sg_gen) {                          /* the slot's timeline rebound: its older records are gone */
-        st->sg_gen   = t->gen;
-        st->cr_valid = st->ev_on = 0;
-        st->done_seq = t->next_seq - 1;
-        st->rebinds++;
-        win_reset(st);
-    }
-    if (t->n && t->rec[t->head].seq > st->done_seq + 1) {   /* records this reader never read (it was silent) */
-        st->sched_lost += t->rec[t->head].seq - st->done_seq - 1;
-        st->done_seq    = t->rec[t->head].seq - 1;
-        st->cr_valid    = st->ev_on = 0;
-        win_reset(st);
-    }
-    st->cr_valid = 0;
-    for (i = 0; i < t->n; i++) {
-        const PtvTlStep *x = &t->rec[(t->head + i) % PTV_TLS_N];
-        if (x->seq > st->done_seq && x->gen == st->sg_gen) {
-            st->cr       = *x;                           /* (a revision replaces it while no reader has acted on it) */
-            st->cr_valid = 1;
-            break;
+    int64_t first = t->n ? t->rec[t->head].seq : t->next_seq, now = (t->pend_seq ? t->pend_seq : t->next_seq) - 1, i;
+    int     lost = 0;
+    if (st->done_seq < 0)                                /* its first read: from the lag now on */
+        st->done_seq = now;
+    for (i = 0; i < PTV_TLS_RD && st->rd < 0; i++)
+        if (!t->rd[i].used) {
+            t->rd[i].used = 1;
+            st->rd = i;
         }
+    if (st->done_seq + 1 < t->first_seq) {               /* the slot's timeline rebound: its older records are void */
+        st->done_seq = t->first_seq - 1;
+        st->rebinds++;
+        lost = 1;
     }
-    if (!st->cr_valid)
+    if (st->done_seq + 1 < first) {                      /* records missed (it was silent, or the ring was full): it
+                                                          * resyncs on the lag now, only a pending step is ahead */
+        st->sched_lost += now - st->done_seq;
+        st->done_seq    = now;
+        lost = 1;
+    }
+    if (lost) {
+        if (st->ev_on)                                   /* the fade it was in: back up from there */
+            st->fade_in = lrint(st->fade_len * (1 - st->ev_g));
         st->ev_on = 0;
+        win_reset(st);
+    }
+    i = st->done_seq + 1 - first;
+    if ((st->cr_valid = i < t->n)) {
+        st->cr  = t->rec[(t->head + i) % PTV_TLS_N];
+        st->lag = st->cr.lo;
+    } else if (!t->pend_seq)                             /* (else it took a step the pictures have not reached: its lag) */
+        st->lag = t->lag;
     if (st->rd >= 0) {
         t->rd[st->rd].done_seq = st->done_seq;
-        if (active)
+        t->rd[st->rd].head     = st->head;
+        if (st->run || st->tail_n || st->q.n)
             t->rd[st->rd].active_wc = av_gettime_relative();
     }
-    pthread_mutex_unlock(&t->lock);
 }
 
-/* this reader acts on the record ahead: the compositor never revises it in place from now on */
-static void sched_pass(AudioState *a, AfsState *st)
+static void sched_sync(AudioState *a, AfsState *st)
+{
+    if (!a->tl_sched)
+        return;
+    pthread_mutex_lock(&a->tl_sched->lock);
+    sched_read(st, a->tl_sched);
+    pthread_mutex_unlock(&a->tl_sched->lock);
+}
+
+/* before this reader plays up to the record ahead, fades, skips or places for it: it is this reader's only if the
+ * schedule still holds exactly it (seq and rev) — the compositor never revises it from then on. 0 = it changed: read
+ * anew, look again */
+static int sched_claim(AudioState *a, AfsState *st)
 {
     PtvTlSched *t = a->tl_sched;
-    int i;
-    if (!st->cr_valid || st->cr.passed)
-        return;
-    st->cr.passed = 1;
+    int i, ok = 0;
     pthread_mutex_lock(&t->lock);
-    for (i = 0; i < t->n; i++)
-        if (t->rec[(t->head + i) % PTV_TLS_N].seq == st->cr.seq)
-            t->rec[(t->head + i) % PTV_TLS_N].passed = 1;
+    for (i = 0; i < t->n && !ok; i++) {
+        PtvTlStep *x = &t->rec[(t->head + i) % PTV_TLS_N];
+        if (x->seq == st->cr.seq && x->rev == st->cr.rev)
+            ok = x->passed = 1;
+    }
+    if (!ok)
+        sched_read(st, t);
     pthread_mutex_unlock(&t->lock);
+    return ok;
 }
 
-/* the record ahead is taken; the next one is read */
+/* the claimed record is taken; the next one is read */
 static void sched_done(AudioState *a, AfsState *st)
 {
-    if (st->cr.skip < st->cr.at || st->cr.ln != st->cr.lo)
-        st->bsteps++;
+    st->bsteps++;
     st->done_seq = st->cr.seq;
-    st->cr_valid = st->ev_on = 0;
-    sched_sync(a, st, 1);
+    st->lag      = st->cr.ln;
+    st->ev_on    = 0;
+    sched_sync(a, st);
 }
 
 static void sched_leave(AudioState *a, AfsState *st)
@@ -615,12 +611,16 @@ static void sched_leave(AudioState *a, AfsState *st)
     }
 }
 
-/* the door of label lab: the record ahead's lags (old before its boundary, new from it), else the slot's (afs_door_us) */
+/* the record ahead's point: where its skip starts, else its boundary */
+static int64_t ev_point(const AfsState *st)
+{
+    return FFMIN(st->cr.skip, st->cr.at);
+}
+
+/* the door of label lab (before the record ahead's point): the slot's lag, single input D */
 static int64_t door_of(AudioState *a, AfsState *st, int64_t lab)
 {
-    if (st->cr_valid)
-        return lab >= st->cr.at ? st->cr.ln : st->cr.lo;
-    return afs_door_us(a, lab);
+    return a->tl_sched ? st->lag : afs_door_us(a, lab);
 }
 
 /* feeds the run's next frame (the rest of the one being fed first) without output: its label is known before any of its
@@ -746,18 +746,21 @@ static int control(AudioState *a, AfsState *st, int64_t W, int64_t h0, int64_t v
     return 0;
 }
 
-/* at a lag step's event point (the first sample whose label is >= it; faded out into it): a skip drops the content up to
- * the boundary — whole queued frames without the resampler, the edges to the sample — then the content at the boundary is
- * placed exactly on the new lag (the residual phase error included): silence for a step up, a drop for a step down, in
- * full, faded in. A run that ends inside the skip leaves it to the next run's start (the record stays ahead). < 0 = error */
-static int take_event(AudioState *a, AfsState *st, int64_t W, int64_t h0, int64_t vph, int F)
+/* at a lag step's point (the next sample's label is at or past it; the record is claimed): nothing more of the old
+ * content is on air, a correction still under way is superseded. A skip drops the content up to the boundary — whole
+ * queued frames without the resampler, the edges to the sample — then the content at the boundary is placed exactly
+ * on the new lag (the residual phase error included): silence for a step up, a drop for a step down, in full, faded
+ * in. A run that ends inside the skip leaves it to the next run's start (the record stays ahead). < 0 = error */
+static int take_event(AudioState *a, AfsState *st, int64_t W, int64_t h0, int64_t vph)
 {
     int      rate = a->fg_in_rate, k, got;
     int64_t  at = st->cr.at, e;
     double   lab;
     struct AfsMeta m;
     AfsItem *it;
-    st->ev_on = 0;
+    st->ev_on    = 0;
+    st->pend_sil = st->pend_drop = 0;
+    st->fade_out = 0;
     out_meta(a, st, &lab);
     if (st->cr.skip < at && lab < at) {
         while ((it = fifo_front(&st->q))) {              /* queued content inside the skip */
@@ -798,7 +801,7 @@ static int take_event(AudioState *a, AfsState *st, int64_t W, int64_t h0, int64_
         st->pend_sil  = av_rescale(e, rate, 1000000);
     else if (e < 0)
         st->pend_drop = av_rescale(-e, rate, 1000000);
-    st->fade_in   = F;
+    st->fade_in   = st->fade_len;
     st->door_prev = st->cr.ln + vph;                     /* (the door's own step is taken: the control sees none) */
     win_reset(st);
     sched_done(a, st);
@@ -808,7 +811,7 @@ static int take_event(AudioState *a, AfsState *st, int64_t W, int64_t h0, int64_
 /* fill out (silence, fs samples) for [P, P + fs): the run plays on, or a new run starts at its place. < 0 = error */
 static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int64_t h0)
 {
-    int     fs = out->nb_samples, rate = a->fg_in_rate, F = FFMIN(rate / 200, fs);   /* the 5 ms fade */
+    int     fs = out->nb_samples, rate = a->fg_in_rate, F = st->fade_len;
     int64_t wpos = P, covered = 0, vph = 0, e = 0, F_us = av_rescale(F, 1000000, rate);
     int     ri = (int)((P / fs) % AFS_REC), junction = 0, measured = 0, ret;
     struct AfsMeta m0 = { 0 };
@@ -825,7 +828,7 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
     vph = afs_vph_us(a, out);                            /* the picture phase, once per tick (T-499 ramps it) */
     st->ctl  = 1;
     st->seam = 0;
-    sched_sync(a, st, st->run || st->tail_n || st->q.n);
+    sched_sync(a, st);
 
     while (wpos < P + fs) {
         int     got, k, n, fading;
@@ -837,33 +840,29 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
                             out->ch_layout.nb_channels, out->format);
             st->tail_n -= k; st->tail_off += k;
             wpos += k; covered += k;
-            ahead_update(a, st->tail_lab + av_rescale(st->tail_off, 1000000, rate));
+            st->head = st->tail_lab + av_rescale(st->tail_off, 1000000, rate);
             junction = 1;
             continue;
         }
         if (st->run) {
-            if (st->cr_valid) {                          /* a lag step ahead: its point = the skip's start, else the boundary */
-                X = st->cr.skip < st->cr.at ? st->cr.skip : st->cr.at;
+            if (st->cr_valid) {                          /* a lag step ahead */
+                X = ev_point(st);
                 out_meta(a, st, &lab);
-                if (!st->ev_on && lab >= X - F_us) {     /* the fade into it. The step comes first: a control step's
-                                                          * correction in progress is dropped (the event places exactly) */
-                    double g = st->fade_out ? (double)st->fade_out / F : st->pend_sil || st->pend_drop ? 0 : 1;
-                    if (st->fade_in)
-                        g = FFMIN(g, (double)(F - st->fade_in) / F);
-                    st->ev_on    = 1;
-                    st->ev_g     = g;
-                    st->ev_late  = lab >= X;             /* (read too late: the sound is past it — the overlap is taken) */
-                    st->ev_n     = st->ev_late ? F : FFMAX((int)ceil((X - lab) * rate / 1e6), 1);
-                    st->fade_in  = st->fade_out = 0;
-                    st->pend_sil = st->pend_drop = 0;
-                    junction = 1;
-                    sched_pass(a, st);
-                }
-                if (st->ev_on && (st->ev_late ? !st->ev_n : lab >= X)) {
-                    if ((ret = take_event(a, st, wpos, h0, vph, F)) < 0)
+                if (lab >= X - F_us - av_rescale(fs, 1010000, rate) && !sched_claim(a, st))   /* in reach of this pass */
+                    continue;                            /* the compositor revised it meanwhile */
+                if (lab >= X) {                          /* there: nothing past the point plays on the old lag */
+                    if ((ret = take_event(a, st, wpos, h0, vph)) < 0)
                         return ret;
                     junction = 1;
                     continue;
+                }
+                if (!st->ev_on && !st->pend_sil && !st->pend_drop && lab >= X - F_us) {
+                    st->ev_on   = 1;                     /* the fade into it, from the gain now (a control step's fade in
+                                                          * progress is taken over: the step places exactly) */
+                    st->ev_n    = FFMAX((int)ceil((X - lab) * rate / 1e6), 1);
+                    st->ev_g    = FFMIN(st->fade_out ? (double)st->fade_out / F : 1, (double)(F - st->fade_in) / F);
+                    st->fade_in = st->fade_out = 0;
+                    junction    = 1;
                 }
             }
             if (st->pend_sil) {                          /* a faded step: its silence (out is silent already) */
@@ -873,9 +872,9 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
                 junction = 1;
                 continue;
             }
-            if (st->pend_drop) {                         /* a faded step: the sound it was behind (never past a lag step) */
+            if (st->pend_drop) {                         /* a faded step: the sound it was behind (up to a lag step's point) */
                 k = (int)FFMIN(st->pend_drop, fs);
-                if (st->cr_valid && (k = ev_cap(a, st, X - F_us, k)) <= 0) {
+                if (st->cr_valid && (k = ev_cap(a, st, X, k)) <= 0) {
                     if (k < 0)
                         return k;
                     if ((ret = end_run(a, st, 0)) < 0)
@@ -904,19 +903,15 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
             if (st->fade_out)
                 n = FFMIN(n, st->fade_out);
             if (st->cr_valid) {                          /* never past the lag step's point (nor the fade's start) */
-                if (st->ev_on && st->ev_late)
-                    n = FFMIN(n, st->ev_n);
-                else {
-                    if ((k = ev_cap(a, st, st->ev_on ? X : X - F_us, n)) < 0)
-                        return k;
-                    if (!k) {                            /* the run ends here (an outage, a hole) */
-                        if ((ret = end_run(a, st, !st->fade_out && !st->ev_on)) < 0)
-                            return ret;
-                        junction = 1;
-                        continue;
-                    }
-                    n = k;
+                if ((k = ev_cap(a, st, st->ev_on ? X : X - F_us, n)) < 0)
+                    return k;
+                if (!k) {                                /* the run ends here (an outage, a hole) */
+                    if ((ret = end_run(a, st, !st->fade_out && !st->ev_on)) < 0)
+                        return ret;
+                    junction = 1;
+                    continue;
                 }
+                n = k;
             }
             got = pull_run(a, st, out, (int)(wpos - P), n);
             if (got < 0)
@@ -962,7 +957,7 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
             covered += got;
             if (got > 0) {
                 struct AfsMeta mo = out_meta(a, st, NULL);
-                ahead_update(a, mo.lab + mo.off);
+                st->head = mo.lab + mo.off;
             }
             if (got < n) {                               /* the run ended (a hole, a step, an outage): no step taken */
                 if ((ret = end_run(a, st, !fading)) < 0)
@@ -973,23 +968,22 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
         }
         if (!(it = fifo_front(&st->q)))
             break;
-        if (st->cr_valid) {                              /* a new run at or past a lag step's skip / boundary */
+        if (st->cr_valid) {                              /* a new run at or past a lag step's point */
             int64_t lab0 = it->lab_us + av_rescale(it->off, 1000000, rate);
-            if (lab0 >= st->cr.skip && lab0 < st->cr.at) {   /* inside the skip: goes, as the picture's */
-                k = (int)FFMIN(av_rescale_rnd(st->cr.at - lab0, rate, 1000000, AV_ROUND_UP), it->f->nb_samples - it->off);
-                st->skip_samp += k;
-                it->off       += k;
-                st->q.samp    -= k;
-                sched_pass(a, st);
-                if (it->off >= it->f->nb_samples) {
-                    fifo_pop(&st->q, 1);
+            if (lab0 >= ev_point(st)) {
+                if (!sched_claim(a, st))
+                    continue;
+                st->fade_in = F;                         /* (the step's content: faded in) */
+                if (lab0 >= st->cr.at) {                 /* past the boundary: placed on the new lag */
+                    sched_done(a, st);
                     continue;
                 }
-                lab0 = it->lab_us + av_rescale(it->off, 1000000, rate);
-            }
-            if (lab0 >= st->cr.at) {                     /* past the boundary: placed on the new lag */
-                st->ev_fadein = 1;
-                sched_done(a, st);
+                k = (int)FFMIN(av_rescale_rnd(st->cr.at - lab0, rate, 1000000, AV_ROUND_UP), it->f->nb_samples - it->off);
+                st->skip_samp += k;                      /* inside the skip: goes, as the picture's */
+                it->off       += k;
+                st->q.samp    -= k;
+                if (it->off >= it->f->nb_samples)
+                    fifo_pop(&st->q, 1);
                 continue;
             }
         }
@@ -1027,8 +1021,6 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
             st->acc       = 0;
             st->ctl       = 0;                           /* first control at the next tick */
             st->seam      = 0;
-            st->fade_in   = st->ev_fadein ? F : 0;       /* (a lag step's content: faded in) */
-            st->ev_fadein = 0;
             if ((ret = swr_set_compensation(st->swr, (int)(fs * av_clipd(st->ratio, -AFS_RATIO_MAX, AFS_RATIO_MAX)), fs)) < 0)
                 return ret;                              /* the held ratio */
             win_reset(st);
@@ -1082,8 +1074,9 @@ void *afs_reader_thread(void *arg)
            "at its label, holes silent (the door, the fills, the corrector and the post-event sync check are off)\n",
            a->dbg_k, a->dbg_in, fs);
     a->afs_base_samp = 0;
-    st->dwell_p = -1;
-    st->rd = -1;
+    st->dwell_p  = -1;
+    st->rd       = st->done_seq = -1;
+    st->fade_len = FFMIN(rate / 200, fs);
     if (swr_alloc_set_opts2(&st->swr, &a->fg_in_chl, a->fg_in_fmt, rate, &a->fg_in_chl, a->fg_in_fmt, rate, 0, NULL) < 0 ||
         av_opt_set_int(st->swr, "swr_flags", SWR_FLAG_RESAMPLE, 0) < 0 || swr_init(st->swr) < 0 ||
         !(st->scr = av_frame_alloc()))
