@@ -389,7 +389,8 @@ void ptv_print_log_legend(void)
         "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s (5 s at 25-60 ms) of\n"
         "                 agreeing readings: the A/V offset (ledger + vring, + = audio early) — in sync (within 25 ms)\n"
         "                 | STEPPED (25 ms .. 5 s stepped out of the audio labels once) | would step ... not\n"
-        "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1) | beyond the 5 s\n");
+        "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1, PTV_AFS=1)\n"
+        "                 | beyond the 5 s\n");
     av_log(NULL, AV_LOG_INFO,
         "                 cap | no steady reading | gave up N s after it (2.3.0-pre6 T-593: no decision 60 s after\n"
         "                 the event — said with the reason, not stepped; re-opened ONCE as 'clean again after a\n"

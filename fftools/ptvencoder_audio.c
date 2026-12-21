@@ -906,13 +906,25 @@ static void ptv_sync_step(AudioState *a, int64_t step, int64_t now)
 #define PTV_SC_HS_US      4000000   /* single input: a house_skew step is in flight through a buffering -af filter
                                      * (loudnorm, 3 s) this long: the frames at the sink still carry the old value */
 
+/* the track is filled with silence (2.4 T-643: under AFS the silence the reader put, not the writer's fills) */
+static int synchk_filled(AudioState *a)
+{
+    if (a->afs)
+        return atomic_load_explicit(&g_afill_us[a->dbg_k], memory_order_relaxed) > 0;
+    return a->nbs_fill_active || a->hold_fill_us;              /* absent, muted T-480; T-640: the hold fill too (it runs */
+}                                                              /* on after the source is back) */
+
 /* An event on this track's input. Every feed is read and consumed, so one event with several faces fires once; the
- * most specific name wins. NULL = none. */
+ * most specific name wins. NULL = none. 2.4 T-643: under AFS this runs on the reader — the writer's counts are read as
+ * the frame on air carries them (afs_tag, afs_afmt, afs_reop). */
 static const char *synchk_event(AudioState *a)
 {
     SyncChk *s = &a->sc;
     const char *why = NULL;
     int64_t v;
+    int     glue = a->afs ? a->afs_tag.gen : a->glue_events;
+    int     afmt = a->afs ? a->afs_afmt : a->afmt_rebuilds;
+    int     reop = a->afs ? a->afs_reop : a->dec_reopens;
     int     b;
 
     v = a->corr_epoch ? atomic_load_explicit(a->corr_epoch, memory_order_relaxed) : 0;
@@ -922,11 +934,10 @@ static const char *synchk_event(AudioState *a)
     v = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
         atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed);
     if (v != s->led_snap)   { s->led_snap = v;   why = "label edit on one stream"; }  /* repair, undo, adopted offset */
-    if (a->glue_events != s->glue_snap)   { s->glue_snap = a->glue_events;     why = "label step at the door"; }
-    if (a->afmt_rebuilds != s->afmt_snap) { s->afmt_snap = a->afmt_rebuilds;   why = "audio format switch"; }
-    if (a->dec_reopens != s->reopen_snap) { s->reopen_snap = a->dec_reopens;   why = "decoder reopen"; }
-    b = a->nbs_fill_active || a->hold_fill_us;                 /* the track's silence fill (absent, muted T-480); T-640: */
-                                                               /* the hold fill too (it runs on after the source is back) */
+    if (glue != s->glue_snap)   { s->glue_snap = glue;     why = "label step at the door"; }
+    if (afmt != s->afmt_snap)   { s->afmt_snap = afmt;     why = "audio format switch"; }
+    if (reop != s->reopen_snap) { s->reopen_snap = reop;   why = "decoder reopen"; }
+    b = synchk_filled(a);
     if (s->fill_snap && !b)
         why = "silence fill ended";
     s->fill_snap = b;
@@ -954,12 +965,12 @@ static const char *synchk_unclean(AudioState *a, int64_t now)
     int64_t v;
 
     if (!a->multiview && a->house_skew) {                      /* (a slot's lag step is taken on its content boundary) */
-        int64_t hs = door_hs(a);
+        int64_t hs = a->afs ? a->afs_tag.door : door_hs(a);
         if (llabs(hs - s->hs_last) > PTV_SC_TOL_US / 2)        /* a step, not the servo's walk */
             s->hs_wc = now;
         s->hs_last = hs;
     }
-    if (a->nbs_fill_active || a->hold_fill_us)                 /* T-640: the hold fill's silence is no reading either */
+    if (synchk_filled(a))                                      /* T-640: the hold fill's silence is no reading either */
         return "the track is filled with silence";
     if (a->multiview ? s->slate_snap : ptv_src_holding())
         return a->multiview ? "the slot is slated" : "the source is held";
@@ -970,11 +981,11 @@ static const char *synchk_unclean(AudioState *a, int64_t now)
     v = atomic_load_explicit(&g_rsx.mv_wall[a->dbg_in], memory_order_relaxed);
     if (!v || now - v > 1000000)
         return "no pictures shown";
-    if (a->rl_pend || a->rl_undo_us)
+    if (a->afs ? a->afs_tag.rlp : (a->rl_pend || a->rl_undo_us))
         return "a relabel verdict is pending";                 /* T-087 / T-395: wait for it */
-    if (a->reanch_wc || a->pend_comp_us || a->reanch_mono)
+    if (!a->afs && (a->reanch_wc || a->pend_comp_us || a->reanch_mono))   /* 2.4 T-643: AFS has no door, no slip */
         return "a label step is in flight at the door";
-    if (a->rs_slip_us)
+    if (!a->afs && a->rs_slip_us)
         return "the resampler has not settled";
     if (s->hs_wc && now - s->hs_wc < PTV_SC_HS_US)
         return "a house_skew step is in flight";
@@ -996,6 +1007,8 @@ static void synchk_update(AudioState *a, int64_t now)
     if (!g_synchk || !g_rsync_sense || a->dbg_k < 0 || a->dbg_k >= PTV_MAX_AUDIO ||
         a->dbg_in < 0 || a->dbg_in >= PTV_MAX_INPUT)
         return;
+    if (a->afs && atomic_exchange_explicit(&a->afs_rl_nov, 0, memory_order_relaxed))
+        s->rl_nov = 1;                                         /* 2.4 T-643: the writer's, handed over */
     ev = synchk_event(a);
     if (ev) {                                                  /* events before the decision merge into one watch */
         if (!s->watch) {
@@ -1027,7 +1040,11 @@ static void synchk_update(AudioState *a, int64_t now)
         bad = "no picture pairs with this sound";              /* a fill phase, the ring restarted (T-089, T-093) */
     /* corrupt data: this track's (decode errors, discarded packets) and, single input, the video's. A mosaic has no
      * per-slot video stamp (g_mv_vdmg_wc is never written): there a slot's corrupt video counts by its timeline events */
-    dmg = FFMAX(a->dmg_wc, atomic_load_explicit(&g_adamage_wc[a->dbg_k], memory_order_relaxed));
+    if (a->afs) {                                              /* 2.4 T-643: damage counts when its sound is on air */
+        dmg         = a->afs_tag.dmg > s->dmg_snap ? now : 0;
+        s->dmg_snap = a->afs_tag.dmg;
+    } else
+        dmg = FFMAX(a->dmg_wc, atomic_load_explicit(&g_adamage_wc[a->dbg_k], memory_order_relaxed));
     if (!a->multiview) {
         dmg = FFMAX(dmg, atomic_load_explicit(&g_vdmg_wc, memory_order_relaxed));
         dmg = FFMAX(dmg, atomic_load_explicit(&g_vcorrupt_wc, memory_order_relaxed));
@@ -1039,7 +1056,7 @@ static void synchk_update(AudioState *a, int64_t now)
         int64_t own = atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed);
         int64_t led = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
                       atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) +
-                      own + a->rl_neutral_us - a->glue_off_us;
+                      own + a->rl_neutral_us - (a->afs ? a->afs_tag.off : a->glue_off_us);
         int64_t r   = a->av_offset_us + led;
         if (!s->n || FFMAX(s->hi, r) - FFMIN(s->lo, r) > 2 * PTV_SC_TOL_US) {
             s->n        = 0;                                   /* the reading moved: agreement starts again here */
@@ -1071,7 +1088,7 @@ static void synchk_update(AudioState *a, int64_t now)
         /* 2.2.1 T-488: the averaged sensor agrees with the verdict from here on (single input, steps armed): its reading
          * now (before any step re-seeds it) minus the verdict's. After a step both move by the step (the [PTV-ANCHOR]
          * algebra), so the corrector reads 0 where the check left the track in sync, +R where it read R in the band */
-        if (g_synchk_step && g_rs_cal && !a->multiview && a->rs_ma_seed && llabs(mid) <= PTV_SC_CAP_US) {
+        if (g_synchk_step && g_rs_cal && !a->multiview && !a->afs && a->rs_ma_seed && llabs(mid) <= PTV_SC_CAP_US) {
             int64_t raw = atomic_load_explicit(&g_rsx.mv_ema[a->dbg_in], memory_order_relaxed) - a->rs_ma_ema +
                           atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
                           atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) +
@@ -1087,13 +1104,15 @@ static void synchk_update(AudioState *a, int64_t now)
         if (llabs(mid) > PTV_SC_BAND_US && llabs(mid) <= PTV_SC_CAP_US) {
             if (!g_synchk_step)
                 act = NULL;
+            else if (a->afs)                                   /* 2.4 T-643: the frame sync places the sound */
+                act = s->rl_nov ? "observe only under the audio frame sync (PTV_AFS); an erase of this event had no "
+                                  "verdict (a relabel cannot be ruled out, T-087)"
+                                : "observe only under the audio frame sync (PTV_AFS)";
             else if (a->multiview)                             /* no mosaic key yet (rc6): a slot observes */
                 act = "observe only on a mosaic slot";
             else if (s->rl_nov)
                 act = "not stepped: an erase of this event had no verdict (a relabel cannot be ruled out, T-087) — "
                       "left to the corrector";
-            else if (a->afs)                                   /* 2.4 T-643: the frame sync places the sound */
-                act = "observe only under the audio frame sync (PTV_AFS)";
             else {
                 ptv_sync_step(a, mid, now);                    /* T-488: on air at the door (sstep), retires R */
                 s->steps++;
@@ -1434,17 +1453,16 @@ static int audio_drain_fg(AudioState *a)
              * label gaps never appear in any term — label-referenced mapping is edit-neutral
              * for them by construction (trap 2).
              * ==================================================================================== */
-            int64_t afs_c = 0, afs_o = 0, afs_d = 0;
-            int     afs_g = 0;
-            int     afs_got = a->afs && afs_content_at(a, filt->pts, &afs_c, &afs_o, &afs_d, &afs_g);
-            if (afs_got && afs_g != a->afs_seen_gen) {       /* 2.4 T-643: the writer edited the labels: re-seed */
-                a->afs_seen_gen = afs_g;
+            int64_t afs_c = 0;
+            int     afs_got = a->afs && afs_content_at(a, filt->pts, &afs_c, &a->afs_tag);
+            if (afs_got && a->afs_tag.gen != a->afs_seen_gen) {   /* 2.4 T-643: the writer edited the labels: re-seed */
+                a->afs_seen_gen = a->afs_tag.gen;
                 a->rs_ma_seed   = 0;
             }
             if (g_rsync_sense && a->use_fg && (!a->afs || afs_got) &&   /* 2.4 T-643: a silent tick has no reading */
                 a->dbg_k < PTV_MAX_AUDIO && a->out_rate > 0) {
                 int64_t out_us = av_rescale(filt->pts + a->af_line, 1000000, a->out_rate);   /* T-515: + the delay line */
-                int64_t hs     = a->afs ? afs_d                  /* 2.4 T-643: the door the reader placed this frame with */
+                int64_t hs     = a->afs ? a->afs_tag.door        /* 2.4 T-643: the door the reader placed this frame with */
                                : (!(a->multiview && g_audio_follow) && a->house_skew)
                                ? door_hs(a) : 0;   /* v2: the D the door used */
                 /* pre14 (§5 bus rule 3): corr_us joins inj — the sensor recovers the RAW
@@ -1564,7 +1582,7 @@ static int audio_drain_fg(AudioState *a)
                         }
                     }
                 }
-                m = a->afs ? out_us - (afs_c - afs_o) - slip       /* 2.4 T-643: the raw label the reader put there */
+                m = a->afs ? out_us - (afs_c - a->afs_tag.off) - slip   /* 2.4 T-643: the raw label the reader put there */
                            : out_us - (src_abs_us - inj) - slip;
                 /* 2.2.3 T-515: the sound takes a mosaic lag step at its content boundary up to the delivery gate's depth
                  * (~1.2 s) before the picture does — R compares the newest sound with the newest picture, so it read the
@@ -1586,7 +1604,7 @@ static int audio_drain_fg(AudioState *a)
                  * NTD drop, while the instantaneous R read the ruler's +192 ms / 0 ms exactly. corr_us
                  * stays inside (the corrector's realized-trim feedback, §4). */
                 {
-                    int64_t step_us = (a->afs ? afs_o : a->glue_off_us) + hs;   /* 2.4: the frame's own edit */
+                    int64_t step_us = (a->afs ? a->afs_tag.off : a->glue_off_us) + hs;   /* 2.4: the frame's own edit */
                     int64_t rf = a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO ?    /* rc8: per-stream relabel erases */
                                  atomic_exchange_explicit(&g_rl_force_us[a->dbg_k], 0, memory_order_relaxed) : 0;
                     a->rl_neutral_us += rf;
@@ -1707,7 +1725,7 @@ static int audio_drain_fg(AudioState *a)
                             a->dbg_k, a->dbg_in, (dm + ev - ea - cal) / 1000,
                             (nowr - mvw < 3000000) ? "" : "(video-stale)",
                             dm / 1000, ev / 1000, ea / 1000,
-                            (a->afs ? afs_o : a->glue_off_us) / 1000, hs / 1000, slip / 1000, cal / 1000);
+                            (a->afs ? a->afs_tag.off : a->glue_off_us) / 1000, hs / 1000, slip / 1000, cal / 1000);
                     }
                 }
             }
@@ -1749,9 +1767,12 @@ static int audio_drain_fg(AudioState *a)
                  * measurement loop that reads sink labels (glue_off stays un-subtracted, as
                  * today: glue is the label-truth judgment, not an actuator). */
                 int got = 1;
-                if (a->afs)                          /* 2.4 T-643: the reader knows the label it put there */
-                    got = afs_content_at(a, filt->pts, &content, NULL, NULL, NULL);
-                else if (!(a->multiview && g_audio_follow) && a->house_skew)
+                int     mvl    = a->multiview && (a->afs ? afs_got : a->af_out_set);   /* the slot's lag is known: */
+                int64_t mvlag  = a->afs ? a->afs_tag.door : a->af_lag;                 /* ... the one this sound took */
+                if (a->afs) {                        /* 2.4 T-643: the reader knows the label it put there */
+                    got     = afs_got;
+                    content = afs_c;
+                } else if (!(a->multiview && g_audio_follow) && a->house_skew)
                     content -= door_hs(a) + a->corr.corr_us + a->sstep_us +      /* T-488: an actuator, as corr */
                                a->vph_us;            /* 2.2.2 T-499: and the picture-phase term */
                 else if (a->multiview && g_audio_follow)
@@ -1766,8 +1787,7 @@ static int audio_drain_fg(AudioState *a)
                      * (vlag sawing -246..-218 ms on a 25p slot in 29.97, +-17 ms around the ruler's mean): the realized
                      * lag is the video side, the picture's own lag only when it is off it by more than tick rounding
                      * (a catch-up's late pictures, a held cell) */
-                    int64_t vlag   = a->multiview && a->af_out_set && llabs(plag - a->af_lag) <= PTV_MV_VLAG_ROUND_US
-                                   ? a->af_lag : plag;
+                    int64_t vlag   = mvl && llabs(plag - mvlag) <= PTV_MV_VLAG_ROUND_US ? mvlag : plag;
                     int64_t alag   = out_a_us - (content - h0_us);   /* audio realized output − content (at content) */
                     int64_t offset = vlag - alag;                    /* the content-referenced (via shared h0) lip-sync the
                                                                        * PLAYER sees — not the raw out_v−out_a, which carries
@@ -1778,8 +1798,7 @@ static int audio_drain_fg(AudioState *a)
                     a->sc.paired = 1;                                /* T-480: this frame's reading is fresh */
                 } else
                     a->av_off_valid = 0;                             /* rc8: no pairing now — the DIAG lines say -- */
-                if (!a->afs)                         /* 2.4 T-643: off under AFS (its inputs are the writer's) */
-                    synchk_update(a, av_gettime_relative());         /* T-480 step 4: the post-event sync check */
+                synchk_update(a, av_gettime_relative());             /* T-480 step 4: the post-event sync check */
             }
             /* v0.9.2 — aresample WORK RATE (always-on, primary track only). The honest measure is the
              * RATE of change of the audio's realized output-vs-content span: d(outspan − content)/d(wall)
@@ -1812,12 +1831,12 @@ static int audio_drain_fg(AudioState *a)
              * Reports what the per-slot actuator is correcting (lag), how much it applied, the residual
              * (err), and acquire drop/pad. Multiview audio-follow only; absolute lip-sync is NOT self-
              * reported — it is measured externally by the wire oracle (drift-continuous.py). */
-            if (g_diag && !a->afs) {                 /* 2.4 T-643: the source span is the writer's (and not the sound's) */
+            if (g_diag) {
                 int64_t nowp = av_gettime_relative();
                 if (a->avsync_stat_last == 0) a->avsync_stat_last = nowp;
                 else if (nowp - a->avsync_stat_last >= g_stats_period_us) {
                     int mv = a->multiview && g_audio_follow;
-                    int64_t lag = a->house_skew ? *a->house_skew : 0;
+                    int64_t lag = a->afs ? a->afs_tag.door : a->house_skew ? *a->house_skew : 0;
                     /* avlag (1.0.1-pre13, was "lipsync=" — renamed so the lipsync= token appears ONLY
                      * on the -stats progress line, whose sign convention is OPPOSITE; the collision
                      * caused an oracle-analysis sign error 2026-07-16): the pipeline-introduced A/V
@@ -1826,31 +1845,38 @@ static int audio_drain_fg(AudioState *a)
                      * CONVENTION HERE: avlag > 0 = audio LATE (stats-line lipsync= is + = audio
                      * EARLY). (`offset` below is the independent vring-paired cross-check;
                      * avlag>0 ≈ offset<0.) */
-                    int64_t content_us = av_rescale_q(a->dbg_last_src - a->dbg_first_src, a->ist_tb, AV_TIME_BASE_Q);
-                    int64_t outspan_us = a->out_frames * (int64_t)a->frame_size * 1000000 / a->out_rate;
-                    int64_t lag_true   = a->house_lag_true ? *a->house_lag_true : lag;
-                    int64_t lserr      = (outspan_us - content_us) - lag_true;   /* async_pad − lag_true */
                     /* v0.6.19: the async_pad span estimate (lserr) does NOT include the PLL's content
                      * drop/pad retiming (af_applied_us), so on a CONVERGED PLL slot it kept reporting the
                      * bank the acquire already removed (avlag ≈ applied) — reading "off" while the
                      * faithful vring-paired offset was ~0. Headline the faithful measured offset when it
                      * has paired (− because offset<0 = audio late ≡ avlag>0 = audio late); fall back to
-                     * the span estimate only before the vring pairs (offset = --). */
-                    int64_t lshead     = a->av_off_valid ? -a->av_offset_us : lserr;
-                    char m[24];
+                     * the span estimate only before the vring pairs (offset = --). 2.4 T-643: under AFS the source
+                     * span is the writer's (and not the sound's on air) — no estimate, avlag=-- */
+                    char m[24], l[24];
+                    if (a->av_off_valid)
+                        snprintf(l, sizeof l, "%+"PRId64"ms", -a->av_offset_us / 1000);
+                    else if (a->afs)
+                        snprintf(l, sizeof l, "--");
+                    else {
+                        int64_t content_us = av_rescale_q(a->dbg_last_src - a->dbg_first_src, a->ist_tb, AV_TIME_BASE_Q);
+                        int64_t outspan_us = a->out_frames * (int64_t)a->frame_size * 1000000 / a->out_rate;
+                        int64_t lag_true   = a->house_lag_true ? *a->house_lag_true : lag;
+                        snprintf(l, sizeof l, "%+"PRId64"ms",              /* async_pad − lag_true */
+                                 ((outspan_us - content_us) - lag_true) / 1000);
+                    }
                     if (a->av_off_valid) snprintf(m, sizeof m, "%+"PRId64"ms", a->av_offset_us / 1000);
                     else                 snprintf(m, sizeof m, "--");
                     if (mv)              /* multiview: lip-sync + measured offset (the slot's sound is placed by its frame sync) */
                         av_log(NULL, AV_LOG_INFO,
-                            "[PTV-AVSYNC] a%d(in%d) avlag=%+"PRId64"ms | offset=%s (vlag=%+"PRId64"ms alag=%+"PRId64"ms) "
+                            "[PTV-AVSYNC] a%d(in%d) avlag=%s | offset=%s (vlag=%+"PRId64"ms alag=%+"PRId64"ms) "
                             "acomp=%"PRId64"  [offset<0 = audio late]\n",
-                            a->dbg_k, a->dbg_in, lshead / 1000, m, a->av_vlag_us / 1000, a->av_alag_us / 1000,
+                            a->dbg_k, a->dbg_in, l, m, a->av_vlag_us / 1000, a->av_alag_us / 1000,
                             a->acomp_cnt);
                     else                 /* single-input: lip-sync + measured offset + house-clock lock state */
                         av_log(NULL, AV_LOG_INFO,
-                            "[PTV-AVSYNC] a%d(in%d) avlag=%+"PRId64"ms | offset=%s (vlag=%+"PRId64"ms alag=%+"PRId64"ms) "
+                            "[PTV-AVSYNC] a%d(in%d) avlag=%s | offset=%s (vlag=%+"PRId64"ms alag=%+"PRId64"ms) "
                             "house_skew=%+"PRId64"ms  [avlag>0 / offset<0 = audio late]\n",
-                            a->dbg_k, a->dbg_in, lshead / 1000, m, a->av_vlag_us / 1000, a->av_alag_us / 1000, lag / 1000);
+                            a->dbg_k, a->dbg_in, l, m, a->av_vlag_us / 1000, a->av_alag_us / 1000, lag / 1000);
                     /* FAITHFUL resampler-slip sensor (the one signal offset=/sync_check-D can't see).
                      * If swr_delay grows unbounded → the hard-comp (min_hard_comp) is NOT firing (AVLOCK
                      * may be masking delta); if it stays bounded → the slip is being corrected. */
@@ -3518,8 +3544,12 @@ static void rl_eval(AudioState *a, int64_t now)
                "the sensor keeps the source's A/V\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, c_rep, c_oth);
     /* 2.2.1 T-480 step 5: an erase without a verdict may be a relabel the audio cannot vouch for (std sync_arelabel: a
      * steady tone, the reading -300 ms while the ruler is in sync) — the sync check must not step it (T-087) */
-    if (why || (c_rep >= g_rl_relabel_max && !(c_rep >= 0.8 && c_rep - c_oth >= 0.3)))
-        a->sc.rl_nov = 1;
+    if (why || (c_rep >= g_rl_relabel_max && !(c_rep >= 0.8 && c_rep - c_oth >= 0.3))) {
+        if (a->afs)                                     /* 2.4 T-643: the sync check is the reader's */
+            atomic_store_explicit(&a->afs_rl_nov, 1, memory_order_relaxed);
+        else
+            a->sc.rl_nov = 1;
+    }
     a->rl_pend = 0;
 }
 

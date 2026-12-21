@@ -11,9 +11,9 @@
  * place is dropped, missing sound is silence: the track never stops and never waits.
  *
  * Ownership: label edits (glue_off) and decoder events are the writer's and ride on each ring item; placement, the
- * graph, the encoders and the sensor are the reader's.
+ * graph, the encoders, the sensor and the post-event sync check (observe only) are the reader's.
  *
- * No corrector yet (slice 3).
+ * No corrector.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +59,8 @@ typedef struct AfsItem {
     int64_t  off_us;                /* the edit (glue_off when it was decoded) */
     int      gen;                   /* the writer's label-edit generation (the sensor re-seeds on a change) */
     int      afmt, reop;            /* the writer's format-switch / decoder-reopen counts (the phase term) */
+    int      rlp;                   /* the sync check: a relabel verdict pending, */
+    int64_t  dmg;                   /* ... the wall time of the track's last damage */
     int      off;                   /* samples already used or dropped */
     int      fixed;                 /* part of it is fed or dropped: it belongs to a run */
     int      back;                  /* the labels went back by more than 1 s with it: another timeline's first */
@@ -87,7 +89,7 @@ typedef struct AfsState {
     int64_t  in_lab;                /* label of the last frame queued (us) */
     int64_t  src_lab;               /* label of the next source sample to feed (us) */
     int64_t  fed;                   /* source samples fed into this run's resampler */
-    struct AfsMeta { int64_t in, lab, off; int gen, afmt, reop; } meta[AFS_META];   /* where each fed frame starts */
+    struct AfsMeta { int64_t in, lab, off, dmg; int gen, afmt, reop, rlp; } meta[AFS_META];   /* where each fed frame starts */
     int      meta_h, meta_n;
     int64_t  door_prev;             /* last control's door + phase (us): its movement is fed forward */
     int      door_set;
@@ -116,8 +118,8 @@ typedef struct AfsState {
     int      ev_on, ev_n;           /* fading into its point: samples of fade left */
     double   ev_g;                  /* ... the fade's gain now */
     int64_t  skip_samp, bsteps;     /* skipped with the picture (samples); lag steps taken */
-    int64_t  rec_p[AFS_REC], rec_c[AFS_REC], rec_o[AFS_REC], rec_d[AFS_REC];
-    int      rec_g[AFS_REC];
+    int64_t  rec_p[AFS_REC], rec_c[AFS_REC];
+    AfsTag   rec_t[AFS_REC];
     uint8_t  rec_ok[AFS_REC];
     int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc, end_samp;
     int64_t  sil_samp;
@@ -288,6 +290,10 @@ int afs_put(AudioState *a, const AVFrame *f)
     it.gen    = atomic_load_explicit(&a->afs_gen, memory_order_relaxed);
     it.afmt   = a->afmt_rebuilds;
     it.reop   = a->dec_reopens;
+    it.rlp    = a->rl_pend || a->rl_undo_us;
+    it.dmg    = a->dmg_wc;
+    if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
+        it.dmg = FFMAX(it.dmg, atomic_load_explicit(&g_adamage_wc[a->dbg_k], memory_order_relaxed));
     pthread_mutex_lock(&st->lock);
     st->ovf_samp += fifo_room(&st->ring, f->nb_samples, (int64_t)AFS_CAP_SEC * a->fg_in_rate);
     fifo_push(&st->ring, &it);
@@ -303,7 +309,7 @@ void afs_eof(AudioState *a)
     pthread_mutex_unlock(&st->lock);
 }
 
-int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us, int64_t *door_us, int *gen)
+int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, AfsTag *tag)
 {
     AfsState *st = a->afs_st;
     int64_t   fs = a->frame_size > 0 ? a->frame_size : 1024, t, p;
@@ -316,12 +322,7 @@ int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t
     if (st->rec_p[i] != p || !st->rec_ok[i])
         return 0;
     *content_us = st->rec_c[i] + av_rescale(out_samp - p, 1000000, a->fg_in_rate);
-    if (off_us)
-        *off_us = st->rec_o[i];
-    if (door_us)
-        *door_us = st->rec_d[i];
-    if (gen)
-        *gen = st->rec_g[i];
+    *tag = st->rec_t[i];
     return 1;
 }
 
@@ -475,6 +476,7 @@ static void meta_push(AudioState *a, AfsState *st, const AfsItem *it)
     }
     m = &st->meta[(st->meta_h + st->meta_n++) % AFS_META];
     m->in = st->fed; m->lab = it->lab_us + av_rescale(it->off, 1000000, a->fg_in_rate); m->off = it->off_us; m->gen = it->gen; m->afmt = it->afmt; m->reop = it->reop;
+    m->dmg = it->dmg; m->rlp = it->rlp;
 }
 
 /* does frame it continue the run (within half a frame of its label)? Else a hole or a step */
@@ -1105,9 +1107,7 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
     }
     st->rec_p[ri]  = P;
     st->rec_c[ri]  = m0.lab;
-    st->rec_o[ri]  = m0.off;
-    st->rec_d[ri]  = st->door_prev - vph;
-    st->rec_g[ri]  = m0.gen;
+    st->rec_t[ri]  = (AfsTag){ .off = m0.off, .door = st->door_prev - vph, .dmg = m0.dmg, .gen = m0.gen, .rlp = m0.rlp };
     st->rec_ok[ri] = measured;
     st->sil_samp   = covered ? 0 : st->sil_samp + fs;
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
@@ -1134,7 +1134,7 @@ void *afs_reader_thread(void *arg)
     int64_t     P = 0, h0 = AV_NOPTS_VALUE, w = 0, hu = 0, pt = 0, td = 0, horizon = INT64_MAX;
 
     av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) audio frame sync: one %d-sample frame per house tick, sound placed "
-           "at its label, holes silent (the door, the fills, the corrector and the post-event sync check are off)\n",
+           "at its label, holes silent (the door, the fills and the corrector are off, the post-event sync check only observes)\n",
            a->dbg_k, a->dbg_in, fs);
     a->afs_base_samp = 0;
     while (!anchor_read(&w, &hu, &pt, &td)) {        /* the house clock has not ticked yet */
