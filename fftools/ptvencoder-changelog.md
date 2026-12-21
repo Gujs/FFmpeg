@@ -5,6 +5,31 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre13 — 2.3.0-pre12 + sound kept in a hold keeps the D of its read (T-637) + no audio wire gap after a reopen with an unidentified audio (T-640 part 1)
+
+**T-637: sound kept in a hold keeps its D.** The ring (T-586) feeds the sound read during a hold when the source
+returns. The door looked D up by label at that moment, so a map change made in the hold (the video's resync) moved
+those frames too: +1.9 s, silence before them (a short stall, vt-t636o in the pre12 gate). Each kept frame now carries
+the D snapshot of its read; the format-switch replay carries it per frame and synthesized silence never inherits it.
+Key vt-t637: pre12 FAIL, pre13 PASS.
+
+**T-640 part 1: no dark audio PID after a reopen with an unidentified audio.** After a reopen whose audio the probe
+could not identify, the hold fill stopped with the fresh picture and the track's own silence fill was stamped from the
+last pre-loss label, behind the door, and trimmed whole: the audio PID went dark for 12-15 s (TV+M).
+- the hold fill closes only once a real frame has passed the door (also the video-only-hold close); a close decided
+  before the format converter is carried through it and taken once, by the real frame only
+- the track's silence fill hands over to an open hold fill (door-stamped, follows the picture on air)
+- the demux keeps sending sentinels to a track whose hold is open
+- the sync check does not read an open hold fill
+Keys vt-t640 a25 / af: pre12 FAIL, pre13 PASS. The TV+M desync itself (part 2) is left to T-643 (2.4.0); untested
+edges are T-642.
+
+**Not in pre13: T-511** (a small back step of the audio label carried instead of trimmed). Built for pre13, it failed
+the full gate: on an HLS segment join the source re-stamps sound and pictures together (-8 / -8 / +15 ms every 6 s);
+the pictures follow their labels, the carry kept the sound on its old place, lip sync up to 72 ms off
+(prod-t512/hlsjoin, hlsjoin_drop). Reverted (owner 2026-12-21); it returns with T-643 in 2.4.0. WildTV keeps the
+2.3.0-pre12 behaviour (an 8 ms trim at each join, lip sync correct; key vt-t511/wildtv KNOWN FAIL).
+
 ## 2.3.0-pre12 — 2.3.0-pre11 + the regulator paces a source whose PCR wanders against its pictures by the pictures' clock (T-630) + a big video step closes on the evidence rule (T-636)
 
 **T-630: three clocks, the odd one out is the faulty one.** Some sources' PCR keeps time against the arrivals (so T-441's
