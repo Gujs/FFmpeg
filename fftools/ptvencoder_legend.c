@@ -518,6 +518,8 @@ void ptv_print_log_legend(void)
         "  [PTV-ATRIM]    'input stepped back N ms — the overlap is dropped at the graph door (labels kept)': the\n"
         "                 sound's labels went back up to 5 s (after a change of D or a hold fill); what was already\n"
         "                 sent is not sent twice. Followed by 'N ms dropped in all'. Normal after an event\n"
+        "  [PTV-AFS]      2.4 audio frame sync (PTV_AFS=1, development): start line per track; 'sound came after\n"
+        "                 its place on air \xe2\x80\x94 dropped' = late sound (10 s count); 'end:' = totals at exit\n"
         "  [PTV-ADEC]     'decode error ... dropped, track continues' (first one, then a 10 s count) = damaged\n"
         "                 audio packets; 'impossible samples ... muted as damage' = a decoder output far over full\n"
         "                 scale replaced by silence. A few at a loss are normal, a steady stream is a bad source\n"

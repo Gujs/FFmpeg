@@ -1087,6 +1087,8 @@ static void synchk_update(AudioState *a, int64_t now)
             else if (s->rl_nov)
                 act = "not stepped: an erase of this event had no verdict (a relabel cannot be ruled out, T-087) — "
                       "left to the corrector";
+            else if (a->afs)                                   /* 2.4 T-643: the frame sync places the sound */
+                act = "observe only under the audio frame sync (PTV_AFS)";
             else {
                 ptv_sync_step(a, mid, now);                    /* T-488: on air at the door (sstep), retires R */
                 s->steps++;
@@ -1189,7 +1191,8 @@ static int audio_drain_fg(AudioState *a)
             }
             /* Content-anchored output PTS = source content − h0. This rides the source clock and is
              * discontinuity-absorbed by demux_unwrap (so it survives real splices). */
-            int64_t opts = av_rescale_q(filt->pts, sink_tb, (AVRational){1, a->out_rate}) - h0_samp;
+            int64_t opts = av_rescale_q(filt->pts, sink_tb, (AVRational){1, a->out_rate}) -
+                           (a->afs ? a->afs_base_samp : h0_samp);   /* 2.4 T-643: the reader's output position */
             if (opts < 0) { av_frame_unref(filt); continue; }   /* precedes video anchor */
             filt->pts = opts;
             /* AUDIO-FOLLOW (Option A, multiview only): apply the compositor's latched per-slot
@@ -1197,7 +1200,7 @@ static int audio_drain_fg(AudioState *a)
              * (gapless, monotonic), DROPPING content when the audio is behind the video (advance)
              * or PADDING silence when ahead (delay). Single-input / PTV_NO_AUDIO_FOLLOW keep the
              * content-stamped opts path untouched. */
-            if (a->multiview && a->tl_lag && a->tl_at) {
+            if (!a->afs && a->multiview && a->tl_lag && a->tl_at) {
                 /* 2.1 T-409 (design §5.4a): the slot is a frame synchronizer — its picture shows source time S at
                  * S - h0 + L (mv_tl_pick). The sound goes to the same place, by construction: no measurement, no
                  * PLL. Emitted gapless; the error to that place (the labels + L; the corrector's walk is in the
@@ -1382,7 +1385,7 @@ static int audio_drain_fg(AudioState *a)
              * already-audible rebuild). Non-follow path only — the mv follow path's af_last_out
              * clamp already forbids backward emission. Dropped frames do not reach the sensor
              * or the (c) settle counter (they were never emitted). */
-            if (a->reanch_mono && !(a->multiview && g_audio_follow)) {
+            if (a->reanch_mono && !a->afs && !(a->multiview && g_audio_follow)) {
                 if (a->out_pts_set && filt->pts <= a->out_last_pts) {
                     a->reanch_mono_dropped++;
                     av_frame_unref(filt);
@@ -1426,7 +1429,7 @@ static int audio_drain_fg(AudioState *a)
              * label gaps never appear in any term — label-referenced mapping is edit-neutral
              * for them by construction (trap 2).
              * ==================================================================================== */
-            if (g_rsync_sense && a->use_fg &&
+            if (g_rsync_sense && a->use_fg && !a->afs &&      /* 2.4 T-643: no door terms, corrector off */
                 a->dbg_k < PTV_MAX_AUDIO && a->out_rate > 0) {
                 int64_t out_us = av_rescale(filt->pts + a->af_line, 1000000, a->out_rate);   /* T-515: + the delay line */
                 int64_t hs     = (!(a->multiview && g_audio_follow) && a->house_skew)
@@ -1728,12 +1731,15 @@ static int audio_drain_fg(AudioState *a)
                 /* pre14 (§5 bus rule 2): corr_us joins the actuator-term subtraction in every
                  * measurement loop that reads sink labels (glue_off stays un-subtracted, as
                  * today: glue is the label-truth judgment, not an actuator). */
-                if (!(a->multiview && g_audio_follow) && a->house_skew)
+                int got = 1;
+                if (a->afs)                          /* 2.4 T-643: the reader knows the label it put there */
+                    got = afs_content_at(a, filt->pts, &content);
+                else if (!(a->multiview && g_audio_follow) && a->house_skew)
                     content -= door_hs(a) + a->corr.corr_us + a->sstep_us +      /* T-488: an actuator, as corr */
                                a->vph_us;            /* 2.2.2 T-499: and the picture-phase term */
                 else if (a->multiview && g_audio_follow)
                     content -= a->corr.corr_us;
-                if (!(a->multiview && a->mvf_hi_us > a->mvf_lo_us &&             /* T-093: fill phase frames carry no */
+                if (got && !(a->multiview && a->mvf_hi_us > a->mvf_lo_us &&             /* T-093: fill phase frames carry no */
                       src_abs_us >= a->mvf_lo_us && src_abs_us < a->mvf_hi_us) &&  /* content to pair */
                     vring_lookup(a->vring, content, out_a_us, &out_v, &msrc) == 0) {
                     int64_t plag   = out_v    - (msrc    - h0_us);   /* video realized output − content (at msrc) */
@@ -2004,7 +2010,7 @@ static void ptv_rebuild_reanchor(AudioState *a, const AVFrame *frame)
 {
     int64_t h0, content_us, house_us, old_glue, old_corr;
     int pi;
-    if (!g_rebuild_reanchor || !a->pts_set)
+    if (!g_rebuild_reanchor || !a->pts_set || a->afs)
         return;
     pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
     if (h0 == AV_NOPTS_VALUE || frame->best_effort_timestamp == AV_NOPTS_VALUE)
@@ -2782,6 +2788,8 @@ static int audio_feed(AudioState *a, AVFrame *frame)
     }
 
 graph_in:
+    if (a->afs)                                    /* 2.4 T-643: the reader places it (no door) */
+        return afs_put(a, frame);
     if (a->use_fg) {
         /* -af: feed the graph; aresample async + loudness emit fixed-size frames
          * whose PTS already carries async's A/V correction — drain them straight
@@ -3681,6 +3689,12 @@ static int audio_push(AudioState *a, AVFrame *frame)
         }
     }
 
+    if (a->afs) {                                  /* 2.4 T-643: no anchor, no park — the ring takes every stamped frame */
+        if (ts == AV_NOPTS_VALUE)
+            return 0;
+        a->dbg_last_src = ts;
+        return audio_feed(a, frame);
+    }
     /* Audio anchors to the FIRST VIDEO frame (h0, set by the video decode thread) so
      * A/V share one origin. While h0 is unset (the slot's video is still acquiring its
      * first frame) the audio is BUFFERED, not dropped: dropping it made that slot's
@@ -3922,7 +3936,7 @@ static void achop_tick(AudioState *a)
 {
     int64_t now, errs, sheds, shed_now;
     int chop;
-    if (!g_achop)
+    if (!g_achop || a->afs)                    /* 2.4 T-643: the writer never touches the graph */
         return;
     now = av_gettime_relative();
     shed_now = a->shed_cnt ? atomic_load_explicit(a->shed_cnt, memory_order_relaxed)
@@ -4166,6 +4180,11 @@ void *audio_thread(void *arg)
         } else
             ret = av_thread_message_queue_recv(a->audio_q, &pkt, 0);
         if (ret < 0) break;
+        if (a->afs && pkt &&                     /* 2.4 T-643: the reader fills every hole with silence itself */
+            (pkt->flags & (PTV_PKT_FLAG_NBS_FILL | PTV_PKT_FLAG_HOLD_FILL | PTV_PKT_FLAG_SLOT_FILL))) {
+            av_packet_free(&pkt);
+            continue;
+        }
         if (pkt && (pkt->flags & (PTV_PKT_FLAG_NBS_FILL | PTV_PKT_FLAG_HOLD_FILL)) && a->apark_n > 0) {
             av_packet_free(&pkt);                /* T-411: sound waits for the picture — no hole to fill */
             continue;
@@ -4277,6 +4296,8 @@ void *audio_thread(void *arg)
     /* flush decoder -> resampler/filtergraph -> encoder */
     avcodec_send_packet(a->dec, NULL);
     while (avcodec_receive_frame(a->dec, frame) >= 0) { audio_push(a, frame); av_frame_unref(frame); }
+    if (a->afs)
+        goto done;                                         /* 2.4 T-643: the reader flushes the graph and the encoders */
     apark_release(a, 1);                                   /* T-411: the parked sound goes out */
     if (a->use_fg) {
         if (av_buffersrc_add_frame(a->afsrc, NULL) >= 0)   /* signal EOF to the graph */
@@ -4306,9 +4327,43 @@ done:
     hring_clear(a);
     afmt_q_reset(a);
     av_thread_message_queue_set_err_send(a->audio_q, AVERROR_EOF);   /* unblock demux (a SENDER) */
+    if (a->afs) {                                    /* 2.4 T-643: the reader sends the muxers' EOF */
+        afs_eof(a);
+        return NULL;
+    }
     { int i; for (i = 0; i < a->n_out; i++) {        /* EOF marker to each muxer */
         AVPacket *eof = NULL; av_thread_message_queue_send(a->mux_q[i], &eof, 0); } }
     return NULL;
+}
+
+/* 2.4 T-643 slice 1: the reader's entry points into this file's statics */
+int audio_drain_fg_afs(AudioState *a)
+{
+    return audio_drain_fg(a);
+}
+
+int audio_encode_push_afs(AudioState *a, AVFrame *frame)
+{
+    return audio_encode_push(a, frame);
+}
+
+/* where the sound of label lab_us goes, relative to lab - h0: a mosaic slot's realized picture lag L (the lag after a
+ * pending boundary for content past it), single input D of its own label + the shown picture's phase */
+int64_t afs_door_us(AudioState *a, const AVFrame *f, int64_t lab_us)
+{
+    int64_t d = 0;
+    if (a->multiview && a->tl_lag && a->tl_at) {
+        int64_t at = atomic_load_explicit(a->tl_at, memory_order_acquire);
+        int     bnd = at != INT64_MAX && at != INT64_MIN;
+        return bnd && lab_us >= at ? atomic_load_explicit(a->tl_nlag, memory_order_relaxed)
+                                   : atomic_load_explicit(a->tl_lag, memory_order_relaxed);
+    }
+    if (a->house_skew && !(a->multiview && g_audio_follow)) {
+        d = pm_on(a) ? ptv_pmap_us(lab_us) : *a->house_skew;
+        if (g_vphase && !a->multiview)
+            d += vph_door(a, f);
+    }
+    return d;
 }
 
 /* Build the audio filtergraph: abuffer -> [user -af chain] -> aformat -> abuffersink.

@@ -1433,6 +1433,11 @@ typedef struct AudioState {
     AVFrame         *apark[PTV_APARK];            /* ... the parked frames (FIFO ring), oldest at apark_h */
     int              apark_h, apark_n;
     int64_t          apark_drop_us, apark_log_wc;   /* 2.1 T-411 pre6: sound dropped from the full line; last log */
+    /* 2.4 T-643 slice 1 (PTV_AFS=1): audio frame sync. The audio thread decodes into a ring; a reader thread places one
+     * frame per house tick and feeds the graph and encoders (ptvencoder_afs.c). 0 = the classic path */
+    int              afs;
+    struct AfsState *afs_st;
+    int64_t          afs_base_samp;               /* the reader's graph stamps = this + the output sample position */
 } AudioState;
 
 /* ---- demux + mux ---- */
@@ -2305,6 +2310,18 @@ void *output_thread(void *arg);
 void *cc_thread(void *arg);   /* -cc_extract emitter: lives here for content_index() */
 /* ptvencoder_audio.c */
 void *audio_thread(void *arg);
+/* 2.4 T-643 slice 1: audio frame sync (ptvencoder_afs.c) */
+extern int g_afs;                                   /* PTV_AFS=1 */
+int     afs_init(AudioState *a);                    /* a->afs = 1 on success */
+void    afs_free(AudioState *a);
+int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
+void    afs_eof(AudioState *a);                     /* writer: no more frames */
+void   *afs_reader_thread(void *arg);
+int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us);   /* reader: the label shown there */
+void    afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur);
+int64_t afs_door_us(AudioState *a, const AVFrame *f, int64_t lab_us);   /* where a label goes: D (+ phase) or L */
+int     audio_drain_fg_afs(AudioState *a);          /* the reader's graph drain (the classic drain, AFS branches) */
+int     audio_encode_push_afs(AudioState *a, AVFrame *frame);
 void ptv_adec_opts(AVCodecContext *dec);   /* 1.0.1-pre19 #38: opt-in tolerant AAC decode (by name, missing-option tolerant) */
 int  ptv_find_stream_info(AVFormatContext *ic);   /* 1.0.1-pre19.1: find_stream_info with the #38 tolerance on the AUDIO probe decoders */
 void ptv_graph_in_params(AudioState *a);

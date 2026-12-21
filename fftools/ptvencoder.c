@@ -5611,9 +5611,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     Sel              sel[PTV_MAX_RUNG];
     CompositorCtx    comp;
     HouseRateState   house_rate;               /* 0.9.18 R4: one per house clock, shared by the rung set (via VideoCtx.hr) */
-    pthread_t        th_compositor, th_audio[PTV_MAX_AUDIO];
+    pthread_t        th_compositor, th_audio[PTV_MAX_AUDIO], th_afs[PTV_MAX_AUDIO];
     int              started_compositor = 0;
     int              started_audio[PTV_MAX_AUDIO] = {0};
+    int              started_afs[PTV_MAX_AUDIO] = {0};   /* 2.4 T-643: the audio frame sync readers */
     int eowner[PTV_MAX_RUNG];                  /* audio encoder sharing: owning rung per rung */
     int ret = 0, live, net_input, have_audio = 0, hw_cuda = 0;
     int aborted = 0, r, si, k, kk, n_copy_inputs = 0;
@@ -6664,6 +6665,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     net_input = is_net_url(inputs[0].url);
     live = mode < 0 ? net_input : mode;
+    g_afs = live && getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1;   /* 2.4 T-643 slice 1 (off by default) */
     g_src_watch = live && n_input == 1 && !multiview && !getenv("PTV_NO_HOLD");   /* 2.0.0-pre3 */
     g_src_hold_act = g_src_watch && !getenv("PTV_HOLD_OBSERVE");                 /* 2.0.0-pre4 */
     g_hold_render  = !getenv("PTV_NO_HOLD_RENDER");                             /* 2.0.0-pre9 */
@@ -7022,7 +7024,17 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         inputs[k].started_decode = 1;
     }
     for (k = 0; k < n_audio; k++) {
+        if (g_afs && as[k].use_fg && as[k].afg && as[k].afsrc && as[k].fg_in_rate == as[k].out_rate &&
+            afs_init(&as[k]) >= 0) {
+            if (pthread_create(&th_afs[k], NULL, afs_reader_thread, &as[k])) {
+                as[k].afs = 0;                      /* no reader: the classic path */
+                afs_free(&as[k]);
+            } else
+                started_afs[k] = 1;
+        }
         if (!pthread_create(&th_audio[k], NULL, audio_thread, &as[k])) started_audio[k] = 1;
+        else if (started_afs[k])                    /* the reader sends this track's mux EOF */
+            afs_eof(&as[k]);
         else {                                      /* this track produces nothing: send its mux EOF */
             av_log(NULL, AV_LOG_WARNING, "audio thread %d create failed\n", k);
             for (r = 0; r < n_rung; r++) { AVPacket *eof = NULL; av_thread_message_queue_send(rung[r].mux_q, &eof, 0); }
@@ -7072,6 +7084,7 @@ shutdown:
     if (started_compositor) pthread_join(th_compositor, NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_output) pthread_join(rung[r].th_output, NULL);
     for (k = 0; k < n_audio; k++) if (started_audio[k]) pthread_join(th_audio[k], NULL);
+    for (k = 0; k < n_audio; k++) if (started_afs[k]) pthread_join(th_afs[k], NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_wd) pthread_join(rung[r].th_wd, NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_mux) {
         if (!ret && rung[r].ma.err < 0) ret = rung[r].ma.err;
@@ -7128,6 +7141,7 @@ end:
         if (as[k].fifo) av_audio_fifo_free(as[k].fifo);
         if (as[k].af_fifo) av_audio_fifo_free(as[k].af_fifo);   /* 2.1 T-420 */
         avfilter_graph_free(&as[k].afg);
+        afs_free(&as[k]);
         for (r = 0; r < n_rung; r++)             /* shared encoders are aliased: free once */
             if (as[k].enc_owner[r] == r) avcodec_free_context(&as[k].enc[r]);
         avcodec_free_context(&as[k].dec);

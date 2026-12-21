@@ -727,7 +727,7 @@ void *compositor_thread(void *arg)
 
     for (;;) {
         int all_eof = 1, any_fresh = 0;
-        int64_t now_us;
+        int64_t now_us, afs_wall;
         PTV_HB_OUT(PTV_HB_OUT_LOOP);   /* 1.0.1-pre21 heartbeat: on mv the compositor IS the
                                         * house clock / stats owner — it stamps the OUT beat
                                         * (single-input: the master output thread stamps it) */
@@ -737,6 +737,7 @@ void *compositor_thread(void *arg)
             int64_t target = wall0 + mv_tick_us(c, tick);
             int64_t now = av_gettime_relative();
             if (now < target) av_usleep((unsigned)(target - now));
+            afs_wall = target;
         }
         now_us = av_gettime_relative();
         /* 2.0.2 T-386: a slot not live at the start has an audio track from the first tick: its audio thread encodes
@@ -1111,6 +1112,10 @@ void *compositor_thread(void *arg)
              * sync_check restarts). On failure the frame is untouched; free releases the ref. */
             { int fr = av_buffersrc_add_frame(c->fsrc[k], st); (void)fr; }
             av_frame_free(&st);
+        }
+        if (g_afs) {                                 /* 2.4 T-643: every slot picked for this tick — the audio readers' clock */
+            int64_t td = mv_tick_us(c, tick + 1) - mv_tick_us(c, tick);
+            afs_anchor_publish(afs_wall, mv_tick_us(c, tick), td, td);
         }
 
         for (r = 0; r < R; r++) {                    /* pull each rung's composited frame */

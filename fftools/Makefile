@@ -41,6 +41,7 @@ OBJS-ffmpeg +=                  \
 
 OBJS-ptvencoder +=                    \
     fftools/ptvencoder_audio.o        \
+    fftools/ptvencoder_afs.o          \
     fftools/ptvencoder_clock.o        \
     fftools/ptvencoder_demux.o        \
     fftools/ptvencoder_gate.o         \
