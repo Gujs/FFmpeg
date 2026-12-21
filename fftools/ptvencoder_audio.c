@@ -4206,6 +4206,10 @@ void *audio_thread(void *arg)
         } else
             ret = av_thread_message_queue_recv(a->audio_q, &pkt, 0);
         if (ret < 0) break;
+        if (a->afs && atomic_load_explicit(&a->afs_failed, memory_order_relaxed)) {
+            av_packet_free(&pkt);                /* 2.4 T-643: the reader failed — the track ends (demux unblocked) */
+            break;
+        }
         if (a->afs && pkt &&                     /* 2.4 T-643: the reader fills every hole with silence itself */
             (pkt->flags & (PTV_PKT_FLAG_NBS_FILL | PTV_PKT_FLAG_HOLD_FILL | PTV_PKT_FLAG_SLOT_FILL))) {
             av_packet_free(&pkt);

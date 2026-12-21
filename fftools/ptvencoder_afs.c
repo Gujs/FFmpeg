@@ -431,14 +431,14 @@ void *afs_reader_thread(void *arg)
             break;                                   /* (a slot that never bound: nothing to place) */
         out = av_frame_alloc();
         if (!out)
-            break;
+            goto fail;
         out->format      = a->fg_in_fmt;
         out->sample_rate = rate;
         out->nb_samples  = fs;
         av_channel_layout_copy(&out->ch_layout, &a->fg_in_chl);
         if (av_frame_get_buffer(out, 0) < 0) {
             av_frame_free(&out);
-            break;
+            goto fail;
         }
         av_samples_set_silence(out->extended_data, 0, fs, out->ch_layout.nb_channels, out->format);
         if (h0 != AV_NOPTS_VALUE) {                  /* a slot that has not bound yet: silence */
@@ -448,11 +448,16 @@ void *afs_reader_thread(void *arg)
         out->pts = av_rescale_q(a->afs_base_samp + P, (AVRational){ 1, rate }, stb);
         if (av_buffersrc_add_frame(a->afsrc, out) < 0 || audio_drain_fg_afs(a) < 0) {
             av_frame_free(&out);
-            break;
+            goto fail;
         }
         av_frame_free(&out);
         P += fs;
     }
+    goto finish;
+fail:                                                /* the writer ends the track too: demux is unblocked, no silent run */
+    av_log(NULL, AV_LOG_ERROR, "[PTV-AFS] a%d(in%d) the audio frame sync failed at %.1f s — this audio track ends\n",
+           a->dbg_k, a->dbg_in, P / (double)rate);
+    atomic_store_explicit(&a->afs_failed, 1, memory_order_relaxed);
 finish:
     for (;;) {                                       /* what is left is never placed; free the writer's frames to its end */
         drop_queue(st);

@@ -7033,9 +7033,11 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 started_afs[k] = 1;
         }
         if (!pthread_create(&th_audio[k], NULL, audio_thread, &as[k])) started_audio[k] = 1;
-        else if (started_afs[k])                    /* the reader sends this track's mux EOF */
+        else if (started_afs[k]) {                  /* the reader sends this track's mux EOF */
+            av_thread_message_queue_set_err_send(as[k].audio_q, AVERROR_EOF);   /* no consumer: unblock demux */
             afs_eof(&as[k]);
-        else {                                      /* this track produces nothing: send its mux EOF */
+        } else {
+            av_thread_message_queue_set_err_send(as[k].audio_q, AVERROR_EOF);                                      /* this track produces nothing: send its mux EOF */
             av_log(NULL, AV_LOG_WARNING, "audio thread %d create failed\n", k);
             for (r = 0; r < n_rung; r++) { AVPacket *eof = NULL; av_thread_message_queue_send(rung[r].mux_q, &eof, 0); }
         }

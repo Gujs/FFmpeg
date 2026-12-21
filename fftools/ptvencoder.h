@@ -1441,6 +1441,7 @@ typedef struct AudioState {
     _Atomic int      afs_gen;                     /* writer: label edits (relabel undo) so far, carried per ring item */
     int              afs_seen_gen;                /* reader: the generation its sensor is seeded on */
     _Atomic int64_t  afs_rl_pend;                 /* writer -> reader: relabel verdicts the sensor follows (us) */
+    _Atomic int      afs_failed;                  /* reader -> writer: the reader failed, the track ends */
     int              afs_afmt, afs_reop;          /* reader: the format-switch / decoder-reopen counts of the frame placed */
 } AudioState;
 
