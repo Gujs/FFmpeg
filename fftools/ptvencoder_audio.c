@@ -2368,7 +2368,11 @@ static int audio_feed(AudioState *a, AVFrame *frame)
     uint8_t **out = NULL;
     int out_max, got, ret = 0;
     int64_t jr_us = AV_NOPTS_VALUE, jr_dur = 0;    /* T-511 */
-    int hold_end = a->cv_feeding ? a->cv_hold_end : 0;   /* T-640 (a converted frame: its source frame's decision) */
+    int hold_end = 0;                              /* T-640 */
+    if (a->cv_feeding && !a->hold_feeding && !a->nbs_feeding) {
+        hold_end = a->cv_hold_end;                 /* a converted real frame: its source frame's decision, taken once */
+        a->cv_hold_end = 0;                        /* (a fill fed inside this pass must not inherit it) */
+    }
     int jr_cvt = 0;
     a->gs_ok = 0;                                  /* T-478: no snapshot for this frame yet */
     if (a->cv_feeding)
