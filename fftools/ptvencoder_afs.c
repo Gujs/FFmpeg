@@ -8,6 +8,9 @@
  * slot; within half a frame of the previous frame's end it joins it. Sound that arrives after its place is dropped,
  * missing sound is silence: the track never stops and never waits.
  *
+ * Ownership: label edits (glue_off) and decoder events are the writer's and ride on each ring item; placement, the
+ * graph, the encoders and the sensor are the reader's.
+ *
  * Slice 1 has no phase loop (rate follow) and no corrector: snap-or-step only.
  */
 #include <stdio.h>
@@ -37,14 +40,18 @@ int g_afs;
 #define AFS_CAP_SEC   60            /* sound held at most (a 60 s lead, T-583) */
 #define AFS_REC       512           /* output frames whose content label is kept for the sync sensor */
 #define AFS_FILL_MIN  100000        /* afill= shows a silence run from this long (us) */
+#define AFS_TAIL_US   500000        /* at the end: sound placed up to this far past the last picture */
 
 typedef struct AfsItem {
     AVFrame *f;
     int64_t  lab_us;                /* the frame's label (us) */
-    int64_t  off_us;                /* the label edit in force when it was decoded (glue_off) */
-    int64_t  pos;                   /* its first sample's output position (samples), once placed */
+    int64_t  off_us;                /* the writer's label edit when it was decoded (glue_off) */
+    int      gen;                   /* the writer's label-edit generation (the sensor re-seeds on a change) */
+    int      afmt, reop;            /* the writer's format-switch / decoder-reopen counts (the phase term) */
+    int64_t  pos;                   /* its first sample's output position (samples) */
+    int64_t  door;                  /* the door it was placed with (D or L, us, without the phase) */
     int      off;                   /* samples already used or dropped */
-    int      placed;
+    int      fixed;                 /* pos is final: part of it is on air or dropped */
 } AfsItem;
 
 typedef struct AfsFifo {
@@ -57,21 +64,23 @@ typedef struct AfsState {
     pthread_mutex_t lock;
     AfsFifo  ring;                  /* writer -> reader */
     int      eof;
-    int64_t  ovf_samp;              /* dropped at the writer: the reader did not take them (lock held) */
+    int64_t  ovf_samp;              /* dropped at the writer: the reader did not take them */
     int64_t  bad_n;                 /* frames not in the graph's format (never expected) */
     /* the reader's own */
     AfsFifo  q;
     int64_t  cont;                  /* the last placed frame's end (samples) */
     int      cont_set;
-    int64_t  rec_p[AFS_REC], rec_c[AFS_REC], rec_o[AFS_REC];
+    int64_t  rec_p[AFS_REC], rec_c[AFS_REC], rec_o[AFS_REC], rec_d[AFS_REC];
+    int      rec_g[AFS_REC];
     uint8_t  rec_ok[AFS_REC];
-    int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc;
+    int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc, end_samp;
     int64_t  sil_samp;
 } AfsState;
 
-/* the house anchor: the last tick's wall time and output position (seqlock, one writer) */
+/* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
 static _Atomic uint32_t anc_seq;
 static _Atomic int64_t  anc_wall, anc_house, anc_pt, anc_td;
+static _Atomic int      anc_end;
 
 void afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur)
 {
@@ -85,23 +94,31 @@ void afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_
     atomic_store_explicit(&anc_seq, s + 2, memory_order_release);
 }
 
+void afs_anchor_end(void)
+{
+    atomic_store_explicit(&anc_end, 1, memory_order_release);
+}
+
 static int anchor_read(int64_t *wall, int64_t *house, int64_t *pt, int64_t *td)
 {
-    uint32_t s1, s2;
-    do {
-        s1 = atomic_load_explicit(&anc_seq, memory_order_acquire);
+    for (;;) {
+        uint32_t s1 = atomic_load_explicit(&anc_seq, memory_order_acquire), s2;
+        int64_t  w, h, p, t;
         if (!s1)
             return 0;
         if (s1 & 1)
             continue;
-        *wall  = atomic_load_explicit(&anc_wall,  memory_order_relaxed);
-        *house = atomic_load_explicit(&anc_house, memory_order_relaxed);
-        *pt    = atomic_load_explicit(&anc_pt,    memory_order_relaxed);
-        *td    = atomic_load_explicit(&anc_td,    memory_order_relaxed);
+        w = atomic_load_explicit(&anc_wall,  memory_order_relaxed);
+        h = atomic_load_explicit(&anc_house, memory_order_relaxed);
+        p = atomic_load_explicit(&anc_pt,    memory_order_relaxed);
+        t = atomic_load_explicit(&anc_td,    memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         s2 = atomic_load_explicit(&anc_seq, memory_order_relaxed);
-    } while (s1 != s2 || (s1 & 1));
-    return *td > 0 && *pt > 0;
+        if (s1 != s2)
+            continue;
+        *wall = w; *house = h; *pt = p; *td = t;
+        return t > 0 && p > 0;
+    }
 }
 
 static AfsItem *fifo_front(AfsFifo *q)
@@ -124,6 +141,18 @@ static void fifo_push(AfsFifo *q, const AfsItem *it)
     q->it[(q->head + q->n) % AFS_CAP_ITEMS] = *it;
     q->n++;
     q->samp += it->f->nb_samples - it->off;
+}
+
+/* make room for one item of add samples: drop the oldest while the result would be over a cap; returns what dropped */
+static int64_t fifo_room(AfsFifo *q, int64_t add, int64_t cap)
+{
+    int64_t dropped = 0;
+    while (q->n && (q->n >= AFS_CAP_ITEMS || q->samp + add > cap)) {
+        AfsItem *o = fifo_front(q);
+        dropped += o->f->nb_samples - o->off;
+        fifo_pop(q, 1);
+    }
+    return dropped;
 }
 
 static void fifo_clear(AfsFifo *q)
@@ -166,8 +195,6 @@ int afs_put(AudioState *a, const AVFrame *f)
 {
     AfsState *st = a->afs_st;
     int64_t   ts = f->pts != AV_NOPTS_VALUE ? f->pts : f->best_effort_timestamp;
-    int64_t   cap = (int64_t)AFS_CAP_SEC * a->fg_in_rate;
-    AVFrame  *drop = NULL;
     AfsItem   it = { 0 };
     if (ts == AV_NOPTS_VALUE || f->nb_samples <= 0)
         return 0;
@@ -182,16 +209,13 @@ int afs_put(AudioState *a, const AVFrame *f)
         return AVERROR(ENOMEM);
     it.lab_us = av_rescale_q(ts, a->ist_tb, AV_TIME_BASE_Q);
     it.off_us = g_aglue_ms > 0 ? a->glue_off_us : 0;
+    it.gen    = atomic_load_explicit(&a->afs_gen, memory_order_relaxed);
+    it.afmt   = a->afmt_rebuilds;
+    it.reop   = a->dec_reopens;
     pthread_mutex_lock(&st->lock);
-    if (st->ring.n >= AFS_CAP_ITEMS || st->ring.samp > cap) {   /* the reader is not taking: drop the oldest */
-        AfsItem *o = fifo_front(&st->ring);
-        st->ovf_samp += o->f->nb_samples - o->off;
-        drop = o->f;
-        fifo_pop(&st->ring, 0);
-    }
+    st->ovf_samp += fifo_room(&st->ring, f->nb_samples, (int64_t)AFS_CAP_SEC * a->fg_in_rate);
     fifo_push(&st->ring, &it);
     pthread_mutex_unlock(&st->lock);
-    av_frame_free(&drop);
     return 0;
 }
 
@@ -203,12 +227,12 @@ void afs_eof(AudioState *a)
     pthread_mutex_unlock(&st->lock);
 }
 
-int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us)
+int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us, int64_t *door_us, int *gen)
 {
     AfsState *st = a->afs_st;
-    int64_t   fs = a->frame_size, t, p;
+    int64_t   fs = a->frame_size > 0 ? a->frame_size : 1024, t, p;
     int       i;
-    if (fs <= 0 || out_samp < 0)
+    if (out_samp < 0)
         return 0;
     t = out_samp / fs;
     p = t * fs;
@@ -218,6 +242,10 @@ int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t
     *content_us = st->rec_c[i] + av_rescale(out_samp - p, 1000000, a->fg_in_rate);
     if (off_us)
         *off_us = st->rec_o[i];
+    if (door_us)
+        *door_us = st->rec_d[i];
+    if (gen)
+        *gen = st->rec_g[i];
     return 1;
 }
 
@@ -230,11 +258,7 @@ static int take_ring(AudioState *a, AfsState *st)
     while (st->ring.n) {
         AfsItem it = *fifo_front(&st->ring);
         fifo_pop(&st->ring, 0);
-        if (st->q.n >= AFS_CAP_ITEMS || st->q.samp > cap) {
-            AfsItem *o = fifo_front(&st->q);
-            st->qovf_samp += o->f->nb_samples - o->off;
-            fifo_pop(&st->q, 1);
-        }
+        st->qovf_samp += fifo_room(&st->q, it.f->nb_samples - it.off, cap);
         fifo_push(&st->q, &it);
     }
     eof = st->eof;
@@ -260,23 +284,31 @@ static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
     }
 }
 
-/* fill out (silence, fs samples) with the sound placed in [P, P + fs) */
+/* fill out (silence, fs samples) with the sound placed in [P, P + fs). A frame keeps following the door (D, L, the
+ * phase) until part of it is on air or dropped; the phase is read once per tick */
 static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int64_t h0)
 {
     int     fs = out->nb_samples, ch = out->ch_layout.nb_channels, rate = a->fg_in_rate;
-    int64_t wpos = P, covered = 0, c0 = 0, o0 = 0, ti = P / fs;
-    int     have_c = 0, ri = (int)(ti % AFS_REC);
+    int64_t wpos = P, covered = 0, c0 = 0, o0 = 0, d0 = 0, vph = 0;
+    int     have_c = 0, contig = 1, g0 = 0, ri = (int)((P / fs) % AFS_REC), vph_set = 0;
     AfsItem *it;
     while ((it = fifo_front(&st->q))) {
         int     nb = it->f->nb_samples, n;
-        int64_t s0;
-        if (!it->placed) {
-            int64_t t = it->lab_us + it->off_us - h0 + afs_door_us(a, it->f, it->lab_us);
-            int64_t pos = av_rescale(t, rate, 1000000);
+        int64_t s0, c;
+        if (!it->fixed) {
+            int64_t t, pos;
+            if (!vph_set) {
+                a->afs_afmt = it->afmt;
+                a->afs_reop = it->reop;
+                vph = afs_vph_us(a, out);
+                vph_set = 1;
+            }
+            it->door = afs_door_us(a, it->lab_us);
+            t   = it->lab_us + it->off_us - h0 + it->door + vph;
+            pos = av_rescale(t, rate, 1000000);
             if (st->cont_set && llabs(pos - st->cont) < fs / 2)
                 pos = st->cont;                      /* joins the previous frame: no click, no gap */
-            it->pos    = pos;
-            it->placed = 1;
+            it->pos = pos;
         }
         if (it->pos + nb <= wpos) {                  /* wholly before what is still open: too late */
             note_late(a, st, nb - it->off, it->pos + nb <= 0);
@@ -287,7 +319,8 @@ static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int
         if (s0 < wpos) {                             /* its head is late: cut */
             int k = (int)(wpos - s0);
             note_late(a, st, k, wpos <= 0);         /* before the first tick: pre-anchor, not late */
-            it->off += k;
+            it->off   += k;
+            it->fixed  = 1;
             st->q.samp -= k;
             s0 = wpos;
         }
@@ -295,13 +328,21 @@ static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int
             break;
         n = (int)FFMIN(nb - it->off, P + fs - s0);
         av_samples_copy(out->extended_data, it->f->extended_data, (int)(s0 - P), it->off, n, ch, out->format);
+        c = it->lab_us + it->off_us + av_rescale(it->off, 1000000, rate);   /* the content at s0 */
         if (!have_c) {
-            c0 = it->lab_us + it->off_us + av_rescale(it->off, 1000000, rate) - av_rescale(s0 - P, 1000000, rate);
+            contig = s0 == P;
+            c0 = c - av_rescale(s0 - P, 1000000, rate);
             o0 = it->off_us;
+            d0 = it->door;
+            g0 = it->gen;
             have_c = 1;
+        } else if (s0 != wpos || llabs(c - (c0 + av_rescale(s0 - P, 1000000, rate))) > 1000 ||
+                   it->off_us != o0 || it->door != d0 || it->gen != g0) {
+            contig = 0;                              /* a hole or a label step inside the tick: no reading */
         }
         covered     += n;
         it->off     += n;
+        it->fixed    = 1;
         st->q.samp  -= n;
         wpos         = s0 + n;
         st->cont     = it->pos + nb;
@@ -320,11 +361,21 @@ static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int
     st->rec_p[ri]  = P;
     st->rec_c[ri]  = c0;
     st->rec_o[ri]  = o0;
-    st->rec_ok[ri] = have_c && covered * 2 >= fs;
+    st->rec_d[ri]  = d0;
+    st->rec_g[ri]  = g0;
+    st->rec_ok[ri] = have_c && contig && covered == fs;   /* one contiguous run over the whole frame only */
     st->sil_samp   = covered ? 0 : st->sil_samp + fs;
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
         int64_t sil = av_rescale(st->sil_samp, 1000000, rate);
         atomic_store_explicit(&g_afill_us[a->dbg_k], sil >= AFS_FILL_MIN ? sil : 0, memory_order_relaxed);
+    }
+}
+
+static void drop_queue(AfsState *st)
+{
+    while (st->q.n) {
+        st->end_samp += fifo_front(&st->q)->f->nb_samples - fifo_front(&st->q)->off;
+        fifo_pop(&st->q, 1);
     }
 }
 
@@ -334,23 +385,25 @@ void *afs_reader_thread(void *arg)
     AfsState   *st = a->afs_st;
     AVRational  stb = a->afsrc->outputs[0]->time_base;
     int         fs = a->frame_size > 0 ? a->frame_size : 1024, rate = a->fg_in_rate, eof = 0, i;
-    int64_t     P = 0, h0 = AV_NOPTS_VALUE, w, hu, pt, td;
+    int64_t     P = 0, h0 = AV_NOPTS_VALUE, w = 0, hu = 0, pt = 0, td = 0, horizon = INT64_MAX;
 
     av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) audio frame sync: one %d-sample frame per house tick, sound placed "
            "at its label, holes silent (the door, the fills and the corrector are off)\n", a->dbg_k, a->dbg_in, fs);
     a->afs_base_samp = 0;
     while (!anchor_read(&w, &hu, &pt, &td)) {        /* the house clock has not ticked yet */
-        if ((eof = take_ring(a, st)))
-            goto flush;
+        eof = take_ring(a, st);
+        if (atomic_load_explicit(&anc_end, memory_order_acquire))
+            goto finish;                             /* it never will: nothing can be placed */
         av_usleep(2000);
     }
     for (;;) {
         int64_t T = av_rescale(P, 1000000, rate), now;
         AVFrame *out;
-        if (!eof) {
+        if (horizon == INT64_MAX) {
             for (;;) {                               /* due when the picture passed T, at the latest a tick after it */
                 int64_t dl;
-                if (!anchor_read(&w, &hu, &pt, &td) || hu >= T)
+                if (atomic_load_explicit(&anc_end, memory_order_acquire) ||
+                    !anchor_read(&w, &hu, &pt, &td) || hu >= T)
                     break;
                 dl  = w + av_rescale(T - hu, pt, td) + td;
                 now = av_gettime_relative();
@@ -358,13 +411,20 @@ void *afs_reader_thread(void *arg)
                     break;
                 av_usleep((unsigned)FFMIN(dl - now, 2000));
             }
+            if (atomic_load_explicit(&anc_end, memory_order_acquire)) {
+                /* the house clock ended: sound is placed up to its last picture + a short tail, never further */
+                anchor_read(&w, &hu, &pt, &td);
+                horizon = av_rescale(hu + td + AFS_TAIL_US, rate, 1000000);
+            }
         }
         eof = take_ring(a, st);
         if (eof && !st->q.n)
-            break;
-        if (h0 == AV_NOPTS_VALUE) {                  /* a slot that has not bound yet: silence */
+            break;                                   /* all the writer's sound is out: no padding after it */
+        if (h0 == AV_NOPTS_VALUE) {
             pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
         }
+        if (horizon != INT64_MAX && (P >= horizon || h0 == AV_NOPTS_VALUE))
+            break;                                   /* (a slot that never bound: nothing to place) */
         out = av_frame_alloc();
         if (!out)
             break;
@@ -377,7 +437,7 @@ void *afs_reader_thread(void *arg)
             break;
         }
         av_samples_set_silence(out->extended_data, 0, fs, out->ch_layout.nb_channels, out->format);
-        if (h0 != AV_NOPTS_VALUE) {
+        if (h0 != AV_NOPTS_VALUE) {                  /* a slot that has not bound yet: silence */
             pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
             place_tick(a, st, out, P, h0);
         }
@@ -389,14 +449,23 @@ void *afs_reader_thread(void *arg)
         av_frame_free(&out);
         P += fs;
     }
-flush:
+finish:
+    for (;;) {                                       /* what is left is never placed; free the writer's frames to its end */
+        drop_queue(st);
+        if (eof)
+            break;
+        av_usleep(5000);
+        eof = take_ring(a, st);
+    }
+    drop_queue(st);
     if (av_buffersrc_add_frame(a->afsrc, NULL) >= 0)
         audio_drain_fg_afs(a);
     audio_encode_push_afs(a, NULL);
-    if (st->late_samp || st->ovf_samp || st->qovf_samp)
+    if (st->late_samp || st->ovf_samp || st->qovf_samp || st->end_samp)
         av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) end: %.1f ms of late sound dropped, %.1f ms over the %d s "
-               "ring dropped\n", a->dbg_k, a->dbg_in, st->late_samp * 1000.0 / rate,
-               (st->ovf_samp + st->qovf_samp) * 1000.0 / rate, AFS_CAP_SEC);
+               "ring dropped, %.1f ms past the last picture not placed\n", a->dbg_k, a->dbg_in,
+               st->late_samp * 1000.0 / rate, (st->ovf_samp + st->qovf_samp) * 1000.0 / rate, AFS_CAP_SEC,
+               st->end_samp * 1000.0 / rate);
     for (i = 0; i < a->n_out; i++) {                 /* EOF marker to each muxer */
         AVPacket *e = NULL;
         av_thread_message_queue_send(a->mux_q[i], &e, 0);

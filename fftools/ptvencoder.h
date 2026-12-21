@@ -1438,6 +1438,9 @@ typedef struct AudioState {
     int              afs;
     struct AfsState *afs_st;
     int64_t          afs_base_samp;               /* the reader's graph stamps = this + the output sample position */
+    _Atomic int      afs_gen;                     /* writer: label edits (relabel undo) so far, carried per ring item */
+    int              afs_seen_gen;                /* reader: the generation its sensor is seeded on */
+    int              afs_afmt, afs_reop;          /* reader: the format-switch / decoder-reopen counts of the frame placed */
 } AudioState;
 
 /* ---- demux + mux ---- */
@@ -2317,9 +2320,12 @@ void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
 void   *afs_reader_thread(void *arg);
-int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us);   /* reader: the label shown there */
+/* reader: what was put at out_samp — its label, the label edit and the door it was placed with, its edit generation */
+int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us, int64_t *door_us, int *gen);
 void    afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur);
-int64_t afs_door_us(AudioState *a, const AVFrame *f, int64_t lab_us);   /* where a label goes: D (+ phase) or L */
+void    afs_anchor_end(void);                       /* the house clock stopped for good (its threads joined) */
+int64_t afs_door_us(AudioState *a, int64_t lab_us); /* where a label goes: D or L */
+int64_t afs_vph_us(AudioState *a, const AVFrame *f);   /* + the shown picture's phase (single input) */
 int     audio_drain_fg_afs(AudioState *a);          /* the reader's graph drain (the classic drain, AFS branches) */
 int     audio_encode_push_afs(AudioState *a, AVFrame *frame);
 void ptv_adec_opts(AVCodecContext *dec);   /* 1.0.1-pre19 #38: opt-in tolerant AAC decode (by name, missing-option tolerant) */

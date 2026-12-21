@@ -832,6 +832,11 @@ static void rscorr_update(AudioState *a, RsyncTrackR *r, int64_t f_us, int64_t n
  * += step retires exactly +step) — the T-395 relabel undo */
 static void ptv_label_step(AudioState *a, int64_t step, int64_t now)
 {
+    if (a->afs) {                       /* 2.4 T-643: the writer's edit rides on the ring items; their generation tells */
+        a->glue_off_us += step;         /* the reader's sensor to re-seed (the sensor state is the reader's) */
+        atomic_fetch_add_explicit(&a->afs_gen, 1, memory_order_relaxed);
+        return;
+    }
     a->glue_off_us  += step;            /* the [PTV-ANCHOR] algebra: retires exactly +step */
     a->rs_ma_seed    = 0;               /* base redefined — sensor re-seeds */
     a->pend_comp_us += step;            /* §2.4 tripwire composes with any pending verdict */
@@ -1429,16 +1434,19 @@ static int audio_drain_fg(AudioState *a)
              * label gaps never appear in any term — label-referenced mapping is edit-neutral
              * for them by construction (trap 2).
              * ==================================================================================== */
-            int64_t afs_c = 0, afs_o = 0;
-            int     afs_got = a->afs && afs_content_at(a, filt->pts, &afs_c, &afs_o);
+            int64_t afs_c = 0, afs_o = 0, afs_d = 0;
+            int     afs_g = 0;
+            int     afs_got = a->afs && afs_content_at(a, filt->pts, &afs_c, &afs_o, &afs_d, &afs_g);
+            if (afs_got && afs_g != a->afs_seen_gen) {       /* 2.4 T-643: the writer edited the labels: re-seed */
+                a->afs_seen_gen = afs_g;
+                a->rs_ma_seed   = 0;
+            }
             if (g_rsync_sense && a->use_fg && (!a->afs || afs_got) &&   /* 2.4 T-643: a silent tick has no reading */
                 a->dbg_k < PTV_MAX_AUDIO && a->out_rate > 0) {
                 int64_t out_us = av_rescale(filt->pts + a->af_line, 1000000, a->out_rate);   /* T-515: + the delay line */
-                int64_t hs     = a->afs && a->multiview && a->tl_lag && a->tl_at
-                               ? afs_door_us(a, NULL, afs_c - afs_o)     /* 2.4 T-643: the slot's lag L, a step at once */
+                int64_t hs     = a->afs ? afs_d                  /* 2.4 T-643: the door the reader placed this frame with */
                                : (!(a->multiview && g_audio_follow) && a->house_skew)
-                               ? (a->afs ? (pm_on(a) ? ptv_pmap_us(afs_c - afs_o) : *a->house_skew)
-                                         : door_hs(a)) : 0;   /* v2: the D the door used (2.4: the reader's, by its label) */
+                               ? door_hs(a) : 0;   /* v2: the D the door used */
                 /* pre14 (§5 bus rule 3): corr_us joins inj — the sensor recovers the RAW
                  * post-demux label by removing the FULL bus sum this thread injected at the
                  * graph door, so R moves label-deterministically with the trim (the AVLOCK
@@ -1453,7 +1461,7 @@ static int audio_drain_fg(AudioState *a)
                 int64_t inj    = a->glue_off_us + a->corr.corr_us + a->sstep_us + hs +   /* T-488: + sstep */
                                  a->vph_us;          /* 2.2.2 T-499: + the picture-phase term (0 on a mosaic track) */
                 int64_t slip   = 0, m, nowr;
-                if (a->fg_swr && a->fg_swr_flt &&
+                if (!a->afs && a->fg_swr && a->fg_swr_flt &&   /* 2.4 T-643: continuous stamps — no slip */
                     a->fg_swr_flt->nb_inputs > 0 && a->fg_swr_flt->nb_outputs > 0) {
                     /* pre11: label HEADS at the aresample filter's OWN links (updated by the
                      * generic consume path on every frame crossing them) — filters before or
@@ -1495,7 +1503,7 @@ static int audio_drain_fg(AudioState *a)
                  * swr boundary ourselves (the resampler's own compensation primitives, not a
                  * second actuator) instead of shipping on faith. Expected NEVER to fire on
                  * forward steps (PATRIOT-proven); it is the G7 witness for backward >1s drops. */
-                if (g_glueclass && a->pend_comp_us) {
+                if (g_glueclass && a->pend_comp_us && !a->afs) {
                     if (llabs(slip) <= llabs(a->pend_comp_us) / 10) {
                         a->pend_comp_us = 0;                       /* realized */
                     } else if (av_gettime_relative() - a->pend_comp_wc > 2000000) {
@@ -1577,7 +1585,7 @@ static int audio_drain_fg(AudioState *a)
                  * NTD drop, while the instantaneous R read the ruler's +192 ms / 0 ms exactly. corr_us
                  * stays inside (the corrector's realized-trim feedback, §4). */
                 {
-                    int64_t step_us = a->glue_off_us + hs;
+                    int64_t step_us = (a->afs ? afs_o : a->glue_off_us) + hs;   /* 2.4: the frame's own edit */
                     int64_t rf = a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO ?    /* rc8: per-stream relabel erases */
                                  atomic_exchange_explicit(&g_rl_force_us[a->dbg_k], 0, memory_order_relaxed) : 0;
                     a->rl_neutral_us += rf;
@@ -1696,7 +1704,7 @@ static int audio_drain_fg(AudioState *a)
                             a->dbg_k, a->dbg_in, (dm + ev - ea - cal) / 1000,
                             (nowr - mvw < 3000000) ? "" : "(video-stale)",
                             dm / 1000, ev / 1000, ea / 1000,
-                            a->glue_off_us / 1000, hs / 1000, slip / 1000, cal / 1000);
+                            (a->afs ? afs_o : a->glue_off_us) / 1000, hs / 1000, slip / 1000, cal / 1000);
                     }
                 }
             }
@@ -1739,7 +1747,7 @@ static int audio_drain_fg(AudioState *a)
                  * today: glue is the label-truth judgment, not an actuator). */
                 int got = 1;
                 if (a->afs)                          /* 2.4 T-643: the reader knows the label it put there */
-                    got = afs_content_at(a, filt->pts, &content, NULL);
+                    got = afs_content_at(a, filt->pts, &content, NULL, NULL, NULL);
                 else if (!(a->multiview && g_audio_follow) && a->house_skew)
                     content -= door_hs(a) + a->corr.corr_us + a->sstep_us +      /* T-488: an actuator, as corr */
                                a->vph_us;            /* 2.2.2 T-499: and the picture-phase term */
@@ -1774,7 +1782,8 @@ static int audio_drain_fg(AudioState *a)
              * in ppm — NOT a raw in/out sample ratio (which reads the nominal 44.1k→48k conversion as a
              * huge constant). A rate also washes out the slowly-varying house_skew DC term. + = adding
              * samples (stretch/pad), − = dropping/compressing; ~0 = idle. Latched for the progress line. */
-            if (g_stats && a->dbg_k == 0) {
+            if (g_stats && a->dbg_k == 0 && !a->afs) {   /* 2.4 T-643: no resampler work under AFS (and the
+                                                           * source span is the writer's) */
                 int64_t nowa = av_gettime_relative();
                 int64_t bal  = (a->out_frames * (int64_t)a->frame_size * 1000000 / a->out_rate)
                              - av_rescale_q(a->dbg_last_src - a->dbg_first_src, a->ist_tb, AV_TIME_BASE_Q);
@@ -2099,8 +2108,10 @@ static int64_t vph_door(AudioState *a, const AVFrame *frame)
     int64_t g   = atomic_load_explicit(&g_vph_tgt_us, memory_order_relaxed);
     int64_t dur = frame->sample_rate > 0 ? av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0;
     int k, eng = 0;
+    int afmt = a->afs ? a->afs_afmt : a->afmt_rebuilds;   /* 2.4 T-643: the reader's copies (ring item generations) */
+    int reop = a->afs ? a->afs_reop : a->dec_reopens;
     if (!a->vph_wc || atomic_load_explicit(&g_src_rejoin_wall, memory_order_relaxed) > a->vph_wc ||
-        a->afmt_rebuilds != a->vph_afmt || a->dec_reopens != a->vph_reop) {
+        afmt != a->vph_afmt || reop != a->vph_reop) {
         a->vph_us    = g;
     } else {
         int64_t d, lim;
@@ -2116,8 +2127,8 @@ static int64_t vph_door(AudioState *a, const AVFrame *frame)
     }
     if (llabs(g - a->vph_us) > PTV_VPH_MOVE_US)                /* not the in-band target jitter of a phase parked at the line */
         a->vph_mv_wc = now;
-    a->vph_afmt    = a->afmt_rebuilds;
-    a->vph_reop    = a->dec_reopens;
+    a->vph_afmt    = afmt;
+    a->vph_reop    = reop;
     a->vph_wc      = now;
     return a->vph_us;
 }
@@ -4354,8 +4365,8 @@ int audio_encode_push_afs(AudioState *a, AVFrame *frame)
 }
 
 /* where the sound of label lab_us goes, relative to lab - h0: a mosaic slot's realized picture lag L (the lag after a
- * pending boundary for content past it), single input D of its own label + the shown picture's phase */
-int64_t afs_door_us(AudioState *a, const AVFrame *f, int64_t lab_us)
+ * pending boundary for content past it), single input D of its own label (the phase: afs_vph_us) */
+int64_t afs_door_us(AudioState *a, int64_t lab_us)
 {
     int64_t d = 0;
     if (a->multiview && a->tl_lag && a->tl_at) {
@@ -4364,12 +4375,17 @@ int64_t afs_door_us(AudioState *a, const AVFrame *f, int64_t lab_us)
         return bnd && lab_us >= at ? atomic_load_explicit(a->tl_nlag, memory_order_relaxed)
                                    : atomic_load_explicit(a->tl_lag, memory_order_relaxed);
     }
-    if (a->house_skew && !(a->multiview && g_audio_follow)) {
+    if (a->house_skew && !(a->multiview && g_audio_follow))
         d = pm_on(a) ? ptv_pmap_us(lab_us) : *a->house_skew;
-        if (g_vphase && !a->multiview)
-            d += vph_door(a, f);
-    }
     return d;
+}
+
+/* the shown picture's sub-frame phase (single input; once per reader tick, f = the tick's frame) */
+int64_t afs_vph_us(AudioState *a, const AVFrame *f)
+{
+    if (!g_vphase || a->multiview || !a->house_skew)
+        return 0;
+    return vph_door(a, f);
 }
 
 /* Build the audio filtergraph: abuffer -> [user -af chain] -> aformat -> abuffersink.

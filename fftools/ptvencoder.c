@@ -7083,6 +7083,8 @@ shutdown:
         if (started_cc[k]) pthread_join(th_cc[k], NULL);
     if (started_compositor) pthread_join(th_compositor, NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_output) pthread_join(rung[r].th_output, NULL);
+    if (g_afs)
+        afs_anchor_end();                        /* 2.4 T-643: the audio readers drain to the last house position */
     for (k = 0; k < n_audio; k++) if (started_audio[k]) pthread_join(th_audio[k], NULL);
     for (k = 0; k < n_audio; k++) if (started_afs[k]) pthread_join(th_afs[k], NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_wd) pthread_join(rung[r].th_wd, NULL);
