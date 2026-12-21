@@ -753,6 +753,7 @@ int             g_src_hold_act;
 _Atomic int64_t g_src_rejoin_wall;
 _Atomic int64_t g_src_fresh_wc;          /* 2.0.0-pre6: wall us of the master's last FRESH frame */
 _Atomic int64_t g_afill_us[PTV_MAX_AUDIO];   /* 2.0.0-pre8: afill= */
+_Atomic int g_ahold_on[PTV_MAX_AUDIO];       /* 2.3 T-640: the track's hold fill is open (nothing real since) */
 _Atomic int     g_rj_cls_seq, g_rj_cls;      /* 2.0.0-pre8.1 */
 _Atomic int64_t g_src_jump_wc;
 _Atomic int64_t g_cfill_us[PTV_MAX_PASS];

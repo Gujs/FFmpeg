@@ -920,7 +920,8 @@ static const char *synchk_event(AudioState *a)
     if (a->glue_events != s->glue_snap)   { s->glue_snap = a->glue_events;     why = "label step at the door"; }
     if (a->afmt_rebuilds != s->afmt_snap) { s->afmt_snap = a->afmt_rebuilds;   why = "audio format switch"; }
     if (a->dec_reopens != s->reopen_snap) { s->reopen_snap = a->dec_reopens;   why = "decoder reopen"; }
-    b = a->nbs_fill_active;                                    /* the track's silence fill (absent, muted T-480) */
+    b = a->nbs_fill_active || a->hold_fill_us;                 /* the track's silence fill (absent, muted T-480); T-640: */
+                                                               /* the hold fill too (it runs on after the source is back) */
     if (s->fill_snap && !b)
         why = "silence fill ended";
     s->fill_snap = b;
@@ -953,7 +954,7 @@ static const char *synchk_unclean(AudioState *a, int64_t now)
             s->hs_wc = now;
         s->hs_last = hs;
     }
-    if (a->nbs_fill_active)
+    if (a->nbs_fill_active || a->hold_fill_us)                 /* T-640: the hold fill's silence is no reading either */
         return "the track is filled with silence";
     if (a->multiview ? s->slate_snap : ptv_src_holding())
         return a->multiview ? "the slot is slated" : "the source is held";
@@ -2224,6 +2225,7 @@ int ptv_cv_setup(AudioState *a, int rate, enum AVSampleFormat fmt, const AVChann
 
 static int audio_feed(AudioState *a, AVFrame *frame);
 static void nbs_fill_quantum(AudioState *a);
+static void hold_fill_quantum(AudioState *a);
 
 static void nbs_release(AudioState *a)
 {
@@ -2366,6 +2368,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
     uint8_t **out = NULL;
     int out_max, got, ret = 0;
     int64_t jr_us = AV_NOPTS_VALUE, jr_dur = 0;    /* T-511 */
+    int hold_end = 0;                              /* T-640 */
     int jr_cvt = 0;
     a->gs_ok = 0;                                  /* T-478: no snapshot for this frame yet */
     if (a->cv_feeding)
@@ -2388,15 +2391,8 @@ static int audio_feed(AudioState *a, AVFrame *frame)
         if (!a->vo_last_wc || now - a->vo_last_wc > 500000)
             a->vo_run_wc0 = now;                    /* the current run of real frames (a pause > 0.5 s starts a new one) */
         a->vo_last_wc = now;
-        if (a->hold_fill_us && ptv_src_holding() && vonly_outage(now) && now - a->vo_run_wc0 >= 1000000) {
-            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] a%d(in%d) the sound is back in a video-only hold — the fill ends "
-                   "after %.1f s, real frames continue\n", a->dbg_k, a->dbg_in, a->hold_fill_us / 1e6);
-            a->hold_fill_us  = 0;
-            a->hold_fresh_wc = 0;
-            a->hfe_wc        = now;
-            if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
-                atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
-        }
+        if (a->hold_fill_us && ptv_src_holding() && vonly_outage(now) && now - a->vo_run_wc0 >= 1000000)
+            hold_end = 2;   /* T-640: the fill ends once this sound has passed the door (closed below, logged there) */
     }
     /* 2.3 v2 (T-083 / T-315 restored, without the rejoin buffer): while the source still HOLDS and has not come back as
      * a burst, the hold fill owns the track. A real frame is a fragment that survived the damage and the track's own
@@ -2404,7 +2400,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
      * covers their time). Fed, the door trimmed them whole and the PID went dark (std-info/sync_loss_500: the nbs fill
      * engaged 61 s into a hold, 13.7 s behind the door, the audio PID dark 3.3-4.3 s; vt-ap-ownp/sync_vfirst_8 2.8 s).
      * A video-only hold whose sound is steadily back ends the hold fill (above): its sound is fed from then on */
-    if (pm_on(a) && !a->hold_feeding && a->hold_fill_us && ptv_src_holding() &&
+    if (pm_on(a) && !a->hold_feeding && a->hold_fill_us && ptv_src_holding() && hold_end != 2 &&
         !ptv_rj_burst_since(a->hold_cls_seq0)) {
         if (!a->hold_drop_n++)
             av_log(NULL, AV_LOG_INFO, "[PTV-SRC] a%d(in%d) %s during the hold %s not fed — the hold fill covers the "
@@ -2924,16 +2920,8 @@ graph_in:
                 atomic_load_explicit(&g_src_fresh_wc, memory_order_relaxed) >= a->hold_fill_wc0) {
                 if (!a->hold_fresh_wc)
                     a->hold_fresh_wc = now_wc;
-                else if (now_wc - a->hold_fresh_wc > 2000000) {
-                    if (a->hold_fill_us >= 3000000)
-                        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] a%d(in%d) hold fill ended: %.1f s of silence\n",
-                               a->dbg_k, a->dbg_in, a->hold_fill_us / 1e6);
-                    a->hold_fill_us  = 0;
-                    a->hold_fresh_wc = 0;
-                    a->hfe_wc        = now_wc;   /* T-478 */
-                    if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
-                        atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
-                }
+                else if (now_wc - a->hold_fresh_wc > 2000000)
+                    hold_end = hold_end ? hold_end : 1;   /* T-640: closed below, once this frame has passed the door */
             }
             /* 2.2.2 T-505: a REAL frame only. The track's own silence fill (nbs) took the snapshot too: when house_skew
              * stepped back under it (the video back on its content after a run of repeats: +240 ms -> 0) its frames fell
@@ -3118,6 +3106,25 @@ graph_in:
                 av_log(NULL, AV_LOG_INFO, "[PTV-ATRIM] a%d(in%d) %.1f ms dropped in all\n",
                        a->dbg_k, a->dbg_in, a->bk_trim_us / 1000.0);
                 a->bk_trim_us = 0;
+            }
+        }
+        /* 2.3 T-640: the hold fill closes only when real sound has passed the door. Closed while the returning frames
+         * were still trimmed whole behind it, the hold's door stamping stopped, the track's own fill started again from
+         * the pre-loss label (behind the door: trimmed too) and the audio PID went dark */
+        if (hold_end && a->hold_fill_us) {
+            int64_t now_he = av_gettime_relative();
+            if (hold_end == 2)
+                av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] a%d(in%d) the sound is back in a video-only hold — the fill ends "
+                       "after %.1f s, real frames continue\n", a->dbg_k, a->dbg_in, a->hold_fill_us / 1e6);
+            else if (a->hold_fill_us >= 3000000)
+                av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] a%d(in%d) hold fill ended: %.1f s of silence\n",
+                       a->dbg_k, a->dbg_in, a->hold_fill_us / 1e6);
+            a->hold_fill_us  = 0;
+            a->hold_fresh_wc = 0;
+            a->hfe_wc        = now_he;   /* T-478 */
+            if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
+                atomic_store_explicit(&g_ahold_on[a->dbg_k], 0, memory_order_relaxed);
+                atomic_store_explicit(&g_afill_us[a->dbg_k], 0, memory_order_relaxed);
             }
         }
         /* 1.0.1-pre3 [PTV-ACOMP] — swr hard-compensation proxy (always-on, log rate-limited to
@@ -3985,6 +3992,19 @@ static void nbs_fill_quantum(AudioState *a)
     if (!g_glueclass || !a->pts_set || !a->use_fg ||
         a->glue_raw_last_us == AV_NOPTS_VALUE || a->fg_in_rate <= 0)
         return;
+    /* 2.3 T-640: a hold fill still open (no real frame since the source came back) moved the door past this track's
+     * last label: a fill stamped from that label lands behind the door and is trimmed whole — the audio PID went dark
+     * 12-15 s after a reopen whose audio the probe could not identify. The hold fill goes on instead (stamped at the
+     * door, following the picture on air). */
+    if (a->hold_fill_us && pm_on(a)) {
+        hold_fill_quantum(a);
+        a->nbs_fills++;
+        return;
+    }
+    if (!a->nbs_fill_active && a->hfe_wc &&   /* T-640: a sentinel queued before the hold ended — real frames flow */
+        av_gettime_relative() - a->hfe_wc < 5000000 &&
+        av_gettime_relative() - a->glue_wall_last_us < FFMAX(150000, 3 * a->glue_cad_us))
+        return;
     if (!a->nbs_fill_active) {
         a->nbs_fill_active = 1;
         a->nbs_last_wall_us = 0;
@@ -4119,6 +4139,8 @@ static void hold_fill_quantum(AudioState *a)
         av_frame_free(&s);
     }
     a->hold_feeding = 0;
+    if (a->hold_fill_us && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)   /* T-640: the demux keeps this track filling */
+        atomic_store_explicit(&g_ahold_on[a->dbg_k], 1, memory_order_relaxed);
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)   /* 2.0.0-pre8: afill= */
         atomic_store_explicit(&g_afill_us[a->dbg_k], a->hold_fill_us, memory_order_relaxed);
 }

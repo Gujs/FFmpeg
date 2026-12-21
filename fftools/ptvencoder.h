@@ -2071,6 +2071,7 @@ extern _Atomic int64_t g_acq_since;      /* 2.0.0-pre7: wall us a single input b
 /* 2.0.0-pre8 (T-056 §5.1): the stats line's afill= — current silence-fill run per transcoded track (hold or NBS fill)
  * and per copied AC-3/E-AC-3 stream (us; 0 = not filling) */
 extern _Atomic int64_t g_afill_us[PTV_MAX_AUDIO];
+extern _Atomic int g_ahold_on[PTV_MAX_AUDIO];
 extern _Atomic int     g_rj_cls_seq, g_rj_cls;   /* 2.0.0-pre8.1: rejoin classified (seq++), class 1 BURST 2 LIVE LOSS 3 NEW DOMAIN */
 extern _Atomic int64_t g_src_jump_wc;            /* 2.0.0-pre8.1: wall us the master last showed a fresh frame whose content
                                                   * jumped > 0.5 s from the previous fresh one (stored after house_skew) */
