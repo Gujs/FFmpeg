@@ -1057,8 +1057,11 @@ typedef struct CcCtx {
  * under the lock. Every reader takes the records with its own cursor, at the sample, and claims a record (its seq and rev,
  * under the lock) before it acts on it: a pending step the compositor revises (its boundary moved earlier, its lag changed)
  * is replaced in place only while no reader has claimed it, so every reader cuts the same content. A record retires once
- * every live reader is past it (a silent or ended reader is not waited for: it resyncs on the lag now); a timeline rebind
- * (the slot's content labels went back) voids the older ones. Only written when g_afs */
+ * every live reader is past it (a silent or ended reader is not waited for: it resyncs on the lag now).
+ * The records, and a head on air, belong to one TIMELINE of the source (ep): the number the demux timeline puts on every
+ * packet it releases (ptv_tl_epoch, the one place that knows), carried through the decoders on the frame (opaque) to the
+ * pictures the compositor reads and to the sound's ring items. A picture of a new timeline voids the records of the old
+ * one; sound of another timeline than the schedule's sees no record, only the lag now. Only written when g_afs */
 #define PTV_TLS_N   16
 #define PTV_TLS_RD  8
 typedef struct PtvTlStep {
@@ -1073,9 +1076,16 @@ typedef struct PtvTlSched {
     PtvTlStep rec[PTV_TLS_N];       /* ring, oldest at head, seq without gaps */
     int       head, n;
     int64_t   next_seq, pend_seq;   /* the next record's seq; the step the pictures have not reached yet (0 = none) */
-    int64_t   first_seq;            /* the first record of the present timeline */
-    struct { int used; int64_t done_seq, active_wc, head; } rd[PTV_TLS_RD];   /* the readers: taken up to, last seen
-                                                                               * with sound (wall), newest label on air */
+    int       ep;                   /* the present timeline (the pictures') */
+    int64_t   first_seq;            /* its first record */
+    int       fin;                  /* a reader has claimed the pending step: its boundary and skip are final ... */
+    int64_t   fin_at, fin_skip;     /* ... these: a later change of the step only moves the lag from that boundary on */
+    struct {                        /* the slot's tracks */
+        int     used;
+        int64_t done_seq, active_wc;            /* a reader: taken up to, last seen with sound (wall) */
+        int64_t head, head_wc;                  /* the newest label on air, when it was placed (wall) */
+        int     head_ep;                        /* ... its timeline */
+    } rd[PTV_TLS_RD];
 } PtvTlSched;
 
 typedef struct AudioState {
@@ -1456,6 +1466,8 @@ typedef struct AudioState {
     _Atomic int64_t *tl_nlag, *tl_at, *tl_ahead;  /* the lag after a boundary, the boundary, the sound's head */
     _Atomic int64_t *tl_alim;                     /* ... the sound's content bound (mosaic): decoded frames past it park */
     _Atomic int64_t *tl_skip;                     /* ... content the picture skipped before the boundary (dropped) */
+    int              tl_ep;                       /* 2.4 T-643: the timeline of the last decoded frame (writer) */
+    int              tl_rd;                       /* 2.4 T-643: a classic track's place in the schedule + 1 (0 = none) */
     PtvTlSched      *tl_sched;                    /* 2.4 T-643: its slot's lag-step schedule (AFS readers, mosaic) */
     AVFrame         *apark[PTV_APARK];            /* ... the parked frames (FIFO ring), oldest at apark_h */
     int              apark_h, apark_n;
@@ -2348,6 +2360,7 @@ extern int g_afs;                                   /* PTV_AFS=1 */
 int     afs_init(AudioState *a);                    /* a->afs = 1 on success */
 void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
+void    ptv_tls_head(AudioState *a, int64_t head_us);   /* a classic track of a mosaic slot: its newest label placed */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
 void   *afs_reader_thread(void *arg);
 /* reader: what was put at out_samp — its label, the label edit and the door it was placed with, its edit generation */
@@ -2380,6 +2393,7 @@ int  ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt);
 void ptv_rsync_post_edit(DemuxArgs *d, int s, int64_t delta_us);
 void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t open_wc, int64_t open_pos,
                       int64_t open_vn, int64_t dpo);
+void ptv_tl_epoch(DemuxArgs *d, AVPacket *pkt);   /* 2.4 T-643: a released packet's timeline number (pkt->opaque) */
 int  ptv_tl_settling(DemuxArgs *d);
 int  ptv_tl_muted(DemuxArgs *d, int si);   /* 2.2.1 T-480: the stream is off the program clock, its packets not sent */
 extern int64_t g_gap_min_us;

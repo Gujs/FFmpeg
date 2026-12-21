@@ -3928,6 +3928,8 @@ static void rate_estimator_feed(RateEstimator *e, int64_t c_now, int64_t w_now,
 
 int ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt)   /* 2.1 T-409: the timeline releases through here */
 {
+    if (g_afs)
+        ptv_tl_epoch(d, pkt);
     return demux_dispatch(d, pkt);
 }
 

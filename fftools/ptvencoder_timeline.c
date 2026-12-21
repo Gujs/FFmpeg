@@ -38,6 +38,7 @@
 #define TL_SAME_US    1000000       /* 2.2 T-451: the audio of a program event crossed by the video's J within this */
 #define TL_AWAIT_US   5000000       /* 2.2.1 T-463: an audio the video's big step left behind is awaited on its new path */
 #define TL_CLK_US     1000000       /* 2.2.1 T-480: an audio is on the program clock within this of its own A/V label offset */
+#define TL_EPOCH_US   1000000       /* 2.4 T-643: released labels going back by more than this = another timeline */
 #define TL_MUTE_US    10000000      /* 2.2.1 T-480: an audio off the program clock is silent this long at most, then adopted */
 
 typedef struct TlPkt {
@@ -96,10 +97,16 @@ typedef struct TlStream {
                                                * video's path at the same arrival time, while it is on the program clock */
     int64_t clk_cand, clk_cand_wc;            /* a new offset its labels as sent settle on (2 s steady: the new truth) */
     int64_t big_pub;                          /* T-480: rep_big as last published to the sync check (g_rsx.eo_us) */
+    int     ep;                               /* 2.4 T-643: the timeline of its released labels (ptv_tl_epoch) */
+    int     out_ok;                           /* ... out_us is set */
+    int64_t out_us;                           /* ... its last released label (us) */
+    int64_t ep_thr;                           /* ... off the pictures' timeline: its label less the pictures' that tells
+                                               * the two timelines apart (halfway) */
 } TlStream;
 
 struct PtvTimeline {
     int64_t   k_us;
+    int       ep;                       /* 2.4 T-643: the pictures' timeline number */
     int64_t   ev_n, strag_n, drop_n, mute_n;
     int64_t   ev_pub;                   /* T-480: ev_n as last published to the sync check (g_rsx.tl_ev) */
     int       active, trig, nst, cap;   /* nst = streams followed; cap = st[] room (2.2: adoption) */
@@ -1814,6 +1821,51 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         clk_learn(d, t, si, s_us, nw);
     path_take(s, s_us, nw);
     return tl_out(d, t, si, pkt);
+}
+
+/* 2.4 T-643 (g_afs, mosaic): the number of the timeline a released packet's label is on, for the slot's lag schedule
+ * (PtvTlSched). A program event releases labels that run on (close_window: a step back is erased, a hole kept), so the
+ * number changes only when the pictures' released labels go back all the same: a step the timeline sent as it came (the
+ * pictures alone, or after an outage with an audio not crossed yet). An audio is on the pictures' timeline or on the one
+ * they left / it reached first, by which its label is nearer to — next to the pictures', its own A/V offset taken in. Read
+ * from the released decode-order labels: no picture reorder, no corrupt timestamp (those never leave their window) */
+void ptv_tl_epoch(DemuxArgs *d, AVPacket *pkt)
+{
+    PtvTimeline *t = d->tl;
+    int si = pkt->stream_index, i;
+    int64_t l = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts, dl;
+    TlStream *s;
+    if (d->single || !t || si >= t->nst || !t->st[si].dense || (pkt->flags & AV_PKT_FLAG_CORRUPT))
+        return;
+    s = &t->st[si];
+    if (l != AV_NOPTS_VALUE) {
+        l  = av_rescale_q(l, d->ifmt->streams[si]->time_base, AV_TIME_BASE_Q);
+        dl = s->out_ok ? l - s->out_us : 0;
+        if (si == d->vstream) {
+            if (dl < -TL_EPOCH_US) {
+                t->ep++;
+                for (i = 0; i < t->nst; i++) {
+                    TlStream *o = &t->st[i];
+                    if (o->ep == t->ep - 1)
+                        o->ep_thr = o->clk_ok ? o->clk_ref : 0;
+                    if (o->ep < t->ep)
+                        o->ep_thr -= dl / 2;             /* it is |dl| ahead of the pictures now */
+                }
+            }
+            s->ep = t->ep;
+        } else if (d->vstream >= 0 && d->vstream < t->nst && t->st[d->vstream].out_ok) {
+            int64_t off = l - t->st[d->vstream].out_us;
+            if (!s->out_ok || (s->ep < t->ep && off < s->ep_thr) || (s->ep > t->ep && off > s->ep_thr))
+                s->ep = t->ep;
+            else if (s->ep == t->ep && dl < -TL_EPOCH_US) {   /* it went back first */
+                s->ep     = t->ep + 1;
+                s->ep_thr = (s->clk_ok ? s->clk_ref : 0) + dl / 2;
+            }
+        }
+        s->out_us = l;
+        s->out_ok = 1;
+    }
+    pkt->opaque = (void *)(intptr_t)(s->ep + 1);
 }
 
 /* T-480: the stream is muted (off the program clock) — the absence watch fills its tracks with silence at once */

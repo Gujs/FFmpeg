@@ -1378,6 +1378,8 @@ static int audio_drain_fg(AudioState *a)
                     while (hd > cur && !atomic_compare_exchange_weak_explicit(a->tl_ahead, &cur, hd,
                                                                              memory_order_relaxed, memory_order_relaxed))
                         ;
+                    if (g_afs)
+                        ptv_tls_head(a, hd);
                 }
             }
             /* pre20 fix round (F1): MONOTONIC EMISSION GUARD. A re-anchor that retired a
@@ -3815,6 +3817,8 @@ static void adec_error(AudioState *a, int err)
  * decoders (option not found). Call before avcodec_open2 (read per-frame either way). */
 void ptv_adec_opts(AVCodecContext *dec)
 {
+    if (g_afs && dec)
+        dec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;   /* 2.4 T-643: the timeline number (ptv_tl_epoch) */
     if (!g_tolerant_dec)               /* 1.0.1-pre19.1: PTV_NO_TOLERANT_DEC=1 = strict lavc (pre-#38) */
         return;
     if (dec && dec->priv_data)
@@ -4276,6 +4280,8 @@ void *audio_thread(void *arg)
             if (ret < 0) { adec_error(a, ret); ret = 0; break; }   /* 1.0.1: drop + continue (was: silent thread death) */
             a->wd_frame_us = av_gettime_relative();
             a->wd_pkts     = 0;
+            if (g_afs && frame->opaque)
+                a->tl_ep = (int)(intptr_t)frame->opaque;
             if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)   /* pre15 E6: demux-visible decode watermark (NBS discriminator) */
                 atomic_store_explicit(&g_adec_frame_wc[a->dbg_k], a->wd_frame_us,
                                       memory_order_relaxed);

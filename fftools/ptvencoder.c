@@ -3324,6 +3324,8 @@ static void slot_bind_video(DecodeCtx *d, AVPacket *pkt)
         goto done;
     }
     nc->pkt_timebase = b->tb;
+    if (g_afs)
+        nc->flags |= AV_CODEC_FLAG_COPY_OPAQUE;     /* 2.4 T-643: the timeline number */
     if ((ret = avcodec_open2(nc, vd, NULL)) < 0) {
         av_log(NULL, AV_LOG_ERROR, "[PTV-BIND] in%d: open video decoder %s: %s\n", d->hb_slot, vd->name, av_err2str(ret));
         goto done;
@@ -5797,7 +5799,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             atomic_store(&inputs[k].tl_alim_us, INT64_MAX);
             atomic_store(&inputs[k].tl_skip_us, INT64_MAX);
             pthread_mutex_init(&inputs[k].tl_sched.lock, NULL);   /* 2.4 T-643 (written only when g_afs) */
-            inputs[k].tl_sched.next_seq = inputs[k].tl_sched.first_seq = 1;
+            inputs[k].tl_sched.next_seq = inputs[k].tl_sched.first_seq = inputs[k].tl_sched.ep = 1;
         }
         /* Take raw 33-bit timestamps; demux_unwrap extends them (libav's
          * correct_ts_overflow extends inconsistently across the B-frame reorder). */
@@ -5812,6 +5814,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         av_dict_set(&ins->groups[k].format_opts, "fix_teletext_pts", "0", AV_DICT_DONT_OVERWRITE);
     }
 
+    g_afs = (mode < 0 ? is_net_url(inputs[0].url) : mode) &&   /* 2.4 T-643 slice 1 (off by default): "live" as below; */
+            getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1;   /* ... set here: the decoders opened below read it */
     if (hwdev && strstr(hwdev, "cuda")) {             /* 2.2 T-435: the device is created while the inputs open */
         cuda_ordinal(hwdev, g_cudadev.ord, sizeof g_cudadev.ord);
         g_cudadev.started = !pthread_create(&g_cudadev.th, NULL, cuda_dev_thread, &g_cudadev);
@@ -5939,6 +5943,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         if (!inputs[k].vdec) { ret = AVERROR(ENOMEM); goto end; }
         avcodec_parameters_to_context(inputs[k].vdec, inputs[k].vist->codecpar);
         inputs[k].vdec->pkt_timebase = inputs[k].ist_tb;
+        if (g_afs)
+            inputs[k].vdec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;   /* 2.4 T-643: the timeline number */
         /* Decode threading is left to libavcodec, which resolves to ONE thread for our
          * streams (measured: "threads=1 type=none"). That is what we want on a box running
          * 40+ channels — each needs 1x realtime, not minimum latency — and it matches the
@@ -6667,7 +6673,6 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     net_input = is_net_url(inputs[0].url);
     live = mode < 0 ? net_input : mode;
-    g_afs = live && getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1;   /* 2.4 T-643 slice 1 (off by default) */
     g_src_watch = live && n_input == 1 && !multiview && !getenv("PTV_NO_HOLD");   /* 2.0.0-pre3 */
     g_src_hold_act = g_src_watch && !getenv("PTV_HOLD_OBSERVE");                 /* 2.0.0-pre4 */
     g_hold_render  = !getenv("PTV_NO_HOLD_RENDER");                             /* 2.0.0-pre9 */
@@ -6891,6 +6896,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         as[k].tl_ahead   = n_input > 1 ? &inputs[asrc_in[k]].tl_ahead_us : NULL;
         as[k].tl_alim    = n_input > 1 ? &inputs[asrc_in[k]].tl_alim_us : NULL;
         as[k].tl_skip    = n_input > 1 ? &inputs[asrc_in[k]].tl_skip_us : NULL;
+        as[k].tl_ep      = 1;
         as[k].tl_sched   = n_input > 1 ? &inputs[asrc_in[k]].tl_sched : NULL;   /* 2.4 T-643 */
         if (n_input > 1)
             atomic_store_explicit(&inputs[asrc_in[k]].tl_at_us, INT64_MAX, memory_order_relaxed);
