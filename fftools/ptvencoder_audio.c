@@ -1429,11 +1429,14 @@ static int audio_drain_fg(AudioState *a)
              * label gaps never appear in any term — label-referenced mapping is edit-neutral
              * for them by construction (trap 2).
              * ==================================================================================== */
-            if (g_rsync_sense && a->use_fg && !a->afs &&      /* 2.4 T-643: no door terms, corrector off */
+            int64_t afs_c = 0, afs_o = 0;
+            int     afs_got = a->afs && afs_content_at(a, filt->pts, &afs_c, &afs_o);
+            if (g_rsync_sense && a->use_fg && (!a->afs || afs_got) &&   /* 2.4 T-643: a silent tick has no reading */
                 a->dbg_k < PTV_MAX_AUDIO && a->out_rate > 0) {
                 int64_t out_us = av_rescale(filt->pts + a->af_line, 1000000, a->out_rate);   /* T-515: + the delay line */
                 int64_t hs     = (!(a->multiview && g_audio_follow) && a->house_skew)
-                               ? door_hs(a) : 0;   /* v2: the D the door used */
+                               ? (a->afs ? (pm_on(a) ? ptv_pmap_us(afs_c - afs_o) : *a->house_skew)
+                                         : door_hs(a)) : 0;   /* v2: the D the door used (2.4: the reader's, by its label) */
                 /* pre14 (§5 bus rule 3): corr_us joins inj — the sensor recovers the RAW
                  * post-demux label by removing the FULL bus sum this thread injected at the
                  * graph door, so R moves label-deterministically with the trim (the AVLOCK
@@ -1550,7 +1553,8 @@ static int audio_drain_fg(AudioState *a)
                         }
                     }
                 }
-                m = out_us - (src_abs_us - inj) - slip;
+                m = a->afs ? out_us - (afs_c - afs_o) - slip       /* 2.4 T-643: the raw label the reader put there */
+                           : out_us - (src_abs_us - inj) - slip;
                 /* 2.2.3 T-515: the sound takes a mosaic lag step at its content boundary up to the delivery gate's depth
                  * (~1.2 s) before the picture does — R compares the newest sound with the newest picture, so it read the
                  * step (+33 ms) until the picture's commit re-seeded the video side. The sound's side keeps the old lag
@@ -1589,7 +1593,7 @@ static int audio_drain_fg(AudioState *a)
                 atomic_store_explicit(&g_rsx.ma_wall[a->dbg_k], nowr, memory_order_relaxed);
                 /* pre14 corrector: one evaluation per emitted frame, immediately after this
                  * frame's m_a publish (R is current, and rs_slip_us above is this frame's). */
-                {
+                if (!a->afs) {                                /* 2.4 T-643: the corrector stays off under AFS */
                     RsyncTrackR rr = rsync_track_R(a, nowr);
                     rscorr_update(a, &rr,
                                   av_rescale(filt->nb_samples, 1000000, a->out_rate), nowr);
@@ -1733,7 +1737,7 @@ static int audio_drain_fg(AudioState *a)
                  * today: glue is the label-truth judgment, not an actuator). */
                 int got = 1;
                 if (a->afs)                          /* 2.4 T-643: the reader knows the label it put there */
-                    got = afs_content_at(a, filt->pts, &content);
+                    got = afs_content_at(a, filt->pts, &content, NULL);
                 else if (!(a->multiview && g_audio_follow) && a->house_skew)
                     content -= door_hs(a) + a->corr.corr_us + a->sstep_us +      /* T-488: an actuator, as corr */
                                a->vph_us;            /* 2.2.2 T-499: and the picture-phase term */

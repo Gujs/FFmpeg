@@ -63,7 +63,7 @@ typedef struct AfsState {
     AfsFifo  q;
     int64_t  cont;                  /* the last placed frame's end (samples) */
     int      cont_set;
-    int64_t  rec_p[AFS_REC], rec_c[AFS_REC];
+    int64_t  rec_p[AFS_REC], rec_c[AFS_REC], rec_o[AFS_REC];
     uint8_t  rec_ok[AFS_REC];
     int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc;
     int64_t  sil_samp;
@@ -203,7 +203,7 @@ void afs_eof(AudioState *a)
     pthread_mutex_unlock(&st->lock);
 }
 
-int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us)
+int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t *off_us)
 {
     AfsState *st = a->afs_st;
     int64_t   fs = a->frame_size, t, p;
@@ -216,6 +216,8 @@ int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us)
     if (st->rec_p[i] != p || !st->rec_ok[i])
         return 0;
     *content_us = st->rec_c[i] + av_rescale(out_samp - p, 1000000, a->fg_in_rate);
+    if (off_us)
+        *off_us = st->rec_o[i];
     return 1;
 }
 
@@ -262,7 +264,7 @@ static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
 static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int64_t h0)
 {
     int     fs = out->nb_samples, ch = out->ch_layout.nb_channels, rate = a->fg_in_rate;
-    int64_t wpos = P, covered = 0, c0 = 0, ti = P / fs;
+    int64_t wpos = P, covered = 0, c0 = 0, o0 = 0, ti = P / fs;
     int     have_c = 0, ri = (int)(ti % AFS_REC);
     AfsItem *it;
     while ((it = fifo_front(&st->q))) {
@@ -295,6 +297,7 @@ static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int
         av_samples_copy(out->extended_data, it->f->extended_data, (int)(s0 - P), it->off, n, ch, out->format);
         if (!have_c) {
             c0 = it->lab_us + it->off_us + av_rescale(it->off, 1000000, rate) - av_rescale(s0 - P, 1000000, rate);
+            o0 = it->off_us;
             have_c = 1;
         }
         covered     += n;
@@ -316,6 +319,7 @@ static void place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int
     }
     st->rec_p[ri]  = P;
     st->rec_c[ri]  = c0;
+    st->rec_o[ri]  = o0;
     st->rec_ok[ri] = have_c && covered * 2 >= fs;
     st->sil_samp   = covered ? 0 : st->sil_samp + fs;
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
