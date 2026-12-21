@@ -1434,7 +1434,9 @@ static int audio_drain_fg(AudioState *a)
             if (g_rsync_sense && a->use_fg && (!a->afs || afs_got) &&   /* 2.4 T-643: a silent tick has no reading */
                 a->dbg_k < PTV_MAX_AUDIO && a->out_rate > 0) {
                 int64_t out_us = av_rescale(filt->pts + a->af_line, 1000000, a->out_rate);   /* T-515: + the delay line */
-                int64_t hs     = (!(a->multiview && g_audio_follow) && a->house_skew)
+                int64_t hs     = a->afs && a->multiview && a->tl_lag && a->tl_at
+                               ? afs_door_us(a, NULL, afs_c - afs_o)     /* 2.4 T-643: the slot's lag L, a step at once */
+                               : (!(a->multiview && g_audio_follow) && a->house_skew)
                                ? (a->afs ? (pm_on(a) ? ptv_pmap_us(afs_c - afs_o) : *a->house_skew)
                                          : door_hs(a)) : 0;   /* v2: the D the door used (2.4: the reader's, by its label) */
                 /* pre14 (§5 bus rule 3): corr_us joins inj — the sensor recovers the RAW
