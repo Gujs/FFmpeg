@@ -4206,7 +4206,11 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                     }
                     /* 2.2.1 T-480: a track the timeline muted (its audio off the program clock) is silence from the
                      * first quantum — its packets arrive, they are not sent: no 1-2 s wait (the PID dark on the wire) */
+                    /* 2.3 T-640: a track still filling the hold (g_ahold_on: nothing real since) keeps filling: the
+                     * hold sentinel stops with the fresh picture, a 1-2 s wait here left the audio PID dark */
                     if (!d->a_arr_us[k] || (!ptv_tl_muted(d, d->astream[k]) &&
+                                            !(d->aglobal[k] >= 0 && d->aglobal[k] < PTV_MAX_AUDIO &&
+                                              atomic_load_explicit(&g_ahold_on[d->aglobal[k]], memory_order_relaxed)) &&
                                             nw - FFMAX(d->a_arr_us[k], d->v_flow_since_us) <
                                             (dw && nw - dw < 5000000 ? 1000000 : 2000000)) ||
                         nw - d->nbs_last_fill_us[k] < g_nbs_quantum_us)

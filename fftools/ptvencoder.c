@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.3.0-pre12"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.3.0-pre13"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -753,6 +753,7 @@ int             g_src_hold_act;
 _Atomic int64_t g_src_rejoin_wall;
 _Atomic int64_t g_src_fresh_wc;          /* 2.0.0-pre6: wall us of the master's last FRESH frame */
 _Atomic int64_t g_afill_us[PTV_MAX_AUDIO];   /* 2.0.0-pre8: afill= */
+_Atomic int g_ahold_on[PTV_MAX_AUDIO];       /* 2.3 T-640: the track's hold fill is open (nothing real since) */
 _Atomic int     g_rj_cls_seq, g_rj_cls;      /* 2.0.0-pre8.1 */
 _Atomic int64_t g_src_jump_wc;
 _Atomic int64_t g_cfill_us[PTV_MAX_PASS];

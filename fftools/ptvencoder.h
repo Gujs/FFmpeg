@@ -1161,6 +1161,7 @@ typedef struct AudioState {
      * sample insert/drop (click risk), invisibly. Track the expected next input pts and log
      * (rate-limited) when the actual deviates. */
     int64_t          acomp_exp_us;                    /* expected next graph-input pts (us); NOPTS until first frame */
+    int              cv_hold_end;                     /* T-640: a hold close decided before the converter (fed through it) */
     int64_t          acomp_cnt;                       /* input pts steps >25ms seen (hard-comp proxy count) */
     int64_t          acomp_log_us;                    /* log rate limit: last [PTV-ACOMP] line (wall) */
     /* v0.9.16.x lip-sync instrumentation (PTV_DIAG): where do audio label steps get eaten?
@@ -1253,6 +1254,7 @@ typedef struct AudioState {
 #define PTV_AFMT_QMAX 8
     AVFrame         *afmt_q[PTV_AFMT_QMAX];           /* 2.0.0-pre9.6: frames confirming a format change, held for the rebuild */
     int              afmt_qn;
+    int64_t          afmt_qd[PTV_AFMT_QMAX];           /* 2.3.0-pre13 T-637: each held frame's ring D (NOPTS: none) */
     int              afmt_draining;                    /* 2.0.0-pre9.6: the old graph is being drained before a rebuild */
     int64_t          afmt_drop_us;                     /* its withheld partial tail (µs) */
     int64_t          afmt_drain_end_us;                /* door-domain content end the drain is cut at (µs) */
@@ -1326,6 +1328,11 @@ typedef struct AudioState {
     AVFrame         *hring[PTV_HRING];
     int              hring_h, hring_n;
     int64_t          hring_us;
+    /* 2.3.0-pre13 T-637: each kept frame's D at its read (the map moves in the hold: the video's resync); the flush
+     * places a kept frame by it, as an unheld read would have (hring_dset while that frame passes the door) */
+    int64_t          hring_d[PTV_HRING];
+    int64_t          hring_dcur;
+    int              hring_dset;
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
     /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that follow where the video is
@@ -2062,6 +2069,7 @@ extern _Atomic int64_t g_acq_since;      /* 2.0.0-pre7: wall us a single input b
 /* 2.0.0-pre8 (T-056 §5.1): the stats line's afill= — current silence-fill run per transcoded track (hold or NBS fill)
  * and per copied AC-3/E-AC-3 stream (us; 0 = not filling) */
 extern _Atomic int64_t g_afill_us[PTV_MAX_AUDIO];
+extern _Atomic int g_ahold_on[PTV_MAX_AUDIO];
 extern _Atomic int     g_rj_cls_seq, g_rj_cls;   /* 2.0.0-pre8.1: rejoin classified (seq++), class 1 BURST 2 LIVE LOSS 3 NEW DOMAIN */
 extern _Atomic int64_t g_src_jump_wc;            /* 2.0.0-pre8.1: wall us the master last showed a fresh frame whose content
                                                   * jumped > 0.5 s from the previous fresh one (stored after house_skew) */
