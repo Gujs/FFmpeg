@@ -7034,6 +7034,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         }
         if (!pthread_create(&th_audio[k], NULL, audio_thread, &as[k])) started_audio[k] = 1;
         else if (started_afs[k]) {                  /* the reader sends this track's mux EOF */
+            av_log(NULL, AV_LOG_WARNING, "audio thread %d create failed\n", k);
             av_thread_message_queue_set_err_send(as[k].audio_q, AVERROR_EOF);   /* no consumer: unblock demux */
             afs_eof(&as[k]);
         } else {
