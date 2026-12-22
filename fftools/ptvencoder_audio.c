@@ -2329,7 +2329,7 @@ static int audio_feed(AudioState *a, AVFrame *frame);
  * two after it). One frame placed 4.6 s ahead just before the program's D stepped back, the frames after it dropped behind
  * the door: 3.5 s of silence stayed in the buffer, nothing was sent for 2.7 s (rich2997long-t389/sync_storm_2 at 78 s) */
 #define PTV_BRIDGE_US     500000                          /* shorter: aresample gives it out with the frame itself */
-#define PTV_BRIDGE_MAX_US (2000000LL * PTV_DLV_HOLD_S)    /* longer: no hole, a clock step nothing decided: as before */
+#define PTV_BRIDGE_MAX_US (1000000LL * PTV_DLV_HOLD_S)    /* longer: left to aresample as before (what the delivery gate holds) */
 static int gap_bridge(AudioState *a, const AVFrame *like, int64_t from, int64_t to)
 {
     int64_t left = av_rescale(to - from, like->sample_rate, 1000000), done = 0;
@@ -2347,6 +2347,8 @@ static int gap_bridge(AudioState *a, const AVFrame *like, int64_t from, int64_t 
             av_samples_set_silence(s->extended_data, 0, s->nb_samples, s->ch_layout.nb_channels, s->format);
             done += s->nb_samples;
             left -= s->nb_samples;
+            if (g_diag)
+                a->dbg_in_samp += s->nb_samples;
             if ((ret = av_buffersrc_add_frame(a->afsrc, s)) >= 0)
                 ret = audio_drain_fg(a);
         }
@@ -2428,6 +2430,7 @@ static void hring_flush(AudioState *a)
 static int audio_feed(AudioState *a, AVFrame *frame)
 {
     uint8_t **out = NULL;
+    int64_t cv_exp = AV_NOPTS_VALUE;               /* T-665: the door's expected label across a converter switch */
     int out_max, got, ret = 0;
     int hold_end = 0;                              /* T-640 */
     if (a->cv_feeding && !a->hold_feeding && !a->nbs_feeding) {
@@ -3056,7 +3059,7 @@ graph_in:
          * rest keeps its labels (what aresample's hard compensation does above 30 ms, for any size up to 1 s).
          * A frame wholly inside the overlap is dropped. */
         if (a->cv_trim_left > 0 && frame->pts != AV_NOPTS_VALUE && frame->sample_rate > 0) {
-            int64_t exp = a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : a->cv_trim_exp_us;
+            int64_t exp = cv_exp = a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : a->cv_trim_exp_us;
             int64_t ov  = exp - av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
             int64_t k   = ov > 0 && ov <= 1000000 ? av_rescale(ov, frame->sample_rate, 1000000) : 0;
             a->cv_trim_left--;
@@ -3187,21 +3190,23 @@ graph_in:
          * a house_skew or LAYERA step that reaches swr counts, by design). */
         if (frame->pts != AV_NOPTS_VALUE) {
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
-            int64_t gap0 = a->acomp_exp_us;
+            /* T-665: a converter switch re-anchors (no expected label), its graph goes on where it was */
+            int64_t gap0 = a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : cv_exp;
+            int bridge = gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US;
             if (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000) {
                 int64_t nowc = av_gettime_relative();
                 a->acomp_cnt++;
                 if (a->acomp_log_us == 0 || nowc - a->acomp_log_us >= 10000000) {
                     a->acomp_log_us = nowc;
                     av_log(NULL, AV_LOG_WARNING,
-                           "[PTV-ACOMP] a%d(in%d) input pts step %+"PRId64"ms — swr hard compensation likely (click risk) (total %"PRId64")\n",
-                           a->dbg_k, a->dbg_in, (inus - a->acomp_exp_us) / 1000, a->acomp_cnt);
+                           "[PTV-ACOMP] a%d(in%d) input pts step %+"PRId64"ms — %s (total %"PRId64")\n",
+                           a->dbg_k, a->dbg_in, (inus - a->acomp_exp_us) / 1000, bridge ? "filled with silence" :
+                           "swr hard compensation likely (click risk)", a->acomp_cnt);
                 }
             }
             a->acomp_exp_us = inus + (frame->sample_rate > 0 ?
                 av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
-            if (gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US &&
-                (ret = gap_bridge(a, frame, gap0, inus)) < 0)
+            if (bridge && (ret = gap_bridge(a, frame, gap0, inus)) < 0)
                 return ret;
         }
         if (g_diag && frame->pts != AV_NOPTS_VALUE) {   /* [PTV-ASTEP] pre-graph label-step detector */
