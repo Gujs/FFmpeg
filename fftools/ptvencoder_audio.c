@@ -2349,8 +2349,10 @@ static int gap_bridge(AudioState *a, const AVFrame *like, int64_t from, int64_t 
             left -= s->nb_samples;
             if (g_diag)
                 a->dbg_in_samp += s->nb_samples;
-            if ((ret = av_buffersrc_add_frame(a->afsrc, s)) >= 0)
+            if ((ret = av_buffersrc_add_frame(a->afsrc, s)) >= 0) {
+                a->fg_end_us = from + av_rescale(done, 1000000, like->sample_rate);
                 ret = audio_drain_fg(a);
+            }
         }
         av_frame_free(&s);
     }
@@ -2430,6 +2432,7 @@ static void hring_flush(AudioState *a)
 static int audio_feed(AudioState *a, AVFrame *frame)
 {
     uint8_t **out = NULL;
+    int64_t fg_end = AV_NOPTS_VALUE;               /* T-665: this frame's end at the graph's input */
     int out_max, got, ret = 0;
     int hold_end = 0;                              /* T-640 */
     if (a->cv_feeding && !a->hold_feeding && !a->nbs_feeding) {
@@ -3191,7 +3194,9 @@ graph_in:
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
             /* T-665: against the graph's own end — acomp_exp_us is cleared at every deliberate step, the graph goes on */
             int64_t gap0 = a->fg_end_us;
-            int bridge = gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US;
+            int bridge;
+            fg_end = inus + (frame->sample_rate > 0 ? av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
+            bridge = gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US;
             if (bridge || (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000)) {
                 int64_t nowc = av_gettime_relative();
                 a->acomp_cnt++;
@@ -3207,7 +3212,6 @@ graph_in:
                 av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
             if (bridge && (ret = gap_bridge(a, frame, gap0, inus)) < 0)
                 return ret;
-            a->fg_end_us = a->acomp_exp_us;
         }
         if (g_diag && frame->pts != AV_NOPTS_VALUE) {   /* [PTV-ASTEP] pre-graph label-step detector */
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
@@ -3225,6 +3229,8 @@ graph_in:
         }
         if ((ret = av_buffersrc_add_frame(a->afsrc, frame)) < 0)
             return ret;
+        if (fg_end != AV_NOPTS_VALUE)
+            a->fg_end_us = fg_end;                 /* before the drain: a re-anchor in it does not move the graph */
         return audio_drain_fg(a);
     }
     if (!a->swr)                       /* v0.9.17.1: path dead (init failed, AFMT retry pending) — drop, never deref NULL */
