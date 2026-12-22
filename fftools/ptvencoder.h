@@ -1052,41 +1052,27 @@ typedef struct CcCtx {
                                                * fixed at the start) */
 } CcCtx;
 
-/* 2.4 T-643 (PTV_AFS=1, mosaic): a slot's lag for its audio frame sync readers, the ONLY way they learn it: the lag now
- * and one record per lag step (its content boundary, the skipped interval, the old and new realized lag), in order, all
- * under the lock. Every reader takes the records with its own cursor, at the sample, and claims a record (its seq and rev,
- * under the lock) before it acts on it: a pending step the compositor revises (its boundary moved earlier, its lag changed)
- * is replaced in place only while no reader has claimed it, so every reader cuts the same content. A record retires once
- * every live reader is past it (a silent or ended reader is not waited for: it resyncs on the lag now).
- * The records, and a head on air, belong to one TIMELINE of the source (ep): the number the demux timeline puts on every
- * packet it releases (ptv_tl_epoch, the one place that knows), carried through the decoders on the frame (opaque) to the
- * pictures the compositor reads and to the sound's ring items. A picture of a new timeline voids the records of the old
- * one; sound of another timeline than the schedule's sees no record, only the lag now. Only written when g_afs */
-#define PTV_TLS_N   16
-#define PTV_TLS_RD  8
-typedef struct PtvTlStep {
-    int64_t seq;                    /* 1, 2, .. per slot, never reused */
-    int     rev;                    /* revisions of the same pending step */
-    int     passed;                 /* a reader has claimed it: never revised in place */
-    int64_t at, skip, lo, ln;       /* boundary, skip from (INT64_MAX = none), lag before and from it (us) */
-} PtvTlStep;
-typedef struct PtvTlSched {
+/* 2.4 T-643 (PTV_AFS=1, mosaic): a slot's lag as a function of the CONTENT LABEL, for its audio frame sync readers — the
+ * only way they learn it. lag0, then one segment per lag step in label order: the content before min(skip, at) keeps the
+ * lag before it, [skip, at) is skipped as the picture skips it, from at on it is lag. The compositor is the only writer;
+ * a reader copies the map once per tick. A step the pictures have not reached (the last segment) may be rewritten, a new
+ * one appended, but never below what a reader may have on air by then (mv_map_step), so every reader cuts the same content
+ * without telling anyone what it took. A segment goes 5 s after its content was due; the content going back
+ * collapses the map to the lag now. Only written when g_afs */
+#define PTV_LAG_SEGS 16
+typedef struct PtvLagSeg {
+    int64_t skip, at, lag;          /* skip from (INT64_MAX = none), boundary (labels, us), the lag from it on (us) */
+} PtvLagSeg;
+typedef struct PtvLagMap {
     pthread_mutex_t lock;
-    int64_t   lag;                  /* the realized lag of the pictures shown now (us) */
-    PtvTlStep rec[PTV_TLS_N];       /* ring, oldest at head, seq without gaps */
-    int       head, n;
-    int64_t   next_seq, pend_seq;   /* the next record's seq; the step the pictures have not reached yet (0 = none) */
-    unsigned  ep;                   /* the present timeline (the pictures') */
-    int64_t   first_seq;            /* its first record */
-    int       fin;                  /* a reader has claimed the pending step: its boundary and skip are final ... */
-    int64_t   fin_at, fin_skip;     /* ... these: a later change of the step only moves the lag from that boundary on */
-    struct {                        /* the slot's tracks */
-        int     used;
-        int64_t done_seq, active_wc;            /* a reader: taken up to, last seen with sound (wall) */
-        int64_t head, head_wc;                  /* the newest label on air, when it was placed (wall) */
-        unsigned head_ep;                        /* ... its timeline */
-    } rd[PTV_TLS_RD];
-} PtvTlSched;
+    int       init;                 /* the lock exists */
+    int64_t   span;                 /* the longest audio frame of its readers (us) */
+    struct PtvLagTab {
+        int64_t   lag0;
+        int       n;
+        PtvLagSeg seg[PTV_LAG_SEGS];
+    } t;
+} PtvLagMap;
 
 typedef struct AudioState {
     AVThreadMessageQueue *audio_q;
@@ -1466,13 +1452,7 @@ typedef struct AudioState {
     _Atomic int64_t *tl_nlag, *tl_at, *tl_ahead;  /* the lag after a boundary, the boundary, the sound's head */
     _Atomic int64_t *tl_alim;                     /* ... the sound's content bound (mosaic): decoded frames past it park */
     _Atomic int64_t *tl_skip;                     /* ... content the picture skipped before the boundary (dropped) */
-    unsigned         tl_ep;                       /* 2.4 T-643: the timeline of the last decoded frame (writer) */
-    unsigned         cv_ep;                       /* ... of what the source-format converter holds; ... */
-    int64_t          cv_end;                      /* ... the label its input ends at (ist_tb) */
-    unsigned         fg_ep;                       /* a classic track: the timeline of the sound last fed to the graph; ... */
-    int64_t          fg_end, fg_ep_end;           /* ... where that ends (label, us), where the timeline before it ended */
-    int              tl_rd;                       /* 2.4 T-643: a classic track's place in the schedule + 1 (0 = none) */
-    PtvTlSched      *tl_sched;                    /* 2.4 T-643: its slot's lag-step schedule (AFS readers, mosaic) */
+    PtvLagMap       *tl_map;                      /* 2.4 T-643: its slot's lag map (AFS readers, mosaic) */
     AVFrame         *apark[PTV_APARK];            /* ... the parked frames (FIFO ring), oldest at apark_h */
     int              apark_h, apark_n;
     int64_t          apark_drop_us, apark_log_wc;   /* 2.1 T-411 pre6: sound dropped from the full line; last log */
@@ -1868,7 +1848,7 @@ typedef struct Input {
                                               * from the picture (us; INT64_MAX = none) — the sound drops it too */
     _Atomic int64_t       tl_alim_us;        /* ... the newest content the sound MAY place (us; INT64_MAX = no bound):
                                               * the shown picture + the primed margin + 1 s while the cell advances */
-    PtvTlSched            tl_sched;          /* 2.4 T-643: the slot's lag-step records for the AFS readers (g_afs only) */
+    PtvLagMap             tl_map;            /* 2.4 T-643: the slot's lag map for the AFS readers (g_afs only) */
     int                   deferred;          /* 2.0.2 T-386: not live at the mosaic start — placeholder cell, silent
                                               * audio track, binds when its source arrives */
     int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (the first live sibling's) */
@@ -2364,8 +2344,6 @@ extern int g_afs;                                   /* PTV_AFS=1 */
 int     afs_init(AudioState *a);                    /* a->afs = 1 on success */
 void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
-void    ptv_tls_fed(AudioState *a, unsigned ep, int64_t end_us);   /* a classic track feeds its graph sound of timeline ep */
-void    ptv_tls_head(AudioState *a, int64_t head_us);   /* a classic track of a mosaic slot: its newest label placed */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
 void   *afs_reader_thread(void *arg);
 /* reader: what was put at out_samp — its label, the label edit and the door it was placed with, its edit generation */
@@ -2398,7 +2376,6 @@ int  ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt);
 void ptv_rsync_post_edit(DemuxArgs *d, int s, int64_t delta_us);
 void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t open_wc, int64_t open_pos,
                       int64_t open_vn, int64_t dpo);
-void ptv_tl_epoch(DemuxArgs *d, AVPacket *pkt);   /* 2.4 T-643: a released packet's timeline number (pkt->opaque) */
 int  ptv_tl_settling(DemuxArgs *d);
 int  ptv_tl_muted(DemuxArgs *d, int si);   /* 2.2.1 T-480: the stream is off the program clock, its packets not sent */
 extern int64_t g_gap_min_us;

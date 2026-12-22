@@ -1378,8 +1378,8 @@ static int audio_drain_fg(AudioState *a)
                     while (hd > cur && !atomic_compare_exchange_weak_explicit(a->tl_ahead, &cur, hd,
                                                                              memory_order_relaxed, memory_order_relaxed))
                         ;
-                    if (g_afs)
-                        ptv_tls_head(a, hd);
+                    if (g_afs && hd < cur - 1000000)           /* 2.4 T-643: the sound went back, its place with it */
+                        atomic_store_explicit(a->tl_ahead, hd, memory_order_relaxed);
                 }
             }
             /* pre20 fix round (F1): MONOTONIC EMISSION GUARD. A re-anchor that retired a
@@ -2282,38 +2282,6 @@ static int vonly_outage(int64_t now)
     return vr && ar && now - vr >= 500000 && now - ar < 1000000;
 }
 
-/* 2.4 T-643 (g_afs): the source's timeline changes (ptv_tl_epoch) — what the converter holds of the one before goes out
- * under its own number and label, the converter starts anew */
-static int cv_drain(AudioState *a, const AVFrame *in)
-{
-    int64_t  held_us = swr_get_delay(a->cv_swr, 1000000);
-    AVFrame *cv;
-    int      n, ret, he = a->cv_hold_end;
-    if (held_us <= 0)
-        return 0;
-    if (!(cv = av_frame_alloc()))
-        return AVERROR(ENOMEM);
-    av_frame_copy_props(cv, in);
-    cv->opaque      = (void *)(uintptr_t)a->cv_ep;
-    cv->format      = a->fg_in_fmt;
-    cv->sample_rate = a->fg_in_rate;
-    av_channel_layout_copy(&cv->ch_layout, &a->fg_in_chl);
-    cv->nb_samples  = swr_get_out_samples(a->cv_swr, 0) + 64;
-    if ((ret = av_frame_get_buffer(cv, 0)) >= 0 && a->cv_end != AV_NOPTS_VALUE &&
-        (n = swr_convert(a->cv_swr, cv->extended_data, cv->nb_samples, NULL, 0)) > 0) {
-        cv->nb_samples = n;
-        cv->pts = cv->best_effort_timestamp = a->cv_end - av_rescale_q(held_us, AV_TIME_BASE_Q, a->ist_tb);
-        cv->duration = av_rescale_q(n, (AVRational){ 1, a->fg_in_rate }, a->ist_tb);
-        a->cv_hold_end = 0;                        /* (the source frame's own decision stays with it) */
-        a->cv_feeding  = 1;
-        ret = audio_feed(a, cv);
-        a->cv_feeding  = 0;
-        a->cv_hold_end = he;
-    }
-    av_frame_free(&cv);
-    return ret < 0 ? ret : swr_init(a->cv_swr);
-}
-
 /* convert one source frame to the graph's input and feed it. Its label = the source label minus what the converter
  * still holds (the output starts that much earlier in source time). */
 static int cv_feed(AudioState *a, const AVFrame *in)
@@ -2321,14 +2289,6 @@ static int cv_feed(AudioState *a, const AVFrame *in)
     AVFrame *cv;
     int64_t held_us;
     int n, ret;
-    if (g_afs && in->opaque) {
-        unsigned ep = (uintptr_t)in->opaque;
-        if (a->cv_ep && ep != a->cv_ep && (ret = cv_drain(a, in)) < 0)
-            return ret;
-        a->cv_ep  = ep;
-        a->cv_end = in->pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
-                    in->pts + av_rescale_q(in->nb_samples, (AVRational){ 1, in->sample_rate }, a->ist_tb);
-    }
     cv = av_frame_alloc();
     if (!cv)
         return AVERROR(ENOMEM);
@@ -3196,8 +3156,6 @@ graph_in:
             }
             a->acomp_exp_us = inus + (frame->sample_rate > 0 ?
                 av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
-            if (g_afs && a->tl_sched)              /* 2.4 T-643: a mosaic track on the classic path */
-                ptv_tls_fed(a, frame->opaque ? (unsigned)(uintptr_t)frame->opaque : a->fg_ep, a->acomp_exp_us);
         }
         if (g_diag && frame->pts != AV_NOPTS_VALUE) {   /* [PTV-ASTEP] pre-graph label-step detector */
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
@@ -3859,8 +3817,6 @@ static void adec_error(AudioState *a, int err)
  * decoders (option not found). Call before avcodec_open2 (read per-frame either way). */
 void ptv_adec_opts(AVCodecContext *dec)
 {
-    if (g_afs && dec)
-        dec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;   /* 2.4 T-643: the timeline number (ptv_tl_epoch) */
     if (!g_tolerant_dec)               /* 1.0.1-pre19.1: PTV_NO_TOLERANT_DEC=1 = strict lavc (pre-#38) */
         return;
     if (dec && dec->priv_data)
@@ -4322,8 +4278,6 @@ void *audio_thread(void *arg)
             if (ret < 0) { adec_error(a, ret); ret = 0; break; }   /* 1.0.1: drop + continue (was: silent thread death) */
             a->wd_frame_us = av_gettime_relative();
             a->wd_pkts     = 0;
-            if (g_afs && frame->opaque)
-                a->tl_ep = (unsigned)(uintptr_t)frame->opaque;
             if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)   /* pre15 E6: demux-visible decode watermark (NBS discriminator) */
                 atomic_store_explicit(&g_adec_frame_wc[a->dbg_k], a->wd_frame_us,
                                       memory_order_relaxed);
@@ -4426,7 +4380,7 @@ int audio_encode_push_afs(AudioState *a, AVFrame *frame)
 }
 
 /* where the sound of label lab_us goes, relative to lab - h0: single input D of its own label (the phase: afs_vph_us). A
- * mosaic slot's lag comes from its schedule only (PtvTlSched) */
+ * mosaic slot's lag comes from its lag map only (PtvLagMap) */
 int64_t afs_door_us(AudioState *a, int64_t lab_us)
 {
     int64_t d = 0;
