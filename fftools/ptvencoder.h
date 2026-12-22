@@ -564,6 +564,7 @@ typedef struct VideoHold {
  * 0.04s blank-gap median that the wire does not show (reader-independent: max 3.24s, unchanged
  * by this rule). Read the page addresses off the wire, or use CCExtractor. */
 #define PTV_CC_MIN_DISPLAY_US 1200000
+#define PTV_DLV_HOLD_S 60                       /* 2.3 T-583: seconds of audio-ahead the gate FIFO holds (labels as sent) */
 #define PTV_CC_QUIET_US        60000000  /* captions absent this long while A53 keeps arriving
                                           * => one [PTV-CC] QUIET line (and one on recovery) */
 
@@ -1333,6 +1334,8 @@ typedef struct AudioState {
     int64_t          hring_d[PTV_HRING];
     int64_t          hring_dcur;
     int              hring_dset;
+    int              door_far;                 /* 2.3.0 T-664: the frame at the door lies far ahead of the house, no D covers it */
+    int64_t          door_far_wc;              /* ... last log, wall */
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
     /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds, at door positions that follow where the video is

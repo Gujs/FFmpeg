@@ -2110,6 +2110,36 @@ static int64_t vph_door(AudioState *a, const AVFrame *frame)
     return a->vph_us;
 }
 
+/* 2.3.0 T-664: the door's upper bound, the counterpart of its lower one (what lies behind the front is trimmed): sound is
+ * never placed further ahead of the house than the clock lets a picture run ("resync: picture far ahead of the house").
+ * A source back on a clock hours ahead: the picture's resync writes the new D from the first picture's label, but a frame
+ * read before that write (T-637 keeps the D of its read), or labelled a few ms before that picture, still found the old D:
+ * placed 9091 s ahead, aresample padded it with silence until its buffer was full (46 min) and the track stayed dark after
+ * the source was back (cow-1 FaithNFreedom_TV 2026-12-21, glo-1 Nilo_Filmes 10:46-11:32). Such a frame takes the newest D
+ * if that puts it within the bound. If no D does, no program decision covers it yet: above the audio lead the delivery
+ * gate can hold it is not played (door_far, the fill goes on); below that it is a lead the source labels, as sent. */
+static void door_ahead(AudioState *a, int64_t lab)
+{
+    int64_t pos = atomic_load_explicit(&g_house_out_us, memory_order_relaxed), h0, lead, x, dn;
+    a->door_far = 0;
+    if (a->nbs_feeding || pos <= 0 || !a->h0 || !a->h0_lock)
+        return;
+    pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
+    if (h0 == AV_NOPTS_VALUE)
+        return;
+    lead = FFMAX3(atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed),
+                  atomic_load_explicit(&g_bank_us, memory_order_relaxed),
+                  (int64_t)g_curt.cur_sp * atomic_load_explicit(&g_house_tick_us, memory_order_relaxed)) + 2000000;
+    x = lab + (g_aglue_ms > 0 ? a->glue_off_us : 0) - h0 - pos;      /* ahead of the house, D not counted */
+    if (x + a->hsg_hs <= lead)
+        return;
+    dn = ptv_pmap_us(AV_NOPTS_VALUE);
+    if (llabs(x + dn) <= lead)
+        a->hsg_hs = dn;
+    else if (x + a->hsg_hs > lead + PTV_DLV_HOLD_S * 1000000LL)
+        a->door_far = 1;
+}
+
 /* 2.0.0 T-321: the house_skew a real frame meets at the graph door. A short source gap (no hold) ends at the door
  * before it ends on air: the returning audio arrives while the video still repeats frames through the gap, so
  * house_skew carries that dup run (2 s flaps: +600 ms); ~1.6 s later the video shows the post-gap content, house_skew
@@ -2127,6 +2157,7 @@ static int64_t hs_door(AudioState *a, const AVFrame *frame, int64_t hs, int64_t 
      * decision, so there is nothing to keep over a short gap and nothing to freeze in a video-only hold */
     if (pm_on(a)) {
         a->hsg_hs = a->hring_dset ? a->hring_dcur : ptv_pmap_us(lab);   /* T-637: a kept frame keeps its read's D */
+        door_ahead(a, lab);
         return a->hsg_hs;
     }
     if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
@@ -2945,6 +2976,22 @@ graph_in:
             if (g_vphase && !a->multiview)          /* 2.2.2 T-499: + the shown picture's sub-frame phase */
                 sk += vph_door(a, frame);
             if (sk) frame->pts += av_rescale_q(sk, AV_TIME_BASE_Q, a->ist_tb);
+            if (a->door_far) {                  /* T-664: no program decision covers this frame: silence until one does */
+                int64_t fw = av_gettime_relative();
+                a->door_far = 0;
+                if (!a->door_far_wc || fw - a->door_far_wc > 60000000) {
+                    a->door_far_wc = fw;
+                    av_log(NULL, AV_LOG_WARNING, "[PTV-ADISC] a%d(in%d) sound labelled far ahead of the house (%.1f s) — "
+                           "not played, silence until the program map covers it\n", a->dbg_k, a->dbg_in,
+                           (av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q) -
+                            (a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : 0)) / 1e6);
+                }
+                if (a->gs_ok) {                 /* T-478: not played — not the track's last arrival */
+                    a->glue_raw_last_us = a->gs_raw; a->glue_raw_dur_us = a->gs_dur; a->glue_wall_last_us = a->gs_wall;
+                }
+                nbs_fill_quantum(a);
+                return 0;
+            }
         }
         /* 1.0.1-pre14 steer bus (§5 rule 1): the corrector's cumulative trim, injected at the
          * SAME single graph-door site as glue_off/house_skew — aresample=async
