@@ -2343,7 +2343,7 @@ void *cc_thread(void *arg);   /* -cc_extract emitter: lives here for content_ind
 void *audio_thread(void *arg);
 /* 2.4 T-643 slice 1: audio frame sync (ptvencoder_afs.c) */
 extern int g_afs;                                   /* PTV_AFS=1 */
-int     afs_init(AudioState *a);                    /* a->afs = 1 on success */
+int     afs_init(AudioState *a);                    /* all of the reader's allocations; < 0 = it cannot start */
 void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */

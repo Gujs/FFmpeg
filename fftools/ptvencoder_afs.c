@@ -208,22 +208,49 @@ static void fifo_clear(AfsFifo *q)
     av_freep(&q->it);
 }
 
+/* all the reader needs to start: a failure here ends the start-up, not one track of a running channel */
 int afs_init(AudioState *a)
 {
+    int       fs = a->frame_size > 0 ? a->frame_size : 1024, rate = a->fg_in_rate, ret;
     AfsState *st = av_mallocz(sizeof(*st));
     if (!st)
         return AVERROR(ENOMEM);
-    st->ring.it = av_calloc(AFS_CAP_ITEMS, sizeof(AfsItem));
-    st->q.it    = av_calloc(AFS_CAP_ITEMS, sizeof(AfsItem));
-    if (!st->ring.it || !st->q.it || pthread_mutex_init(&st->lock, NULL)) {
-        av_freep(&st->ring.it);
-        av_freep(&st->q.it);
+    if ((ret = pthread_mutex_init(&st->lock, NULL))) {
         av_free(st);
-        return AVERROR(ENOMEM);
+        return AVERROR(ret);
     }
-    a->afs_st = st;
-    a->afs    = 1;
+    a->afs_st    = st;
+    st->dwell_p  = -1;
+    st->fade_len = FFMIN(rate / 200, fs);
+    st->ring.it  = av_calloc(AFS_CAP_ITEMS, sizeof(AfsItem));
+    st->q.it     = av_calloc(AFS_CAP_ITEMS, sizeof(AfsItem));
+    st->scr      = av_frame_alloc();
+    if (!st->ring.it || !st->q.it || !st->scr) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    if ((ret = swr_alloc_set_opts2(&st->swr, &a->fg_in_chl, a->fg_in_fmt, rate, &a->fg_in_chl, a->fg_in_fmt, rate, 0,
+                                   NULL)) < 0 ||
+        (ret = av_opt_set_int(st->swr, "swr_flags", SWR_FLAG_RESAMPLE, 0)) < 0 || (ret = swr_init(st->swr)) < 0)
+        goto fail;
+    st->scr->format      = a->fg_in_fmt;
+    st->scr->sample_rate = rate;
+    st->scr->nb_samples  = fs;
+    if ((ret = av_channel_layout_copy(&st->scr->ch_layout, &a->fg_in_chl)) < 0 ||
+        (ret = av_frame_get_buffer(st->scr, 0)) < 0)
+        goto fail;
+    if (!(st->tail = av_frame_clone(st->scr))) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    if ((ret = av_frame_make_writable(st->tail)) < 0)
+        goto fail;
     return 0;
+fail:
+    av_log(NULL, AV_LOG_ERROR, "[PTV-AFS] a%d(in%d) the audio frame sync cannot start: %s\n", a->dbg_k, a->dbg_in,
+           av_err2str(ret));
+    afs_free(a);
+    return ret;
 }
 
 void afs_free(AudioState *a)
@@ -233,6 +260,9 @@ void afs_free(AudioState *a)
         return;
     fifo_clear(&st->ring);
     fifo_clear(&st->q);
+    swr_free(&st->swr);
+    av_frame_free(&st->scr);
+    av_frame_free(&st->tail);
     pthread_mutex_destroy(&st->lock);
     av_freep(&a->afs_st);
 }
@@ -581,8 +611,9 @@ static void map_read(AudioState *a, AfsState *st, int64_t P)
     st->tab = a->tl_map->t;
     pthread_mutex_unlock(&a->tl_map->lock);
     if (st->back != st->tab.back) {
+        int64_t keep = st->turn < 0 ? P : P + 2 * a->fg_in_rate;
+        st->keep = st->run && st->taken < st->back ? FFMIN(st->keep, keep) : keep;   /* on an old copy: not renewed */
         st->back = st->tab.back;
-        st->keep = st->turn < 0 ? P : P + 2 * a->fg_in_rate;
         st->turn = st->turn < 0 ? 0 : 1;
     }
     if (!st->run)
@@ -1106,18 +1137,6 @@ void *afs_reader_thread(void *arg)
            "at its label, holes silent (the door, the fills, the corrector and the post-event sync check are off)\n",
            a->dbg_k, a->dbg_in, fs);
     a->afs_base_samp = 0;
-    st->dwell_p  = -1;
-    st->fade_len = FFMIN(rate / 200, fs);
-    if (swr_alloc_set_opts2(&st->swr, &a->fg_in_chl, a->fg_in_fmt, rate, &a->fg_in_chl, a->fg_in_fmt, rate, 0, NULL) < 0 ||
-        av_opt_set_int(st->swr, "swr_flags", SWR_FLAG_RESAMPLE, 0) < 0 || swr_init(st->swr) < 0 ||
-        !(st->scr = av_frame_alloc()))
-        goto fail;
-    st->scr->format      = a->fg_in_fmt;
-    st->scr->sample_rate = rate;
-    st->scr->nb_samples  = fs;
-    if (av_channel_layout_copy(&st->scr->ch_layout, &a->fg_in_chl) < 0 || av_frame_get_buffer(st->scr, 0) < 0 ||
-        !(st->tail = av_frame_clone(st->scr)) || av_frame_make_writable(st->tail) < 0)
-        goto fail;
     while (!anchor_read(&w, &hu, &pt, &td)) {        /* the house clock has not ticked yet */
         eof = take_ring(a, st);
         if (atomic_load_explicit(&anc_end, memory_order_acquire)) {
@@ -1207,9 +1226,6 @@ finish:
            st->late_samp * 1000.0 / rate, (st->ovf_samp + st->qovf_samp) * 1000.0 / rate, AFS_CAP_SEC,
            st->end_samp * 1000.0 / rate, st->resets, st->steps, st->max_ppm, st->tail_drop * 1000.0 / rate,
            st->bsteps, st->skip_samp * 1000.0 / rate, st->meta_lost);
-    swr_free(&st->swr);
-    av_frame_free(&st->scr);
-    av_frame_free(&st->tail);
     for (i = 0; i < a->n_out; i++) {                 /* EOF marker to each muxer */
         AVPacket *e = NULL;
         av_thread_message_queue_send(a->mux_q[i], &e, 0);

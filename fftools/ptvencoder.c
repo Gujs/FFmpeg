@@ -6984,11 +6984,15 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
      * none */
     for (k = 0; k < n_audio; k++)
         as[k].afs = g_afs && as[k].use_fg && as[k].afg && as[k].afsrc && as[k].fg_in_rate == as[k].out_rate;
-    for (k = 0; multiview && k < n_audio; k++) {
-        int j, all = 1;
-        for (j = 0; j < n_audio; j++)
-            all &= asrc_in[j] != asrc_in[k] || as[j].afs;
-        if (all && !inputs[asrc_in[k]].tl_map.on) {
+    for (k = 0; g_afs && k < n_audio; k++) {
+        int j;
+        for (j = 0; j < n_audio && (as[j].afs || (multiview ? asrc_in[j] != asrc_in[k] : j != k)); j++)
+            ;                                       /* the first track that keeps this one from it */
+        if (j == k)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) cannot use the audio frame sync (%s) — %s on the classic "
+                   "path\n", k, asrc_in[k], as[k].use_fg ? "its filter graph is not at the output rate" :
+                   "it has no audio filter graph", multiview ? "all tracks of this slot stay" : "this track stays");
+        if (j == n_audio && multiview && !inputs[asrc_in[k]].tl_map.on) {
             if ((ret = AVERROR(pthread_mutex_init(&inputs[asrc_in[k]].tl_map.lock, NULL))) < 0) goto end;
             inputs[asrc_in[k]].tl_map.on = 1;
         }
