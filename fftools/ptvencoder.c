@@ -6999,6 +6999,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     }
     for (k = 0; k < n_audio; k++) {
         as[k].afs &= !multiview || inputs[asrc_in[k]].tl_map.on;
+        g_rsx.afs_on[k] = as[k].afs;
         if (as[k].afs && (ret = afs_init(&as[k])) < 0) goto end;
     }
 

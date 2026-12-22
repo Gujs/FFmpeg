@@ -4324,7 +4324,9 @@ void *audio_thread(void *arg)
         if (pkt && (pkt->flags & PTV_PKT_FLAG_RELABEL))
             a->rl_armed = 1;                     /* 2.0.1 T-087: the next decoded frame starts the seam */
         if (pkt)
-            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP);   /* T-656: all its frames are received below */
+            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP);   /* T-656: all its frames are received below; the AAC, AC-3
+                                                                 * and MPEG decoders hold none back (one that does: Opus,
+                                                                 * at most one frame carries its successor's) */
         ret = avcodec_send_packet(a->dec, pkt);
         av_packet_free(&pkt);
         if (ret < 0 && ret != AVERROR(EAGAIN))   /* 1.0.1: decode errors surface here too (eager decode) — count/log them */

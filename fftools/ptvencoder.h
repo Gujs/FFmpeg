@@ -360,6 +360,7 @@ typedef struct RsyncSense {
      * own (the timeline's rep_big: placed by design, no desync), and the input's [PTV-TL] event number. The slot's
      * demux thread writes both (ptv_tl_ingest) */
     _Atomic int64_t eo_us[PTV_MAX_AUDIO];
+    int             afs_on[PTV_MAX_AUDIO];  /* 2.4 T-656: the track runs the audio frame sync (set before any thread) */
     _Atomic int     chk_air[PTV_MAX_AUDIO]; /* 2.4 T-656 (AFS): a step of the labels of the sound leaving the graph (the
                                              * track's reader) is not answered: no lipsync= */
     _Atomic int64_t tl_ev[PTV_MAX_INPUT];
@@ -2406,6 +2407,7 @@ int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs)
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);
+int  ptv_tl_in_question(const DemuxArgs *d, int si);
 int  ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt);
 void ptv_rsync_post_edit(DemuxArgs *d, int s, int64_t delta_us);
 void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t open_wc, int64_t open_pos,
