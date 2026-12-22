@@ -1074,6 +1074,7 @@ typedef struct AudioState {
     int64_t          fg_swr_delay_max_ms;          /* running peak of swr_get_delay for observability */
     AVFilterGraph   *afg;                         /* -af present: abuffer -> chain -> abuffersink */
     AVFilterContext *afsrc, *afsink;
+    int64_t          fg_end_us;             /* T-665: where the last sound that went into this graph ends (door label); NOPTS = new graph */
     int              use_fg;
     /* Audio input-format reconfig (ported from legacy 0003 fftools/ffmpeg_filter.c). The -af graph /
      * swr is built once for the source's initial params; if the source then changes channel layout /
