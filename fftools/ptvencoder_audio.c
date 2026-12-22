@@ -2324,6 +2324,37 @@ static int cv_feed(AudioState *a, const AVFrame *in)
 
 static int audio_feed(AudioState *a, AVFrame *frame);
 
+/* 2.3.0 T-665: the silence of a long forward step is fed here, not left to aresample. It pads the whole step into its own
+ * buffer, but gives it out only as more frames come in (measured: 1 s with the frame that stepped, 1 s and 2.6 s with the
+ * two after it). One frame placed 4.6 s ahead just before the program's D stepped back, the frames after it dropped behind
+ * the door: 3.5 s of silence stayed in the buffer, nothing was sent for 2.7 s (rich2997long-t389/sync_storm_2 at 78 s) */
+#define PTV_BRIDGE_US     500000                          /* shorter: aresample gives it out with the frame itself */
+#define PTV_BRIDGE_MAX_US (2000000LL * PTV_DLV_HOLD_S)    /* longer: no hole, a clock step nothing decided: as before */
+static int gap_bridge(AudioState *a, const AVFrame *like, int64_t from, int64_t to)
+{
+    int64_t left = av_rescale(to - from, like->sample_rate, 1000000), done = 0;
+    int ret = 0;
+    while (left > 0 && ret >= 0) {
+        AVFrame *s = av_frame_alloc();
+        if (!s)
+            return AVERROR(ENOMEM);
+        s->nb_samples  = FFMIN(left, 1024);
+        s->format      = like->format;
+        s->sample_rate = like->sample_rate;
+        s->pts         = av_rescale_q(from + av_rescale(done, 1000000, like->sample_rate), AV_TIME_BASE_Q, a->ist_tb);
+        if ((ret = av_channel_layout_copy(&s->ch_layout, &like->ch_layout)) >= 0 &&
+            (ret = av_frame_get_buffer(s, 0)) >= 0) {
+            av_samples_set_silence(s->extended_data, 0, s->nb_samples, s->ch_layout.nb_channels, s->format);
+            done += s->nb_samples;
+            left -= s->nb_samples;
+            if ((ret = av_buffersrc_add_frame(a->afsrc, s)) >= 0)
+                ret = audio_drain_fg(a);
+        }
+        av_frame_free(&s);
+    }
+    return ret;
+}
+
 /* T-637: feed one frame with its own ring D (NOPTS: none — a synthesized frame, or a frame read outside a hold); the
  * outer frame's D is restored after (the feeds nest: a held frame's replay, the silence a frame's pass synthesizes) */
 static int feed_with_d(AudioState *a, AVFrame *frame, int64_t d)
@@ -3156,6 +3187,7 @@ graph_in:
          * a house_skew or LAYERA step that reaches swr counts, by design). */
         if (frame->pts != AV_NOPTS_VALUE) {
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
+            int64_t gap0 = a->acomp_exp_us;
             if (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000) {
                 int64_t nowc = av_gettime_relative();
                 a->acomp_cnt++;
@@ -3168,6 +3200,9 @@ graph_in:
             }
             a->acomp_exp_us = inus + (frame->sample_rate > 0 ?
                 av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
+            if (gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US &&
+                (ret = gap_bridge(a, frame, gap0, inus)) < 0)
+                return ret;
         }
         if (g_diag && frame->pts != AV_NOPTS_VALUE) {   /* [PTV-ASTEP] pre-graph label-step detector */
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
