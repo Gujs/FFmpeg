@@ -484,7 +484,7 @@ typedef struct CushionRt {
     int64_t         tick_dur_us;        /* master video tick (us) */
     int             base_sp;            /* adaptive tier: BASE frame_q target (ticks) */
     int             raised_sp;          /* adaptive tier: RAISED frame_q target (ticks) */
-    int             cur_sp;             /* adaptive tier: current target (escalate-owned) */
+    _Atomic int     cur_sp;             /* adaptive tier: current target (escalate-owned; T-664: read by the demux and audio threads too) */
     int64_t         bank_advise_us;     /* v0.9.14: rate-limit for the at-ceiling advisory */
     pthread_mutex_t lock;               /* cold path: events are seconds-to-hours apart */
 } CushionRt;
