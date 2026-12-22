@@ -627,7 +627,7 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t, int64_t nw)
             s->chk_gone = 0;
         } else if (s->chk == TL_CHK_OPEN && (vmove || nw - s->chk_wc >= TL_CHK_MAX + (t->active ? TL_WIN_SIL_US : 0)))
             chk_unanswered(d, t, i, vmove ? "the video moved to another stream" : "no steady place against the pictures "
-                           "in 20 s");
+                           "in time");
         if (ro != t->reop_wc || vmove)
             s->skew_n = 0;
     }
