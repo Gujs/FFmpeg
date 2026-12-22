@@ -270,6 +270,7 @@ typedef struct DlvGate {
 #define PTV_PKT_FLAG_SLOT_BIND (1 << 20)  /* 2.0.2 T-386: a deferred slot bound — pkt->opaque = PtvSlotBind (receiver frees) */
 #define PTV_PKT_FLAG_CC_ONLY (1 << 21)    /* 2.1 T-326: the EIA-608 data of a corrupt-discarded video packet (A53 side data);
                                            * dts = its dts step after the previous video packet, pts = its pts - dts */
+#define PTV_PKT_FLAG_STEP (1 << 22)       /* 2.4 T-656 (AFS): a step of this audio packet's labels is not answered */
 #define PTV_CC_PEND       8               /* T-326: such captions waiting for their place in display order */
 #define PTV_CC_PEND_BYTES 96              /* ... cc_data of one picture: up to 31 triplets */
 typedef struct PtvSlotBind { AVCodecParameters *par; AVRational tb, avg; } PtvSlotBind;
@@ -359,8 +360,8 @@ typedef struct RsyncSense {
      * own (the timeline's rep_big: placed by design, no desync), and the input's [PTV-TL] event number. The slot's
      * demux thread writes both (ptv_tl_ingest) */
     _Atomic int64_t eo_us[PTV_MAX_AUDIO];
-    _Atomic int     chk[PTV_MAX_AUDIO];     /* 2.4 T-656 (AFS): a step of the labels of the sound sent now is not answered */
-    _Atomic int     chk_air[PTV_MAX_AUDIO]; /* ... of the sound leaving the graph (the track's reader): no lipsync= */
+    _Atomic int     chk_air[PTV_MAX_AUDIO]; /* 2.4 T-656 (AFS): a step of the labels of the sound leaving the graph (the
+                                             * track's reader) is not answered: no lipsync= */
     _Atomic int64_t tl_ev[PTV_MAX_INPUT];
     /* 2.2.1 T-488: the averaged sensor's calibration — set at every post-event sync check verdict (single input) to the
      * difference between it and the verdict, so the corrector and lipsync= start each event where the verdict left the
@@ -1317,6 +1318,7 @@ typedef struct AudioState {
     int64_t          rl_n;                            /* bins written so far */
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
+    int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded */
     int              rl_armed;                        /* a flagged packet was sent: the next frame starts the seam */
     int              rl_pend;                         /* 1 = demux erase pending, 2 = graph-door (AGLUE) erase pending */
     int64_t          rl_pos, rl_S_us, rl_wc, rl_seq;  /* seam bin, erased step, wall time, demux sequence */

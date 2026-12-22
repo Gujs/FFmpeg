@@ -2834,6 +2834,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                             if (av_frame_get_buffer(z, 0) >= 0) {
                                 av_samples_set_silence(z->extended_data, 0, n, z->ch_layout.nb_channels, z->format);
                                 z->pts = z->best_effort_timestamp = av_rescale_q(at, AV_TIME_BASE_Q, a->ist_tb);
+                                z->opaque = q[0]->opaque;
                                 qret = feed_with_d(a, z, AV_NOPTS_VALUE);   /* T-637: synthesized, no ring D */
                             }
                             av_frame_free(&z);
@@ -3774,6 +3775,7 @@ static int audio_push(AudioState *a, AVFrame *frame)
         if (ts == AV_NOPTS_VALUE)
             return 0;
         a->dbg_last_src = ts;
+        frame->opaque = a->afs_step ? a : NULL;    /* T-656: on the frame, a format switch parks frames before the ring */
         return audio_feed(a, frame);
     }
     /* Audio anchors to the FIRST VIDEO frame (h0, set by the video decode thread) so
@@ -4321,6 +4323,8 @@ void *audio_thread(void *arg)
         if (!a->wd_frame_us) a->wd_frame_us = av_gettime_relative();   /* seed at first packet */
         if (pkt && (pkt->flags & PTV_PKT_FLAG_RELABEL))
             a->rl_armed = 1;                     /* 2.0.1 T-087: the next decoded frame starts the seam */
+        if (pkt)
+            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP);   /* T-656: all its frames are received below */
         ret = avcodec_send_packet(a->dec, pkt);
         av_packet_free(&pkt);
         if (ret < 0 && ret != AVERROR(EAGAIN))   /* 1.0.1: decode errors surface here too (eager decode) — count/log them */

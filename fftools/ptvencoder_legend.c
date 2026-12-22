@@ -285,9 +285,7 @@ void ptv_print_log_legend(void)
         "             (video EMA(out−src) + demux edit ledger vs audio ledger m_a) — sees\n"
         "             relabel-erases, wrong glues and parked resampler slip; shared latency (hs)\n"
         "             cancels; an ADOPTED clock of its own ([PTV-TL] offset adopted) is excluded. `--` = a side not flowing, the track filled with silence (afill=)\n"
-        "             or (2.0.2, single input) the source STALLED — no content to compare; under PTV_AFS also for\n"
-        "             sound with a step of its own labels not answered ([PTV-TL] 'to be checked' .. 'was a relabel' /\n"
-        "             'was sound sent twice'; after 'is not answered' it stays, the sound may be off by that step).\n"
+        "             or (2.0.2, single input) the source STALLED — no content to compare.\n"
         "             On mv each track pairs against ITS OWN\n"
         "             slot's video (aK: prefix always; track→slot map = the startup [PTV-RSYNC]\n"
         "             tracks: line). 1.0.1-pre11: the slip probe is scoped to the async-aresample\n"
@@ -297,7 +295,13 @@ void ptv_print_log_legend(void)
         "             Soak-CERTIFIED vs the external oracle 2026-07-16 (Δ12-21ms on real excursions,\n"
         "             both signs human-verified, NTSC 24h flat) — the corrector's gate condition.\n"
         "             PTV_RSYNC_SENSE=0 disables the sensor AND the pre15 realization tripwire\n"
-        "             (both modes). Components: [PTV-RSYNC] under PTV_DIAG.\n"
+        "             (both modes). Components: [PTV-RSYNC] under PTV_DIAG.\n");
+    if (getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1)       /* 2.4 T-656 (printed before g_afs is set) */
+        av_log(NULL, AV_LOG_INFO,
+            "             PTV_AFS=1: `--` also for sound with a step of its own labels not answered ([PTV-TL] 'to be\n"
+            "             checked' .. 'was a relabel' / 'was sound sent twice' / 'was taken back'; after 'is not\n"
+            "             answered' it stays, the sound may be off)\n");
+    av_log(NULL, AV_LOG_INFO,
         "  corr       (1.0.1-pre14, only when nonzero/engaged) residual-sync\n"
         "             CORRECTOR cumulative resampler trim (ms; `*` = actively integrating). The\n"
         "             actuation half of the supervisor: when the sensor's R dwells outside ±40ms\n"
