@@ -2430,7 +2430,6 @@ static void hring_flush(AudioState *a)
 static int audio_feed(AudioState *a, AVFrame *frame)
 {
     uint8_t **out = NULL;
-    int64_t cv_exp = AV_NOPTS_VALUE;               /* T-665: the door's expected label across a converter switch */
     int out_max, got, ret = 0;
     int hold_end = 0;                              /* T-640 */
     if (a->cv_feeding && !a->hold_feeding && !a->nbs_feeding) {
@@ -3059,7 +3058,7 @@ graph_in:
          * rest keeps its labels (what aresample's hard compensation does above 30 ms, for any size up to 1 s).
          * A frame wholly inside the overlap is dropped. */
         if (a->cv_trim_left > 0 && frame->pts != AV_NOPTS_VALUE && frame->sample_rate > 0) {
-            int64_t exp = cv_exp = a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : a->cv_trim_exp_us;
+            int64_t exp = a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : a->cv_trim_exp_us;
             int64_t ov  = exp - av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
             int64_t k   = ov > 0 && ov <= 1000000 ? av_rescale(ov, frame->sample_rate, 1000000) : 0;
             a->cv_trim_left--;
@@ -3190,17 +3189,17 @@ graph_in:
          * a house_skew or LAYERA step that reaches swr counts, by design). */
         if (frame->pts != AV_NOPTS_VALUE) {
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
-            /* T-665: a converter switch re-anchors (no expected label), its graph goes on where it was */
-            int64_t gap0 = a->acomp_exp_us != AV_NOPTS_VALUE ? a->acomp_exp_us : cv_exp;
+            /* T-665: against the graph's own end — acomp_exp_us is cleared at every deliberate step, the graph goes on */
+            int64_t gap0 = a->fg_end_us;
             int bridge = gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US;
-            if (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000) {
+            if (bridge || (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000)) {
                 int64_t nowc = av_gettime_relative();
                 a->acomp_cnt++;
                 if (a->acomp_log_us == 0 || nowc - a->acomp_log_us >= 10000000) {
                     a->acomp_log_us = nowc;
                     av_log(NULL, AV_LOG_WARNING,
                            "[PTV-ACOMP] a%d(in%d) input pts step %+"PRId64"ms — %s (total %"PRId64")\n",
-                           a->dbg_k, a->dbg_in, (inus - a->acomp_exp_us) / 1000, bridge ? "filled with silence" :
+                           a->dbg_k, a->dbg_in, (inus - (bridge ? gap0 : a->acomp_exp_us)) / 1000, bridge ? "filled with silence" :
                            "swr hard compensation likely (click risk)", a->acomp_cnt);
                 }
             }
@@ -3208,6 +3207,7 @@ graph_in:
                 av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
             if (bridge && (ret = gap_bridge(a, frame, gap0, inus)) < 0)
                 return ret;
+            a->fg_end_us = a->acomp_exp_us;
         }
         if (g_diag && frame->pts != AV_NOPTS_VALUE) {   /* [PTV-ASTEP] pre-graph label-step detector */
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
@@ -4424,6 +4424,7 @@ int build_audio_filter(AudioState *a, AVCodecContext *adec, AVRational tb,
              tb.num, tb.den, a->fg_in_rate,
              av_get_sample_fmt_name(a->fg_in_fmt), chl);
     if ((ret = avfilter_graph_create_filter(&a->afsrc, bsrc, "in", args, NULL, a->afg)) < 0) goto end;
+    a->fg_end_us = AV_NOPTS_VALUE;
     if ((ret = avfilter_graph_create_filter(&a->afsink, bsink, "out", NULL, NULL, a->afg)) < 0) goto end;
 
     av_channel_layout_describe(&a->out_chl, outchl, sizeof outchl);   /* -ac:a:N target layout */
