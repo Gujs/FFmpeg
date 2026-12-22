@@ -1334,7 +1334,7 @@ typedef struct AudioState {
     int64_t          hring_d[PTV_HRING];
     int64_t          hring_dcur;
     int              hring_dset;
-    int              door_far;                 /* 2.3.0 T-664: the frame at the door lies far ahead of the house, no D covers it */
+    int64_t          door_far;                 /* 2.3.0 T-664: the frame at the door lies this far ahead of the house (us) and no D covers it; 0 = no */
     int64_t          door_far_wc;              /* ... last log, wall */
     int              nbs_feeding;                     /* inside nbs_fill_quantum's feed loop */
     int              nbs_fills;                       /* quanta synthesized this run (observability) */
