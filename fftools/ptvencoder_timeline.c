@@ -513,7 +513,8 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
  * OPEN               a reading, the answer at reference + S (2 s at most)      NONE, one repair by -S
- * OPEN               20 s (any packet of the input, its own sound may be gone) UNANSWERED, one warning
+ * OPEN               20 s (any packet of the input, its own sound may be gone) UNANSWERED, one warning; an open window is
+ *                                                                              decided first, its step counts
  * UNANSWERED         anything but a reopen                                     UNANSWERED
  * A source that steps every < 20 s keeps the question open: accepted. Its labels go out as sent, lipsync= says --, one line
  * per step; a limit from the first step would end in UNANSWERED for good what the next quiet 6.5 s can still answer.
@@ -624,7 +625,7 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t, int64_t nw)
                        "forgotten\n", d->rsync_slot, i, s->chk_s / 1e6);
             s->chk      = TL_CHK_NONE;
             s->chk_gone = 0;
-        } else if (s->chk == TL_CHK_OPEN && (vmove || nw - s->chk_wc >= TL_CHK_MAX))
+        } else if (s->chk == TL_CHK_OPEN && (vmove || (nw - s->chk_wc >= TL_CHK_MAX && !t->active)))
             chk_unanswered(d, t, i, vmove ? "the video moved to another stream" : "no steady place against the pictures "
                            "in 20 s");
         if (ro != t->reop_wc || vmove)
@@ -718,11 +719,17 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event, int64
     for (i = 0; i < t->nst; i++) {
         TlStream *s = &t->st[i];
         int64_t end = AV_NOPTS_VALUE;
-        for (j = 0; j < t->nheld && end == AV_NOPTS_VALUE; j++) /* its old path goes on up to its step */
-            if (t->held[j].si == i && t->held[j].path == 1)
+        for (j = 0; j < t->nheld && end == AV_NOPTS_VALUE; j++) { /* its old path goes on up to its step */
+            if (t->held[j].si != i)
+                continue;
+            if (t->held[j].path == 1)
                 end = t->held[j].v;
-            else if (t->held[j].si == i && t->held[j].path == 0 && s->chk == TL_CHK_NONE)
-                skew_add(s, t->held[j].skew, t->held[j].v);
+            else if (t->held[j].path == 0) {
+                s->chk_gone = 0;               /* used up by this packet, not by the step behind it */
+                if (s->chk == TL_CHK_NONE)
+                    skew_add(s, t->held[j].skew, t->held[j].v);
+            }
+        }
         if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old)))
             chk_step(d, t, i, chk_own(t, i) - jv, s->chk_new ? end : AV_NOPTS_VALUE, nw);
         s->chk_new = 0;
