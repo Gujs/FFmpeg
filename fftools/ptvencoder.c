@@ -6896,7 +6896,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         as[k].tl_ahead   = n_input > 1 ? &inputs[asrc_in[k]].tl_ahead_us : NULL;
         as[k].tl_alim    = n_input > 1 ? &inputs[asrc_in[k]].tl_alim_us : NULL;
         as[k].tl_skip    = n_input > 1 ? &inputs[asrc_in[k]].tl_skip_us : NULL;
-        as[k].tl_ep      = 1;
+        as[k].tl_ep      = as[k].fg_ep = 1;
         as[k].tl_sched   = n_input > 1 ? &inputs[asrc_in[k]].tl_sched : NULL;   /* 2.4 T-643 */
         if (n_input > 1)
             atomic_store_explicit(&inputs[asrc_in[k]].tl_at_us, INT64_MAX, memory_order_relaxed);

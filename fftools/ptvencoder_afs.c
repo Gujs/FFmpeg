@@ -59,7 +59,7 @@ typedef struct AfsItem {
     int      gen;                   /* the writer's label-edit generation (the sensor re-seeds on a change) */
     int      afmt, reop;            /* the writer's format-switch / decoder-reopen counts (the phase term) */
     int      off;                   /* samples already used or dropped */
-    int      ep;                    /* its timeline (ptv_tl_epoch) */
+    unsigned ep;                    /* its timeline (ptv_tl_epoch) */
     int      fixed;                 /* part of it is fed or dropped: it belongs to a run */
 } AfsItem;
 
@@ -111,9 +111,9 @@ typedef struct AfsState {
     int      cr_valid;
     int      ev_on, ev_n;           /* fading into its point: samples of fade left */
     double   ev_g;                  /* ... the fade's gain now */
-    int      ep, sep;               /* the timeline of the sound on air (or next), of the schedule */
+    unsigned ep, sep;               /* the timeline of the sound on air (or next), of the schedule */
     int64_t  head, head_wc;         /* the newest label + edit placed (us), when (wall) */
-    int      head_ep;               /* ... its timeline */
+    unsigned head_ep;               /* ... its timeline */
     int64_t  skip_samp, bsteps, sched_lost, rebinds;   /* skipped with the picture (samples); lag steps taken; records
                                                         * missed (overwritten / retired); timeline rebinds */
     int64_t  rec_p[AFS_REC], rec_c[AFS_REC], rec_o[AFS_REC], rec_d[AFS_REC];
@@ -258,7 +258,7 @@ int afs_put(AudioState *a, const AVFrame *f)
     it.gen    = atomic_load_explicit(&a->afs_gen, memory_order_relaxed);
     it.afmt   = a->afmt_rebuilds;
     it.reop   = a->dec_reopens;
-    it.ep     = f->opaque ? (int)(intptr_t)f->opaque : a->tl_ep;
+    it.ep     = f->opaque ? (unsigned)(uintptr_t)f->opaque : a->tl_ep;
     pthread_mutex_lock(&st->lock);
     st->ovf_samp += fifo_room(&st->ring, f->nb_samples, (int64_t)AFS_CAP_SEC * a->fg_in_rate);
     fifo_push(&st->ring, &it);
@@ -296,6 +296,33 @@ int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, int64_t
     return 1;
 }
 
+/* does label lab (us, edit included) go on at end: within half a frame? */
+static int goes_on(const AudioState *a, int64_t lab, int64_t end)
+{
+    return llabs(lab - end) <= av_rescale(a->frame_size > 0 ? a->frame_size : 1024, 500000, a->fg_in_rate);
+}
+
+/* the queue's newest frame may have another timeline number than the one before it. A step in the labels is a new
+ * timeline. Labels that run on are the same sound, found out later to be on that timeline (ptv_tl_epoch): the number is
+ * that of the whole stretch, the run on air included if it reaches it — nothing is cut */
+static void renumber(AudioState *a, AfsState *st)
+{
+    AfsItem *it, *pv;
+    int      i;
+    for (i = st->q.n - 1; i > 0; i--) {
+        it = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
+        pv = &st->q.it[(st->q.head + i - 1) % AFS_CAP_ITEMS];
+        if (pv->ep == it->ep || !goes_on(a, it->lab_us + it->off_us, pv->lab_us + pv->off_us +
+                                         av_rescale(pv->f->nb_samples, 1000000, a->fg_in_rate)))
+            return;
+        pv->ep = it->ep;
+    }
+    it = fifo_front(&st->q);
+    if (it && st->run && it->ep != st->ep &&
+        goes_on(a, it->lab_us + it->off_us + av_rescale(it->off, 1000000, a->fg_in_rate), st->src_raw + st->src_off))
+        st->ep = it->ep;                                 /* (place_tick reads the schedule anew) */
+}
+
 /* take what the writer has appended; returns the eof flag (after the take) */
 static int take_ring(AudioState *a, AfsState *st)
 {
@@ -307,6 +334,7 @@ static int take_ring(AudioState *a, AfsState *st)
         fifo_pop(&st->ring, 0);
         st->qovf_samp += fifo_room(&st->q, it.f->nb_samples - it.off, cap);
         fifo_push(&st->q, &it);
+        renumber(a, st);
     }
     eof = st->eof;
     pthread_mutex_unlock(&st->lock);
@@ -441,8 +469,7 @@ static void meta_push(AudioState *a, AfsState *st, const AfsItem *it, int64_t la
 /* does frame it go on where the run's sound ends (within half a frame of its label, on its timeline)? Else a hole or a step */
 static int run_goes_on(AudioState *a, const AfsState *st, const AfsItem *it)
 {
-    return it->ep == st->ep && llabs(it->lab_us + it->off_us - (st->src_raw + st->src_off)) <=
-                               av_rescale(a->frame_size > 0 ? a->frame_size : 1024, 500000, a->fg_in_rate);
+    return it->ep == st->ep && goes_on(a, it->lab_us + it->off_us, st->src_raw + st->src_off);
 }
 
 /* the run's sound into dst [off, off + n): feeds the queue's next frames while they continue the run (within half a
@@ -616,8 +643,18 @@ static void sched_done(AudioState *a, AfsState *st)
     sched_sync(a, st);
 }
 
-/* a track of the slot on the classic path (no reader): the newest label it placed. Its timeline is the decoder's once the
- * placed labels went back with it (its graph still holds sound of the one before) */
+/* a track of the slot on the classic path (no reader) feeds its graph sound of timeline ep that ends at end_us */
+void ptv_tls_fed(AudioState *a, unsigned ep, int64_t end_us)
+{
+    if (ep != a->fg_ep) {
+        a->fg_ep     = ep;
+        a->fg_ep_end = a->fg_end;
+    }
+    a->fg_end = end_us;
+}
+
+/* ... the newest label it placed. The graph still holds sound of the timeline before: the first of the new one is where
+ * the placed labels go back, or pass all that was fed before it (a track that was silent meanwhile) */
 void ptv_tls_head(AudioState *a, int64_t head_us)
 {
     PtvTlSched *t = a->tl_sched;
@@ -633,8 +670,8 @@ void ptv_tls_head(AudioState *a, int64_t head_us)
         }
     if (a->tl_rd) {
         i = a->tl_rd - 1;
-        if (head_us < t->rd[i].head - 500000)
-            t->rd[i].head_ep = a->tl_ep;
+        if (head_us < t->rd[i].head - 500000 || head_us > a->fg_ep_end + 1000)
+            t->rd[i].head_ep = a->fg_ep;
         t->rd[i].head    = head_us;
         t->rd[i].head_wc = av_gettime_relative();
     }

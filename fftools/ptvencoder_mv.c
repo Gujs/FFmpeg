@@ -220,7 +220,7 @@ static void mv_tls_put(PtvTlSched *t, int64_t *at, int64_t *skip, int64_t lo, in
 
 /* ... the lag now; commit = the pending step's boundary is shown; ep = the pictures' new timeline (0 = the same): the
  * records of the old one are void */
-static void mv_tls_lag(PtvTlSched *t, int64_t lag, int commit, int ep)
+static void mv_tls_lag(PtvTlSched *t, int64_t lag, int commit, unsigned ep)
 {
     pthread_mutex_lock(&t->lock);
     t->lag = lag;
@@ -371,12 +371,12 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
             s->nmin   = 0;
             s->win_wc = 0;
         }
-        if (g_afs && nx->opaque && (int)(intptr_t)nx->opaque != c->inputs[k].tl_sched.ep) {
+        if (g_afs && nx->opaque && (unsigned)(uintptr_t)nx->opaque != c->inputs[k].tl_sched.ep) {
             /* 2.4 T-643: the first picture of another timeline (ptv_tl_epoch). A step still pending has its boundary on the
              * old one: all that comes now is past it, the step is taken */
             if (s->stepping)
                 mv_tl_commit(c, k, s);
-            mv_tls_lag(&c->inputs[k].tl_sched, s->real, 0, (int)(intptr_t)nx->opaque);
+            mv_tls_lag(&c->inputs[k].tl_sched, s->real, 0, (unsigned)(uintptr_t)nx->opaque);
         }
         s->last_src = fs;
         /* the picture nearest the tick: due half a picture ahead of it — half a tick, or half the slot's own period

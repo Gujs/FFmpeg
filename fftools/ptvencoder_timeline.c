@@ -97,16 +97,14 @@ typedef struct TlStream {
                                                * video's path at the same arrival time, while it is on the program clock */
     int64_t clk_cand, clk_cand_wc;            /* a new offset its labels as sent settle on (2 s steady: the new truth) */
     int64_t big_pub;                          /* T-480: rep_big as last published to the sync check (g_rsx.eo_us) */
-    int     ep;                               /* 2.4 T-643: the timeline of its released labels (ptv_tl_epoch) */
-    int     out_ok;                           /* ... out_us is set */
-    int64_t out_us;                           /* ... its last released label (us) */
-    int64_t ep_thr;                           /* ... off the pictures' timeline: its label less the pictures' that tells
-                                               * the two timelines apart (halfway) */
+    unsigned ep;                              /* 2.4 T-643: the timeline of its released labels (ptv_tl_epoch), 0 = none yet */
+    int64_t out_us, out_wc;                   /* ... its last released label (us), its arrival (wall) */
 } TlStream;
 
 struct PtvTimeline {
     int64_t   k_us;
-    int       ep;                       /* 2.4 T-643: the pictures' timeline number */
+    unsigned  ep_n;                     /* 2.4 T-643: the last timeline number given */
+    int64_t   rel_wc;                   /* ... the arrival wall of the held packet being released (0 = arriving now) */
     int64_t   ev_n, strag_n, drop_n, mute_n;
     int64_t   ev_pub;                   /* T-480: ev_n as last published to the sync check (g_rsx.tl_ev) */
     int       active, trig, nst, cap;   /* nst = streams followed; cap = st[] room (2.2: adoption) */
@@ -982,10 +980,12 @@ static int release(DemuxArgs *d, PtvTimeline *t, int64_t k_old, int64_t k_new, i
             k = vb_us < va_us || llabs(h->s_us - vb_us) < llabs(h->s_us - va_us) ? k_new : k_old;
         }
         relabel(d, p, h->k_at, k);
+        t->rel_wc = h->wc;
         if (ret >= 0)
             ret = ptv_demux_dispatch(d, p);
         else
             av_packet_free(&p);
+        t->rel_wc = 0;
     }
     t->nheld = 0;
     return ret;
@@ -1823,49 +1823,60 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
     return tl_out(d, t, si, pkt);
 }
 
+/* 2.4 T-643 (g_afs, mosaic): does label l of stream i lie on the timeline stream j is on: next to where j's released labels
+ * are now, each stream's own A/V offset (clk_ref, 0 for the pictures) taken out? Within half the smallest step */
+static int tl_fits(const PtvTimeline *t, int i, int64_t l, int j, int64_t now)
+{
+    const TlStream *o = &t->st[j];
+    return j != i && o->ep && llabs(l - t->st[i].clk_ref - (o->out_us + now - o->out_wc - o->clk_ref)) < TL_EPOCH_US / 2;
+}
+
 /* 2.4 T-643 (g_afs, mosaic): the number of the timeline a released packet's label is on, for the slot's lag schedule
- * (PtvTlSched). A program event releases labels that run on (close_window: a step back is erased, a hole kept), so the
- * number changes only when the pictures' released labels go back all the same: a step the timeline sent as it came (the
- * pictures alone, or after an outage with an audio not crossed yet). An audio is on the pictures' timeline or on the one
- * they left / it reached first, by which its label is nearer to — next to the pictures', its own A/V offset taken in. Read
- * from the released decode-order labels: no picture reorder, no corrupt timestamp (those never leave their window) */
+ * (PtvTlSched). A program event releases labels that run on (close_window: a step back is erased, a hole kept), so
+ * another timeline begins only where a stream's released labels go back all the same: a step the timeline sent as it came
+ * (one stream alone, or after an outage with the others not crossed yet). One rule for every stream and order: two streams
+ * are on one timeline only when their labels fit (tl_fits). A stream that goes back takes the number of a timeline
+ * another stream is on already if it fits there, else a new one; an audio off the pictures' timeline joins it with the
+ * first label that fits (it followed them, or its offset was learned anew: clk_learn). The pictures never look for a
+ * fit but at their own step: what they leave is void. Read from the released decode-order labels: no picture reorder, no
+ * corrupt timestamp (those never leave their window) */
 void ptv_tl_epoch(DemuxArgs *d, AVPacket *pkt)
 {
     PtvTimeline *t = d->tl;
-    int si = pkt->stream_index, i;
-    int64_t l = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts, dl;
+    int si = pkt->stream_index, vs = d->vstream, j;
+    int64_t l = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts, now;
     TlStream *s;
     if (d->single || !t || si >= t->nst || !t->st[si].dense || (pkt->flags & AV_PKT_FLAG_CORRUPT))
         return;
     s = &t->st[si];
+    if (vs < 0 || vs >= t->nst)
+        vs = si;
     if (l != AV_NOPTS_VALUE) {
-        l  = av_rescale_q(l, d->ifmt->streams[si]->time_base, AV_TIME_BASE_Q);
-        dl = s->out_ok ? l - s->out_us : 0;
-        if (si == d->vstream) {
-            if (dl < -TL_EPOCH_US) {
-                t->ep++;
-                for (i = 0; i < t->nst; i++) {
-                    TlStream *o = &t->st[i];
-                    if (o->ep == t->ep - 1)
-                        o->ep_thr = o->clk_ok ? o->clk_ref : 0;
-                    if (o->ep < t->ep)
-                        o->ep_thr -= dl / 2;             /* it is |dl| ahead of the pictures now */
-                }
+        l   = av_rescale_q(l, d->ifmt->streams[si]->time_base, AV_TIME_BASE_Q);
+        now = t->rel_wc ? t->rel_wc : av_gettime_relative();
+        if (!t->ep_n)
+            t->ep_n = 1;
+        if (!s->ep)                                      /* its first label: nothing says it is elsewhere */
+            s->ep = t->st[vs].ep ? t->st[vs].ep : t->ep_n;
+        else if (l - s->out_us < -TL_EPOCH_US) {
+            unsigned old = s->ep;
+            s->ep = 0;
+            if (si != vs && tl_fits(t, si, l, vs, now))
+                s->ep = t->st[vs].ep;
+            for (j = 0; j < t->nst && !s->ep; j++)
+                if (t->st[j].ep != old && tl_fits(t, si, l, j, now))
+                    s->ep = t->st[j].ep;
+            if (!s->ep) {
+                if (!++t->ep_n)                          /* (0 = no number) */
+                    t->ep_n = 1;
+                s->ep = t->ep_n;
             }
-            s->ep = t->ep;
-        } else if (d->vstream >= 0 && d->vstream < t->nst && t->st[d->vstream].out_ok) {
-            int64_t off = l - t->st[d->vstream].out_us;
-            if (!s->out_ok || (s->ep < t->ep && off < s->ep_thr) || (s->ep > t->ep && off > s->ep_thr))
-                s->ep = t->ep;
-            else if (s->ep == t->ep && dl < -TL_EPOCH_US) {   /* it went back first */
-                s->ep     = t->ep + 1;
-                s->ep_thr = (s->clk_ok ? s->clk_ref : 0) + dl / 2;
-            }
-        }
+        } else if (s->ep != t->st[vs].ep && tl_fits(t, si, l, vs, now))
+            s->ep = t->st[vs].ep;
         s->out_us = l;
-        s->out_ok = 1;
+        s->out_wc = now;
     }
-    pkt->opaque = (void *)(intptr_t)(s->ep + 1);
+    pkt->opaque = (void *)(uintptr_t)s->ep;
 }
 
 /* T-480: the stream is muted (off the program clock) — the absence watch fills its tracks with silence at once */

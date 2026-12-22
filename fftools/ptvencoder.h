@@ -1076,7 +1076,7 @@ typedef struct PtvTlSched {
     PtvTlStep rec[PTV_TLS_N];       /* ring, oldest at head, seq without gaps */
     int       head, n;
     int64_t   next_seq, pend_seq;   /* the next record's seq; the step the pictures have not reached yet (0 = none) */
-    int       ep;                   /* the present timeline (the pictures') */
+    unsigned  ep;                   /* the present timeline (the pictures') */
     int64_t   first_seq;            /* its first record */
     int       fin;                  /* a reader has claimed the pending step: its boundary and skip are final ... */
     int64_t   fin_at, fin_skip;     /* ... these: a later change of the step only moves the lag from that boundary on */
@@ -1084,7 +1084,7 @@ typedef struct PtvTlSched {
         int     used;
         int64_t done_seq, active_wc;            /* a reader: taken up to, last seen with sound (wall) */
         int64_t head, head_wc;                  /* the newest label on air, when it was placed (wall) */
-        int     head_ep;                        /* ... its timeline */
+        unsigned head_ep;                        /* ... its timeline */
     } rd[PTV_TLS_RD];
 } PtvTlSched;
 
@@ -1466,7 +1466,11 @@ typedef struct AudioState {
     _Atomic int64_t *tl_nlag, *tl_at, *tl_ahead;  /* the lag after a boundary, the boundary, the sound's head */
     _Atomic int64_t *tl_alim;                     /* ... the sound's content bound (mosaic): decoded frames past it park */
     _Atomic int64_t *tl_skip;                     /* ... content the picture skipped before the boundary (dropped) */
-    int              tl_ep;                       /* 2.4 T-643: the timeline of the last decoded frame (writer) */
+    unsigned         tl_ep;                       /* 2.4 T-643: the timeline of the last decoded frame (writer) */
+    unsigned         cv_ep;                       /* ... of what the source-format converter holds; ... */
+    int64_t          cv_end;                      /* ... the label its input ends at (ist_tb) */
+    unsigned         fg_ep;                       /* a classic track: the timeline of the sound last fed to the graph; ... */
+    int64_t          fg_end, fg_ep_end;           /* ... where that ends (label, us), where the timeline before it ended */
     int              tl_rd;                       /* 2.4 T-643: a classic track's place in the schedule + 1 (0 = none) */
     PtvTlSched      *tl_sched;                    /* 2.4 T-643: its slot's lag-step schedule (AFS readers, mosaic) */
     AVFrame         *apark[PTV_APARK];            /* ... the parked frames (FIFO ring), oldest at apark_h */
@@ -2360,6 +2364,7 @@ extern int g_afs;                                   /* PTV_AFS=1 */
 int     afs_init(AudioState *a);                    /* a->afs = 1 on success */
 void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
+void    ptv_tls_fed(AudioState *a, unsigned ep, int64_t end_us);   /* a classic track feeds its graph sound of timeline ep */
 void    ptv_tls_head(AudioState *a, int64_t head_us);   /* a classic track of a mosaic slot: its newest label placed */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
 void   *afs_reader_thread(void *arg);
