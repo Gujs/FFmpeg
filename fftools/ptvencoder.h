@@ -1057,18 +1057,20 @@ typedef struct CcCtx {
  * lag before it, [skip, at) is skipped as the picture skips it, from at on it is lag. The compositor is the only writer;
  * a reader copies the map once per tick. A step the pictures have not reached (the last segment) may be rewritten, a new
  * one appended, but never below what a reader may have on air by then (mv_map_step), so every reader cuts the same content
- * without telling anyone what it took. A segment goes 5 s after its content was due; the content going back
- * collapses the map to the lag now. Only written when g_afs */
+ * without telling anyone what it took. The oldest segment goes when a new one needs its place; the content going back
+ * collapses the map to the lag now. A slot has one only when all its tracks run the audio frame sync (on) */
 #define PTV_LAG_SEGS 16
 typedef struct PtvLagSeg {
     int64_t skip, at, lag;          /* skip from (INT64_MAX = none), boundary (labels, us), the lag from it on (us) */
 } PtvLagSeg;
 typedef struct PtvLagMap {
     pthread_mutex_t lock;
-    int       init;                 /* the lock exists */
+    int       on;                   /* the slot has a map (set before any thread starts) */
     int64_t   span;                 /* the longest audio frame of its readers (us) */
     struct PtvLagTab {
         int64_t   lag0;
+        int64_t   gone;             /* the steps that went from it (a collapse counts one more: every run sees it) ... */
+        int64_t   back;             /* ... at the last collapse */
         int       n;
         PtvLagSeg seg[PTV_LAG_SEGS];
     } t;
@@ -1848,7 +1850,7 @@ typedef struct Input {
                                               * from the picture (us; INT64_MAX = none) — the sound drops it too */
     _Atomic int64_t       tl_alim_us;        /* ... the newest content the sound MAY place (us; INT64_MAX = no bound):
                                               * the shown picture + the primed margin + 1 s while the cell advances */
-    PtvLagMap             tl_map;            /* 2.4 T-643: the slot's lag map for the AFS readers (g_afs only) */
+    PtvLagMap             tl_map;            /* 2.4 T-643: the slot's lag map for the AFS readers */
     int                   deferred;          /* 2.0.2 T-386: not live at the mosaic start — placeholder cell, silent
                                               * audio track, binds when its source arrives */
     int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (the first live sibling's) */

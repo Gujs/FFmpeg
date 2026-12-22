@@ -5796,7 +5796,6 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             atomic_store(&inputs[k].hold.depth_cap, 64);   /* T-414: capped from go-live until the compose sets its own */
             atomic_store(&inputs[k].tl_alim_us, INT64_MAX);
             atomic_store(&inputs[k].tl_skip_us, INT64_MAX);
-            inputs[k].tl_map.init = !pthread_mutex_init(&inputs[k].tl_map.lock, NULL);   /* 2.4 T-643 (g_afs only) */
         }
         /* Take raw 33-bit timestamps; demux_unwrap extends them (libav's
          * correct_ts_overflow extends inconsistently across the B-frame reorder). */
@@ -6981,6 +6980,24 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         av_log(NULL, AV_LOG_INFO, "  rung%d: %dx%d -> %s [%s]\n",
                r, rung[r].fw, rung[r].fh, outs->groups[r].arg, rung[r].ofmt->oformat->name);
 
+    /* 2.4 T-643: which tracks run the audio frame sync. A mosaic slot's tracks share its lag and its steps: all of them or
+     * none */
+    for (k = 0; k < n_audio; k++)
+        as[k].afs = g_afs && as[k].use_fg && as[k].afg && as[k].afsrc && as[k].fg_in_rate == as[k].out_rate;
+    for (k = 0; multiview && k < n_audio; k++) {
+        int j, all = 1;
+        for (j = 0; j < n_audio; j++)
+            all &= asrc_in[j] != asrc_in[k] || as[j].afs;
+        if (all && !inputs[asrc_in[k]].tl_map.on) {
+            if ((ret = AVERROR(pthread_mutex_init(&inputs[asrc_in[k]].tl_map.lock, NULL))) < 0) goto end;
+            inputs[asrc_in[k]].tl_map.on = 1;
+        }
+    }
+    for (k = 0; k < n_audio; k++) {
+        as[k].afs &= !multiview || inputs[asrc_in[k]].tl_map.on;
+        if (as[k].afs && (ret = afs_init(&as[k])) < 0) goto end;
+    }
+
     /* spawn: N mux + N output + N watchdog + (per input) decode + demux + 1 audio
      * per track + (multiview) 1 compositor. */
     for (r = 0; r < n_rung; r++) {
@@ -7026,13 +7043,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         inputs[k].started_decode = 1;
     }
     for (k = 0; k < n_audio; k++) {
-        if (g_afs && as[k].use_fg && as[k].afg && as[k].afsrc && as[k].fg_in_rate == as[k].out_rate &&
-            afs_init(&as[k]) >= 0) {
-            if (pthread_create(&th_afs[k], NULL, afs_reader_thread, &as[k])) {
-                as[k].afs = 0;                      /* no reader: the classic path */
-                afs_free(&as[k]);
-            } else
-                started_afs[k] = 1;
+        if (as[k].afs) {
+            int pe = pthread_create(&th_afs[k], NULL, afs_reader_thread, &as[k]);
+            if (pe) { ret = AVERROR(pe); aborted = 1; goto shutdown; }
+            started_afs[k] = 1;
         }
         if (!pthread_create(&th_audio[k], NULL, audio_thread, &as[k])) started_audio[k] = 1;
         else if (started_afs[k]) {                  /* the reader sends this track's mux EOF */
@@ -7175,7 +7189,7 @@ end:
         pthread_mutex_destroy(&inputs[k].h0_lock);
         pthread_mutex_destroy(&inputs[k].hold.lock);
         pthread_mutex_destroy(&inputs[k].vring.lock);
-        if (inputs[k].tl_map.init)
+        if (inputs[k].tl_map.on)
             pthread_mutex_destroy(&inputs[k].tl_map.lock);
     }
     av_buffer_unref(&hw_device);

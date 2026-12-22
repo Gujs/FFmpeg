@@ -1378,8 +1378,6 @@ static int audio_drain_fg(AudioState *a)
                     while (hd > cur && !atomic_compare_exchange_weak_explicit(a->tl_ahead, &cur, hd,
                                                                              memory_order_relaxed, memory_order_relaxed))
                         ;
-                    if (g_afs && hd < cur - 1000000)           /* 2.4 T-643: the sound went back, its place with it */
-                        atomic_store_explicit(a->tl_ahead, hd, memory_order_relaxed);
                 }
             }
             /* pre20 fix round (F1): MONOTONIC EMISSION GUARD. A re-anchor that retired a
