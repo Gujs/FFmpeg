@@ -359,6 +359,7 @@ typedef struct RsyncSense {
      * own (the timeline's rep_big: placed by design, no desync), and the input's [PTV-TL] event number. The slot's
      * demux thread writes both (ptv_tl_ingest) */
     _Atomic int64_t eo_us[PTV_MAX_AUDIO];
+    _Atomic int     chk[PTV_MAX_AUDIO];     /* 2.4 T-656 (AFS): a step of the track's own labels is not answered: no reading */
     _Atomic int64_t tl_ev[PTV_MAX_INPUT];
     /* 2.2.1 T-488: the averaged sensor's calibration — set at every post-event sync check verdict (single input) to the
      * difference between it and the verdict, so the corrector and lipsync= start each event where the verdict left the

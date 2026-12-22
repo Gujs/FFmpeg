@@ -285,7 +285,9 @@ void ptv_print_log_legend(void)
         "             (video EMA(out−src) + demux edit ledger vs audio ledger m_a) — sees\n"
         "             relabel-erases, wrong glues and parked resampler slip; shared latency (hs)\n"
         "             cancels; an ADOPTED clock of its own ([PTV-TL] offset adopted) is excluded. `--` = a side not flowing, the track filled with silence (afill=)\n"
-        "             or (2.0.2, single input) the source STALLED — no content to compare.\n"
+        "             or (2.0.2, single input) the source STALLED — no content to compare; under PTV_AFS also while a\n"
+        "             step of the sound's own labels is not answered ([PTV-TL] 'to be checked' .. 'was a relabel' /\n"
+        "             'was sound sent twice'; for good after 'is not answered': the sound may be off by that step).\n"
         "             On mv each track pairs against ITS OWN\n"
         "             slot's video (aK: prefix always; track→slot map = the startup [PTV-RSYNC]\n"
         "             tracks: line). 1.0.1-pre11: the slip probe is scoped to the async-aresample\n"
@@ -820,7 +822,8 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
          * track being FILLED (afill=: no source audio, silence) has no audio content (live-transcoder Grid_2x2
          * slot 2 2026-10-18: the source dropped its audio PID, the filled track read a flat −237 ms) */
         if ((g_src_watch && atomic_load_explicit(&g_src_state, memory_order_relaxed)) ||
-            atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) > 0)
+            atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) > 0 ||
+            atomic_load_explicit(&g_rsx.chk[ki], memory_order_relaxed))      /* 2.4 T-656: an unanswered step */
             fresh = 0;
         if (force_idx || g_rsx.n_a > 1)
             nn += snprintf(buf + nn, size - nn, "%sa%d:", ki ? "," : "", ki);
@@ -860,7 +863,8 @@ void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in)
         mvw   = atomic_load_explicit(&g_rsx.mv_wall[in], memory_order_relaxed);
         maw   = atomic_load_explicit(&g_rsx.ma_wall[ki], memory_order_relaxed);
         fresh = mvw && maw && now_us - mvw < 3000000 && now_us - maw < 3000000 &&
-                atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) <= 0;   /* 2.0.2: a filled track (above) */
+                atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) <= 0 &&   /* 2.0.2: a filled track (above) */
+                !atomic_load_explicit(&g_rsx.chk[ki], memory_order_relaxed);          /* 2.4 T-656 */
         if (!first)
             nn += snprintf(buf + nn, size - nn, "|");
         first = 0;

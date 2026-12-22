@@ -984,6 +984,8 @@ static const char *synchk_unclean(AudioState *a, int64_t now)
     v = atomic_load_explicit(&g_rsx.mv_wall[a->dbg_in], memory_order_relaxed);
     if (!v || now - v > 1000000)
         return "no pictures shown";
+    if (atomic_load_explicit(&g_rsx.chk[a->dbg_k], memory_order_relaxed))   /* 2.4 T-656 (AFS only) */
+        return "a step of its labels is not answered";
     if (a->afs ? a->afs_tag.mon.rlp : (a->rl_pend || a->rl_undo_us))
         return "a relabel verdict is pending";                 /* T-087 / T-395: wait for it */
     if (!a->afs && (a->reanch_wc || a->pend_comp_us || a->reanch_mono))   /* 2.4 T-643: AFS has no door, no slip */
