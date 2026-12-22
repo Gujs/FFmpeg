@@ -513,8 +513,8 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
  * OPEN               a reading, the answer at reference + S (2 s at most)      NONE, one repair by -S
- * OPEN               20 s (any packet of the input, its own sound may be gone) UNANSWERED, one warning; an open window is
- *                                                                              decided first, its step counts
+ * OPEN               20 s (any packet of the input, its own sound may be gone) UNANSWERED, one warning; an open window
+ *                                                                              has TL_WIN_SIL_US more to be decided
  * UNANSWERED         anything but a reopen                                     UNANSWERED
  * A source that steps every < 20 s keeps the question open: accepted. Its labels go out as sent, lipsync= says --, one line
  * per step; a limit from the first step would end in UNANSWERED for good what the next quiet 6.5 s can still answer.
@@ -625,7 +625,7 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t, int64_t nw)
                        "forgotten\n", d->rsync_slot, i, s->chk_s / 1e6);
             s->chk      = TL_CHK_NONE;
             s->chk_gone = 0;
-        } else if (s->chk == TL_CHK_OPEN && (vmove || (nw - s->chk_wc >= TL_CHK_MAX && !t->active)))
+        } else if (s->chk == TL_CHK_OPEN && (vmove || nw - s->chk_wc >= TL_CHK_MAX + (t->active ? TL_WIN_SIL_US : 0)))
             chk_unanswered(d, t, i, vmove ? "the video moved to another stream" : "no steady place against the pictures "
                            "in 20 s");
         if (ro != t->reop_wc || vmove)
@@ -724,7 +724,7 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event, int64
                 continue;
             if (t->held[j].path == 1)
                 end = t->held[j].v;
-            else if (t->held[j].path == 0) {
+            else if (t->held[j].path == 0 && t->held[j].s_us != AV_NOPTS_VALUE) {
                 s->chk_gone = 0;               /* used up by this packet, not by the step behind it */
                 if (s->chk == TL_CHK_NONE)
                     skew_add(s, t->held[j].skew, t->held[j].v);
@@ -1230,7 +1230,7 @@ static int release(DemuxArgs *d, PtvTimeline *t, int64_t k_old, int64_t k_new, i
             av_packet_free(&p);
             continue;
         }
-        if (h->si < t->nst)
+        if (h->si < t->nst && h->s_us != AV_NOPTS_VALUE)
             t->st[h->si].chk_gone = 0;
         /* T-480: a muted stream's packets were held and classified like any other; they are not sent — its new run by
          * the state this window decided, the packets before it by the state it opened in */
