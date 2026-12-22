@@ -310,6 +310,7 @@ int afs_put(AudioState *a, const AVFrame *f)
         it.mon.led  = atomic_load_explicit(&g_rsx.ev_us[in], memory_order_relaxed) -
                       atomic_load_explicit(&g_rsx.ea_us[k], memory_order_relaxed) + it.mon.own;
         it.mon.tlev = atomic_load_explicit(&g_rsx.tl_ev[in], memory_order_relaxed);
+        it.mon.chk  = atomic_load_explicit(&g_rsx.chk[k], memory_order_relaxed);
     }
     it.mon.rln = a->afs_rln;
     pthread_mutex_lock(&st->lock);

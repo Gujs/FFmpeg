@@ -984,7 +984,7 @@ static const char *synchk_unclean(AudioState *a, int64_t now)
     v = atomic_load_explicit(&g_rsx.mv_wall[a->dbg_in], memory_order_relaxed);
     if (!v || now - v > 1000000)
         return "no pictures shown";
-    if (atomic_load_explicit(&g_rsx.chk[a->dbg_k], memory_order_relaxed))   /* 2.4 T-656 (AFS only) */
+    if (a->afs && a->afs_tag.mon.chk)                          /* 2.4 T-656 */
         return "a step of its labels is not answered";
     if (a->afs ? a->afs_tag.mon.rlp : (a->rl_pend || a->rl_undo_us))
         return "a relabel verdict is pending";                 /* T-087 / T-395: wait for it */
@@ -1465,6 +1465,8 @@ static int audio_drain_fg(AudioState *a)
             int64_t afs_c = 0;
             int     afs_rec = a->afs ? afs_content_at(a, filt->pts, &afs_c, &a->afs_tag) : 0;
             int     afs_got = afs_rec > 0;
+            if (afs_rec >= 0 && a->afs && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)          /* 2.4 T-656 */
+                atomic_store_explicit(&g_rsx.chk_air[a->dbg_k], a->afs_tag.mon.chk, memory_order_relaxed);
             if (afs_got && a->afs_tag.gen != a->afs_seen_gen) {   /* 2.4 T-643: the writer edited the labels: re-seed */
                 a->afs_seen_gen = a->afs_tag.gen;
                 a->rs_ma_seed   = 0;
