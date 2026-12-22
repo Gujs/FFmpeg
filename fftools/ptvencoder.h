@@ -436,13 +436,25 @@ typedef struct CorrState {          /* all owned by that track's audio thread (�
                                      * walk the same doomed staircase); logged once at the cap */
 } CorrState;
 
-/* 2.4 T-643 (PTV_AFS=1): what the ring carried with the sound of one output frame (the reader's own copy) */
+/* 2.4 T-643 (PTV_AFS=1): the sync check's inputs when a frame was decoded; they travel with its sound */
+typedef struct AfsMon {
+    int64_t dmg;                    /* wall time of the last damage on the track */
+    int64_t led, own;               /* the demux ledgers: ev - ea + eo, eo */
+    int64_t rln;                    /* the erases judged relabels so far (rl_neutral_us) */
+    int64_t tlev, epoch;            /* the input's timeline events, windows opened */
+    int     nov;                    /* erases without a relabel verdict so far */
+    int     rlp;                    /* a relabel verdict is pending */
+} AfsMon;
+
+/* ... and the reader's record of one output frame, silent ones too (the values of the last sound on air then): with a
+ * filter that holds sound, the check sees every one of them when the frame leaves the graph, not when it was placed */
 typedef struct AfsTag {
-    int64_t off;                    /* the writer's label edit on it (glue_off) */
-    int64_t door;                   /* the door the reader placed it with: D or L */
-    int64_t dmg;                    /* wall time of the last damage on the track when it was decoded */
-    int     gen;                    /* the label-edit generation */
-    int     rlp;                    /* a relabel verdict was pending when it was decoded */
+    int64_t off;                    /* the writer's label edit (glue_off) */
+    int64_t door;                   /* the door it was placed with: D or L */
+    int     gen, afmt, reop;        /* the label-edit generation, the format-switch / decoder-reopen counts */
+    int     filled;                 /* the track is filled with silence */
+    int     vmv;                    /* the sound is following a picture phase move */
+    AfsMon  mon;
 } AfsTag;
 
 /* 2.2.1 T-480 step 4 — the post-event sync check (B2), OBSERVE ONLY: see synchk_update() in ptvencoder_audio.c.
@@ -459,6 +471,7 @@ typedef struct SyncChk {
     int64_t     hs_last, hs_wc;     /* single input: house_skew at the last frame, wall time of its last step */
     int64_t     dirty_wc;           /* the source is clean since here (the last event, damage, hold, fill ...) */
     int64_t     dmg_snap;           /* 2.4 T-643: the newest damage stamp seen on air (AFS) */
+    int         nov_snap;           /* ... the erases without a verdict seen on air */
     int64_t     agree_wc, lo, hi;   /* the readings agree since here, within [lo, hi] */
     int         n;                  /* ... this many of them */
     int64_t     led, own, last;     /* the last reading: its ledger part, the exempt own-clock offset, the sum */
@@ -1475,9 +1488,10 @@ typedef struct AudioState {
     int64_t          afs_base_samp;               /* the reader's graph stamps = this + the output sample position */
     _Atomic int      afs_gen;                     /* writer: label edits (relabel undo) so far, carried per ring item */
     int              afs_seen_gen;                /* reader: the generation its sensor is seeded on */
-    AfsTag           afs_tag;                     /* reader: of the last frame out with a reading */
+    AfsTag           afs_tag;                     /* reader: of the last frame out */
     _Atomic int64_t  afs_rl_pend;                 /* writer -> reader: relabel verdicts the sensor follows (us) */
-    _Atomic int      afs_rl_nov;                  /* writer -> reader: an erase got no relabel verdict (SyncChk.rl_nov) */
+    int64_t          afs_rln;                     /* writer: the relabel verdicts so far, and the erases without one */
+    int              afs_nov;                     /* ... (AfsMon) */
     _Atomic int      afs_failed;                  /* reader -> writer: the reader failed, the track ends */
     int              afs_afmt, afs_reop;          /* reader: the format-switch / decoder-reopen counts of the frame placed */
 } AudioState;
@@ -2360,7 +2374,7 @@ void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
 void   *afs_reader_thread(void *arg);
-/* reader: what was put at out_samp — its label and its tag (untouched when there is no reading: returns 0) */
+/* reader: what was put at out_samp — its label and the frame's record; returns 0 = no reading (silence, a junction) */
 int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, AfsTag *tag);
 void    afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur);
 void    afs_anchor_end(void);                       /* the house clock stopped for good (its threads joined) */
