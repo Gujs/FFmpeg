@@ -5,6 +5,21 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre14 — 2.3.0-pre13 + sound never enters further ahead of the house than a picture may (T-664)
+
+**T-664: no sound for up to 46 minutes after a source returned on a clock far ahead.** When the returning sound came
+before the new pictures, its frames were placed with the old program delay D, thousands of seconds in the future;
+aresample=async filled the gap with silence until its buffer was full (2796 s) and the track stayed silent long after the
+source was back (cow-1 FaithNFreedom_TV on pre13, 2026-12-21; glo-1 Nilo_Filmes on 2.2.x, 46 min). Three ways in: a frame
+kept in a hold carried the D of its read (T-637, pre13), a frame labelled a few ms before the first new picture found the
+older D, or the source first sent its old picture buffer while its sound was on the new clock.
+- one rule at the sound's door: a frame further ahead of the house than the clock lets a picture run takes the newest D if
+  that puts it within the bound; if no D does (beyond the bound + the 60 s lead the delivery gate can hold), it is not
+  played and the silence fill goes on: `[PTV-ADISC] ... sound labelled far ahead of the house (N s)`, at most once a minute
+- the cushion target is atomic: the demux and audio threads read it
+Keys vt-t664n (no pictures for 40 s after the sound; pre13 FAIL, 2.2.7 PASS) and vt-t664o (old pictures first; pre13 and
+2.2.7 FAIL): PASS, lip sync 0 ms.
+
 ## 2.3.0-pre13 — 2.3.0-pre12 + sound kept in a hold keeps the D of its read (T-637) + no audio wire gap after a reopen with an unidentified audio (T-640 part 1)
 
 **T-637: sound kept in a hold keeps its D.** The ring (T-586) feeds the sound read during a hold when the source

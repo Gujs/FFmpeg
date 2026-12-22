@@ -54,7 +54,6 @@ static _Atomic int64_t g_delivery_cap_us = 3000000;   /* PTV_DELIVERY_CAP_MS: fo
                                                 * so the old 2s default cap-saturated (dlvforced climbing); 3s lets the
                                                 * precise DTS-match win (dlvforced→0) with margin, harmless on low-hold
                                                 * channels (match wins well before 3s), still bounds a stuck encoder to 3s. */
-#define PTV_DLV_HOLD_S 60                       /* 2.3 T-583: seconds of audio-ahead the gate FIFO holds (labels as sent) */
 static int     g_delivery_maxq = 1024;        /* PTV_DELIVERY_MAXQ: hold-FIFO size backstop (total-stall back-pressure point).
                                                * v0.9.14.1: default 512->1024 and auto-sized for the AUTO-BANK ceiling like
                                                * the deep-preroll path sizes itself (Unique_TV: a 10s bank holds ~470 audio
