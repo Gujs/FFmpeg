@@ -485,6 +485,7 @@ void ptv_print_log_legend(void)
         "                 startup-structural lip-sync offset is visible HERE, not in drift\n"
         "  [PTV-ACOMP]    (1.0.1-pre3) graph-input audio pts step >25ms — aresample will hard-\n"
         "                 compensate (instantaneous sample insert/drop, click risk); rate-limited\n"
+        "                 'filled with silence': a step of 0.5..60 s ahead, its silence is sent at once;\n"
         "                 ~1/10s per track, total in the line; acomp= on the mosaic [PTV-AVSYNC] DIAG line\n"
         "  [PTV-AF]       (WARNING, start) -af/-filter:a on output N differs from output 0 and is IGNORED: the\n"
         "                 audio graph is built once per track from output 0 (-filter:a:N = per track)\n"

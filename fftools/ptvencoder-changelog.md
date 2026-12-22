@@ -20,6 +20,11 @@ older D, or the source first sent its old picture buffer while its sound was on 
 Keys vt-t664n (no pictures for 40 s after the sound; pre13 FAIL, 2.2.7 PASS) and vt-t664o (old pictures first; pre13 and
 2.2.7 FAIL): PASS, lip sync 0 ms.
 
+**T-665: no sound for 2-3 s on a source that keeps dropping out.** aresample=async pads a long forward step into its own
+buffer and gives the silence out only as more frames come in. One frame placed 4.6 s ahead just before the program's delay
+stepped back, the next ones dropped behind the door, and 3.5 s of silence stayed in the buffer. A step of 0.5 to 60 s is
+now filled with silent frames at the door (`[PTV-ACOMP] ... filled with silence`); shorter and longer ones as before.
+
 ## 2.3.0-pre13 — 2.3.0-pre12 + sound kept in a hold keeps the D of its read (T-637) + no audio wire gap after a reopen with an unidentified audio (T-640 part 1)
 
 **T-637: sound kept in a hold keeps its D.** The ring (T-586) feeds the sound read during a hold when the source
