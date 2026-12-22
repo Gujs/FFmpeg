@@ -478,6 +478,8 @@ void ptv_print_log_legend(void)
         "                 phase, previously silent/restart-only; PTV_NBS_FILL=1 additionally\n"
         "                 synthesizes dense silence while the phase lasts (labels stay valid,\n"
         "                 corrector held off, first real frame classified as a resume-anchor)\n"
+        "                 'sound labelled far ahead of the house (N s)': a source back on a clock far\n"
+        "                 ahead, no program delay covers the sound yet: silence until one does (1/min)\n"
         "  [PTV-ANCHOR]   (v0.9.16.3) birth A/V relationship: h0 (first video frame) + each\n"
         "                 audio track's first_audio-h0 offset and pre-anchor drop counts — a\n"
         "                 startup-structural lip-sync offset is visible HERE, not in drift\n"
