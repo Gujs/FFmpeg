@@ -2374,7 +2374,8 @@ void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
 void   *afs_reader_thread(void *arg);
-/* reader: what was put at out_samp — its label and the frame's record; returns 0 = no reading (silence, a junction) */
+/* reader: what was put at out_samp — its label and the frame's record; 0 = a record without a reading (silence, a
+ * junction: the label is not set), -1 = no record of it (neither is set) */
 int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, AfsTag *tag);
 void    afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur);
 void    afs_anchor_end(void);                       /* the house clock stopped for good (its threads joined) */

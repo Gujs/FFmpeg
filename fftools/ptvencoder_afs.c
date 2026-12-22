@@ -42,7 +42,7 @@ int g_afs;
 
 #define AFS_CAP_ITEMS 8192          /* frames in the ring or the reader's queue */
 #define AFS_CAP_SEC   60            /* sound held at most (a 60 s lead, T-583) */
-#define AFS_REC       512           /* output frames whose content label is kept for the sync sensor */
+#define AFS_REC_SEC   12            /* output kept as records for the sync sensor (what the -af graph can hold) */
 #define AFS_FILL_MIN  100000        /* afill= shows a silence run from this long (us) */
 #define AFS_TAIL_US   500000        /* at the end: sound placed up to this far past the last picture */
 #define AFS_WIN       64            /* phase loop: per-tick errors in the median (~1.4 s at 1024 / 48 kHz) */
@@ -117,9 +117,9 @@ typedef struct AfsState {
     int      ev_on, ev_n;           /* fading into its point: samples of fade left */
     double   ev_g;                  /* ... the fade's gain now */
     int64_t  skip_samp, bsteps;     /* skipped with the picture (samples); lag steps taken */
-    int64_t  rec_p[AFS_REC], rec_c[AFS_REC];
-    AfsTag   tag, rec_t[AFS_REC];   /* the tick's record (what a silent tick keeps), and the last ones */
-    uint8_t  rec_ok[AFS_REC];
+    AfsTag   tag;                   /* the tick's record (a silent tick keeps the last sound's) */
+    struct AfsRec { int64_t p, c; int ok; AfsTag tag; } *rec;   /* ... the last AFS_REC_SEC of them: position (-1 = none), */
+    int      n_rec;                 /* content label, has a reading */
     int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc, end_samp;
     int64_t  sil_samp;
 } AfsState;
@@ -212,7 +212,7 @@ static void fifo_clear(AfsFifo *q)
 /* all the reader needs to start: a failure here ends the start-up, not one track of a running channel */
 int afs_init(AudioState *a)
 {
-    int       fs = a->frame_size > 0 ? a->frame_size : 1024, rate = a->fg_in_rate, ret;
+    int       fs = a->frame_size > 0 ? a->frame_size : 1024, rate = a->fg_in_rate, ret, i;
     AfsState *st = av_mallocz(sizeof(*st));
     if (!st)
         return AVERROR(ENOMEM);
@@ -226,10 +226,14 @@ int afs_init(AudioState *a)
     st->ring.it  = av_calloc(AFS_CAP_ITEMS, sizeof(AfsItem));
     st->q.it     = av_calloc(AFS_CAP_ITEMS, sizeof(AfsItem));
     st->scr      = av_frame_alloc();
-    if (!st->ring.it || !st->q.it || !st->scr) {
+    st->n_rec    = (int)((int64_t)AFS_REC_SEC * rate / fs) + 1;
+    st->rec      = av_calloc(st->n_rec, sizeof(*st->rec));
+    if (!st->ring.it || !st->q.it || !st->scr || !st->rec) {
         ret = AVERROR(ENOMEM);
         goto fail;
     }
+    for (i = 0; i < st->n_rec; i++)
+        st->rec[i].p = -1;
     if ((ret = swr_alloc_set_opts2(&st->swr, &a->fg_in_chl, a->fg_in_fmt, rate, &a->fg_in_chl, a->fg_in_fmt, rate, 0,
                                    NULL)) < 0 ||
         (ret = av_opt_set_int(st->swr, "swr_flags", SWR_FLAG_RESAMPLE, 0)) < 0 || (ret = swr_init(st->swr)) < 0)
@@ -265,6 +269,7 @@ void afs_free(AudioState *a)
     av_frame_free(&st->scr);
     av_frame_free(&st->tail);
     pthread_mutex_destroy(&st->lock);
+    av_freep(&st->rec);
     av_freep(&a->afs_st);
 }
 
@@ -295,6 +300,8 @@ int afs_put(AudioState *a, const AVFrame *f)
     it.mon.dmg   = a->dmg_wc;
     it.mon.epoch = a->corr_epoch ? atomic_load_explicit(a->corr_epoch, memory_order_relaxed) : 0;
     if (k >= 0 && k < PTV_MAX_AUDIO && in >= 0 && in < PTV_MAX_INPUT) {
+        /* the demux ledgers are read one by one, not as one snapshot: a frame decoded while the demuxer edits them may
+         * carry half of the edit. The next frame carries it whole (observe only) */
         int64_t rf = atomic_exchange_explicit(&g_rl_force_us[k], 0, memory_order_relaxed);
         a->afs_rln += rf;                                /* (and on to the reader's averaged sensor) */
         atomic_fetch_add_explicit(&a->afs_rl_pend, rf, memory_order_relaxed);
@@ -323,19 +330,18 @@ void afs_eof(AudioState *a)
 int afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, AfsTag *tag)
 {
     AfsState *st = a->afs_st;
-    int64_t   fs = a->frame_size > 0 ? a->frame_size : 1024, t, p;
-    int       i;
+    int64_t   fs = a->frame_size > 0 ? a->frame_size : 1024, p;
+    const struct AfsRec *r;
     if (out_samp < 0)
+        return -1;
+    p = out_samp / fs * fs;
+    r = &st->rec[out_samp / fs % st->n_rec];
+    if (r->p != p)
+        return -1;
+    *tag = r->tag;
+    if (!r->ok)
         return 0;
-    t = out_samp / fs;
-    p = t * fs;
-    i = (int)(t % AFS_REC);
-    if (st->rec_p[i] != p)
-        return 0;
-    *tag = st->rec_t[i];
-    if (!st->rec_ok[i])
-        return 0;
-    *content_us = st->rec_c[i] + av_rescale(out_samp - p, 1000000, a->fg_in_rate);
+    *content_us = r->c + av_rescale(out_samp - p, 1000000, a->fg_in_rate);
     return 1;
 }
 
@@ -907,24 +913,31 @@ static int follow_back(AudioState *a, AfsState *st, int64_t P, int fs, int64_t b
     return 0;
 }
 
+/* the sound on air from here (a silent tick keeps it) */
+static void tag_set(AfsState *st, const struct AfsMeta *m)
+{
+    st->tag.off  = m->off;
+    st->tag.gen  = m->gen;
+    st->tag.afmt = m->afmt;
+    st->tag.reop = m->reop;
+    st->tag.mon  = m->mon;
+}
+
 /* fill out (silence, fs samples) for [P, P + fs): the run plays on, or a new run starts at its place. < 0 = error */
 static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int64_t h0)
 {
     int     fs = out->nb_samples, rate = a->fg_in_rate, F = st->fade_len;
     int64_t mv0 = a->vph_mv_wc, wpos = P, covered = 0, vph = 0, sil, e = 0, F_us = av_rescale(F, 1000000, rate);
-    int     ri = (int)((P / fs) % AFS_REC), junction = 0, measured = 0, ret;
+    int     junction = 0, measured = 0, ret;
     struct AfsMeta m0 = { 0 };
+    struct AfsRec *rec = &st->rec[P / fs % st->n_rec];
     AfsItem *it;
 
     if (st->run) {
         struct AfsMeta m = out_meta(a, st, NULL);
         a->afs_afmt = m.afmt;
         a->afs_reop = m.reop;
-        st->tag.off  = m.off;                            /* what is on air from here (a silent tick keeps it) */
-        st->tag.gen  = m.gen;
-        st->tag.afmt = m.afmt;
-        st->tag.reop = m.reop;
-        st->tag.mon  = m.mon;
+        tag_set(st, &m);
     } else if ((it = fifo_front(&st->q))) {
         a->afs_afmt = it->afmt;
         a->afs_reop = it->reop;
@@ -1098,6 +1111,8 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
             st->taken     = st->tab.gone + step;
             map_next(st);
             meta_push(a, st, it);
+            tag_set(st, &st->meta[st->meta_h]);          /* (its first tick has no reading, but its events) */
+            st->tag.door  = st->lag;
             st->door_prev = st->lag + vph;
             st->door_set  = 1;
             it->fixed     = 1;
@@ -1123,10 +1138,10 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
         st->e_i = (st->e_i + 1) % AFS_WIN;
         st->e_n = FFMIN(st->e_n + 1, AFS_WIN);
     }
-    st->rec_p[ri]  = P;
-    st->rec_c[ri]  = m0.lab;
-    st->rec_ok[ri] = measured;
-    st->sil_samp   = covered ? 0 : st->sil_samp + fs;
+    rec->p  = P;
+    rec->c  = m0.lab;
+    rec->ok = measured;
+    st->sil_samp = covered ? 0 : st->sil_samp + fs;
     sil = av_rescale(st->sil_samp, 1000000, rate);
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
         atomic_store_explicit(&g_afill_us[a->dbg_k], sil >= AFS_FILL_MIN ? sil : 0, memory_order_relaxed);
@@ -1134,7 +1149,7 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
         st->tag.door = st->door_prev - vph;
     st->tag.filled = sil >= AFS_FILL_MIN;
     st->tag.vmv    = a->vph_mv_wc != mv0;
-    st->rec_t[ri]  = st->tag;
+    rec->tag       = st->tag;
     return 0;
 }
 

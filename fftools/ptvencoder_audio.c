@@ -1461,7 +1461,8 @@ static int audio_drain_fg(AudioState *a)
              * for them by construction (trap 2).
              * ==================================================================================== */
             int64_t afs_c = 0;
-            int     afs_got = a->afs && afs_content_at(a, filt->pts, &afs_c, &a->afs_tag);
+            int     afs_rec = a->afs ? afs_content_at(a, filt->pts, &afs_c, &a->afs_tag) : 0;
+            int     afs_got = afs_rec > 0;
             if (afs_got && a->afs_tag.gen != a->afs_seen_gen) {   /* 2.4 T-643: the writer edited the labels: re-seed */
                 a->afs_seen_gen = a->afs_tag.gen;
                 a->rs_ma_seed   = 0;
@@ -1805,7 +1806,12 @@ static int audio_drain_fg(AudioState *a)
                     a->sc.paired = 1;                                /* T-480: this frame's reading is fresh */
                 } else
                     a->av_off_valid = 0;                             /* rc8: no pairing now — the DIAG lines say -- */
-                synchk_update(a, av_gettime_relative());             /* T-480 step 4: the post-event sync check */
+                if (afs_rec >= 0)
+                    synchk_update(a, av_gettime_relative());         /* T-480 step 4: the post-event sync check */
+                else {                                               /* 2.4 T-643: nothing known of this frame: no event */
+                    a->sc.n        = 0;                              /* is read, an agreement does not span it */
+                    a->sc.dirty_wc = av_gettime_relative();
+                }
             }
             /* v0.9.2 — aresample WORK RATE (always-on, primary track only). The honest measure is the
              * RATE of change of the audio's realized output-vs-content span: d(outspan − content)/d(wall)
