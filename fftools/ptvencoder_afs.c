@@ -53,7 +53,7 @@ int g_afs;
 #define AFS_META      64            /* fed frames whose start the output has not passed yet */
 #define AFS_WAIT_MAX  4000000       /* T-670: the reader reads at most this much later for sound that comes late (us); under
                                      * the video gate's 6 s, which holds the pictures' packets for the sound */
-#define AFS_WAIT_MARG 60000         /* ... beyond the latest it came (us) */
+#define AFS_WAIT_MARG 150000        /* ... beyond the latest it came (us): fewer steps, each costs AFS_WAIT_EV of sound */
 #define AFS_WAIT_EV   300000        /* ... on this much late sound over at least this much wall time (us) ... */
 #define AFS_WAIT_WIN  5000000       /* ... within this (us) */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
