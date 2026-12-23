@@ -6,8 +6,8 @@
  * output span, fills the rest with silence and feeds exactly one frame into the -af graph, then on to the encoders.
  * A run of continuous sound starts at label - h0 + D(label) (+ the shown picture's phase) on single input, label - h0
  * + L on a mosaic slot, and then plays on contiguously: the phase loop (slice 2, contract 8) keeps it on its place by a
- * resampling ratio within +-1 % (time constant 30 s) and one faded step when it is half a frame off (for 1 s on single
- * input, at once on a mosaic slot). A hole or a label step starts a new run at its place. Sound that arrives after its
+ * resampling ratio within +-1 % (time constant 30 s) and one faded step when it is off by more than the labels' jitter
+ * for 1 s (single input) or by half a frame (a mosaic slot, at once). A hole or a label step starts a new run at its place. Sound that arrives after its
  * place is dropped, missing sound is silence: the track never stops and never waits.
  *
  * Ownership: label edits (glue_off) and decoder events are the writer's and ride on each ring item; placement, the
@@ -57,6 +57,7 @@ int g_afs;
 #define AFS_WAIT_EV0  100000        /* ... on as much late sound, over as much wall time, as it is late: at least this (us) */
 #define AFS_WAIT_EV   300000        /* ... at most this (us) ... */
 #define AFS_WAIT_WIN  5000000       /* ... within this (us) */
+#define AFS_WAIT_ARR  20000         /* ... frames that come within this (us) are one arrival */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
 typedef struct AfsItem {
@@ -104,7 +105,7 @@ typedef struct AfsState {
     double   integ, ratio, acc;     /* the PI's integral, the PI's ratio - 1, the fractional sample delta carried */
     int64_t  e_win[AFS_WIN];        /* per-tick errors of accepted ticks (us) */
     int      e_n, e_i;
-    int64_t  dwell_p;               /* where the error first reached half a frame (samples), -1 = not */
+    int64_t  dwell_p;               /* where the error first got too large (samples), -1 = not */
     int64_t  pend_sil, pend_drop;   /* a faded step still to apply (samples) */
     int      fade_len;              /* a fade (5 ms, samples) */
     int      fade_in, fade_out;     /* samples of the run still to fade in / out */
@@ -136,7 +137,9 @@ typedef struct AfsState {
     int64_t  wait;                  /* us */
     int64_t  base;                  /* the last tick's phase - h0 (us) */
     int      base_ok;
-    int64_t  lw_wc, lw_last, lw_us, lw_max;   /* late sound: the window's start, the latest, how much, how late at most */
+    int64_t  lw_wc, lw_us, lw_max;  /* late sound: the window's start, how much, how late (its second latest arrival) */
+    int64_t  lw_at, lw_cur, lw_top; /* ... this arrival, its latest, the latest of those before */
+    int      lw_gen, lw_reop;       /* ... of one label edit and one decoder */
 } AfsState;
 
 /* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
@@ -515,11 +518,18 @@ static void meta_push(AudioState *a, AfsState *st, const AfsItem *it)
     m->mon = it->mon;
 }
 
-/* does frame it continue the run (within half a frame of its label)? Else a hole or a step */
+/* how far (us) labels may be off the running sound before it is a hole, a step or an error to step out: three quarters
+ * of a frame, at most 20 ms. Lost sound is at least a whole frame, so less is the labels' jitter (T-511: +15 / -8 ms
+ * every 6 s on unbroken sound): the run plays on, the phase loop settles in the middle of it */
+static int64_t jitter_us(int fs, int rate)
+{
+    return FFMIN(av_rescale(fs, 750000, rate), 20000);
+}
+
+/* does frame it continue the run (within the labels' jitter)? Else a hole or a step */
 static int run_goes_on(const AudioState *a, const AfsState *st, const AfsItem *it)
 {
-    return llabs(it->lab_us - st->src_lab) <=
-           av_rescale(a->frame_size > 0 ? a->frame_size : 1024, 500000, a->fg_in_rate);
+    return llabs(it->lab_us - st->src_lab) <= jitter_us(a->frame_size > 0 ? a->frame_size : 1024, a->fg_in_rate);
 }
 
 /* the run's sound into dst [off, off + n): feeds the queue's next frames while they continue the run (within half a
@@ -753,13 +763,13 @@ static int control(AudioState *a, AfsState *st, int64_t W, int64_t h0, int64_t v
         step = dstep = 1;                                /* a program / lag step, a phase reset: not slewed */
     else {
         ff = (double)mv / 1000000;                       /* the target's ramp (T-499's p, a small D move): fed forward */
-        if (llabs(e) >= half_us) {
+        if (llabs(e) >= (a->multiview ? half_us : jitter_us(fs, rate))) {
             if (a->multiview)
                 step = 1;                                /* a mosaic slot: at once (its residual stays within half a frame) */
             else if (st->dwell_p < 0)
                 st->dwell_p = W;
             else if (W - st->dwell_p >= rate)
-                step = 1;                                /* single input: half a frame off for 1 s */
+                step = 1;                                /* single input: off by more than the labels' jitter for 1 s */
         } else
             st->dwell_p = -1;
     }
@@ -1183,7 +1193,8 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
 }
 
 /* T-670: sound that keeps coming after its place was read, by no more than AFS_WAIT_MAX: read that much later from here. Its
- * labels and its place do not change. A tail that comes at once (after an outage) is no evidence: it spans no wall time */
+ * labels and its place do not change. A tail that comes at once (after an outage) is no evidence: it spans no wall time, and
+ * how late it was does not count, only what a second arrival confirms. What a lag step skips has no place: it is not late */
 static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t hu, int64_t pt, int64_t td)
 {
     int i;
@@ -1191,24 +1202,36 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         ;
     for (; i < st->q.n; i++) {
         AfsItem *it  = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
-        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), lag, need, ev;
+        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), need, ev;
+        int      step, skip;
         it->seen = 1;
         if (!st->base_ok)
             continue;
-        lag  = !a->tl_map ? afs_door_us(a, it->lab_us) : st->tab.n ? st->tab.seg[st->tab.n - 1].lag : st->tab.lag0;
+        if (!a->tl_map)
+            need = av_rescale(it->lab_us + afs_door_us(a, it->lab_us) + st->base, a->fg_in_rate, 1000000);
+        else if (place_of(st, it, INT64_MIN / 4, st->base, a->fg_in_rate, &need, &step, &skip) >= it->f->nb_samples)
+            continue;
         /* the house position when it came against the start of the reader's tick that its place is in */
-        need = av_rescale(av_rescale(it->lab_us + lag + st->base, a->fg_in_rate, 1000000) / fs * fs, 1000000, a->fg_in_rate);
+        need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
         if (need <= st->wait || need > AFS_WAIT_MAX - AFS_WAIT_MARG)
             continue;
-        if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN) {
-            st->lw_wc = it->wc;
-            st->lw_us = st->lw_max = 0;
+        if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
+            st->lw_wc  = st->lw_at = it->wc;
+            st->lw_us  = st->lw_max = st->lw_cur = st->lw_top = 0;
+            st->lw_gen = it->gen;
+            st->lw_reop = it->reop;
+        }
+        if (it->wc - st->lw_at >= AFS_WAIT_ARR) {        /* another arrival */
+            st->lw_at  = it->wc;
+            st->lw_top = FFMAX(st->lw_top, st->lw_cur);
+            st->lw_cur = 0;
         }
         st->lw_us  += dur;
-        st->lw_max  = FFMAX(st->lw_max, need);
+        st->lw_cur  = FFMAX(st->lw_cur, need);
+        st->lw_max  = FFMAX(st->lw_max, FFMIN(st->lw_top, st->lw_cur));   /* the second latest arrival's */
         ev = av_clip64(st->lw_max, AFS_WAIT_EV0, AFS_WAIT_EV);
-        if (st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
+        if (st->lw_max && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
                    (st->lw_max + AFS_WAIT_MARG) / 1000.0, st->wait / 1000.0);
