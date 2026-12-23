@@ -403,7 +403,7 @@ static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
         return;
     }
     st->late_samp += n;
-    if (st->late_samp == st->late_logged)
+    if (st->late_samp - st->late_logged < FFMAX(a->fg_in_rate / 1000, 1))   /* under 1 ms: rounding, in the total only */
         return;
     now = av_gettime_relative();
     if (now - st->late_log_wc >= 10000000) {
