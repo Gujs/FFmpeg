@@ -137,7 +137,7 @@ typedef struct AfsState {
     int64_t  base;                  /* the last tick's phase - h0 (us) */
     int      base_ok;
     int64_t  lw_wc, lw_us, lw_max;  /* late sound: the window's start, how much, how late (its second latest arrival) */
-    int64_t  lw_at, lw_cur, lw_top; /* ... the latest frame's arrival, how late its arrival is, those before */
+    int64_t  lw_at, lw_cur, lw_top; /* ... this arrival's start, how late it is, those before */
     int      lw_gen, lw_reop;       /* ... of one label edit and one decoder */
 } AfsState;
 
@@ -1221,11 +1221,11 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
             st->lw_gen = it->gen;
             st->lw_reop = it->reop;
         }
-        if (it->wc - st->lw_at >= dur * 3 / 4) {         /* another arrival: a backlog comes faster than it plays */
+        if (it->wc - st->lw_at >= AFS_WAIT_EV0) {        /* another arrival: a backlog is decoded in less, pauses and all */
+            st->lw_at  = it->wc;
             st->lw_top = FFMAX(st->lw_top, st->lw_cur);
             st->lw_cur = 0;
         }
-        st->lw_at   = it->wc;
         st->lw_us  += dur;
         st->lw_cur  = FFMAX(st->lw_cur, need);
         st->lw_max  = FFMAX(st->lw_max, FFMIN(st->lw_top, st->lw_cur));   /* the second latest arrival's */
