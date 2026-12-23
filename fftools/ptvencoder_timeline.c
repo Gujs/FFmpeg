@@ -512,6 +512,7 @@ static int cmp_i64(const void *a, const void *b)
  * ONE rule of evidence (skew_blocks, skew_at): so many blocks of 1.25 s of picture time in a row, each with 2 readings or
  * more, the median of each within A/5 of the place; A = |S|, 150 .. 300 ms.
  *   reference     the 6 blocks up to the arrival of the step are at their own median
+ *                 (to stay as sent, T-668: within a quarter of S, 150 ms at most, here and in the answer)
  *   answer        the 4 blocks up to the reading just taken, all later than 1.5 s after the last event, are at reference
  *                 + S (a relabel) or at the reference (sound sent twice, or steps that took each other back)
  * State              input                                                     becomes
@@ -522,6 +523,7 @@ static int cmp_i64(const void *a, const void *b)
  *                    the pictures first, the sound crossing later)
  * any                the video is on another stream                            readings void; OPEN: UNANSWERED
  * NONE               a step back > 150 ms alone (chk_new)                     OPEN, 20 s from now; no reference: UNANSWERED
+ * NONE               such a step back, its reference steady to S/4 only       OPEN: only the answer at the reference counts
  * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared, the sum kept for 20 s
  * NONE               such a step back against that sum, it >= 150 ms (T-667:   OPEN: only the answer at the place from before
  *                    the pictures restarted first, the sound crosses later)    that sum counts; that place not known: UNANSWERED
@@ -591,6 +593,13 @@ static int64_t chk_tol(int64_t S)
     return av_clip64(llabs(S), 150000, 300000) / 5;
 }
 
+/* T-668: to find it back at its place moves nothing: rougher readings do (sound in PES of 170 ms varies by 65 ms); at most a
+ * quarter of the step on the reference and on the answer, so never the place a relabel goes to */
+static int64_t chk_tol_stay(int64_t S)
+{
+    return FFMAX(chk_tol(S), FFMIN(llabs(S) / 4, 150000));
+}
+
 /* fixed at start: a track on the classic path has no reader to wait for the answer */
 static int chk_on(const DemuxArgs *d, int si)
 {
@@ -644,7 +653,7 @@ static void tl_event(PtvTimeline *t)
          * be is for the step to say (chk_step), as for every other place: at the least tolerance a source of 170 ms per PES
          * lost its place by the luck of its phase (vt-t636o: 37 ms of 30, the step -3 s) */
         if (s->chk == TL_CHK_NONE && llabs(s->chk_moved) < TL_CHK_BACK && s->skew_n &&
-            (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_tol(INT64_MAX)) {
+            (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_tol_stay(INT64_MAX)) {
             s->chk_keep     = ref;
             s->chk_keep_dev = dev;
             s->chk_keep_v   = s->skew[0].v;
@@ -707,16 +716,18 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
          * from before, no relabel, however steady it was between the two */
         int back = llabs(s->chk_moved) >= TL_CHK_BACK && (s->chk_moved > 0) != (js > 0) && t->v_run - s->chk_moved_v <= TL_CHK_MAX;
         int same = back || !s->chk_moved;
+        int64_t dev = chk_place(s, end, &s->chk_ref);
         s->chk_s     = js;
         s->chk_clk   = s->clk_ref;
         s->chk_moved = 0;
-        s->chk_stay  = chk_place(s, end, &s->chk_ref) > chk_tol(js) || back;
-        if (s->chk_stay && !(same && s->chk_keep_ok && s->chk_keep_dev <= chk_tol(js) && end >= s->chk_keep_v &&
+        s->chk_stay  = back || dev > chk_tol(js);
+        back        |= dev > chk_tol_stay(js);     /* none, or not the one to go back to: the kept one */
+        if (back && !(same && s->chk_keep_ok && s->chk_keep_dev <= chk_tol_stay(js) && end >= s->chk_keep_v &&
                              end - s->chk_keep_v <= TL_CHK_MAX && s->rep_us == s->chk_keep_rep && !s->mute && !s->mute_old)) {
             chk_unanswered(d, t, si, "no steady place against the pictures before it");
             return;
         }
-        if (s->chk_stay)
+        if (back)
             s->chk_ref = s->chk_keep;
         s->chk = TL_CHK_OPEN;
         s->ask0 = 0;
@@ -761,7 +772,7 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
     }
     if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, m))
         return 0;
-    stay = skew_at(m, TL_BLK_ANS, s->chk_ref, chk_tol(S));
+    stay = skew_at(m, TL_BLK_ANS, s->chk_ref, chk_tol_stay(S));
     if (!stay && (s->chk_stay || !judged))
         return 0;
     if (!stay && !(skew_at(m, TL_BLK_ANS, s->chk_ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
