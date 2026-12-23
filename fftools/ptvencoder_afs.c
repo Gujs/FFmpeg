@@ -881,19 +881,25 @@ static void went_back(AfsState *st, AfsItem *it)
  * once they followed (their lag map collapsed), to nothing before that. One rule: once it has sound for this tick (from the
  * tick's start, when a run is on air), all before it is late and goes; as long as it has none — it is late itself — what
  * can play plays. What waits more than a second for its place then is no part of the timeline either: it does not hold
- * the queue */
+ * the queue.
+ * Single input, the same rule with each frame at D of its own label. T-639: a restart, the pictures first; the sound still
+ * on its old clock finds the pictures' new D by its label (3 s late, over the new clock's own sound). T-664: a frame
+ * labelled just before the first picture of a clock hours ahead finds the old D and waits hours at the queue's head; there
+ * the labels do not go back, so sound that is due behind a head that waits is enough */
 static int follow_back(AudioState *a, AfsState *st, int64_t P, int fs, int64_t base)
 {
     int      rate = a->fg_in_rate, i, k, back = 0, hit = -1, waits = st->run && st->pend_sil >= rate, step, skip, ret;
     int64_t  pos;
     AfsItem *it;
-    for (i = 0; a->tl_map && i < st->q.n; i++) {
+    for (i = 0; i < st->q.n; i++) {
         it   = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
         back |= it->back;
-        if (!back && (i || st->run))
+        if (!back && (i || st->run) && (a->tl_map || !waits))
             continue;
+        if (!a->tl_map)
+            st->tab.lag0 = afs_door_us(a, it->lab_us - it->off_us + av_rescale(it->off, 1000000, rate));
         k = place_of(st, it, P, base, rate, &pos, &step, &skip);
-        if (!back)
+        if (!back && !i && !st->run)
             waits = pos >= P + rate;
         else if (pos < P + (st->run ? 1 : fs) && (k < it->f->nb_samples || waits)) {
             hit  = i;                                    /* (the last such stretch counts) */
