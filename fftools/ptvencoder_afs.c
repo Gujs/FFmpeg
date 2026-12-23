@@ -1216,7 +1216,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         else if (place_of(st, it, INT64_MIN / 4, st->base, a->fg_in_rate, &need, &step, &skip) >= it->f->nb_samples)
             continue;
         d = av_rescale(need - (a->tl_map ? it->off : 0), 1000000, a->fg_in_rate) - st->base - it->lab_us;
-        if (d > st->lw_d + 1000 && st->lw_dset) {        /* the program delay (the slot's lag) went up */
+        if (d >= st->lw_d + AFS_WAIT_EV0 && st->lw_dset) {   /* the program delay (the slot's lag) stepped up, no wobble */
             int64_t up = d - st->lw_d, old = st->wait;
             st->lw_max -= up; st->lw_cur -= up; st->lw_top -= up;
             if (FFMAX(st->lw_cur, st->lw_top) <= 0)
