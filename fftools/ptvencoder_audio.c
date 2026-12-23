@@ -2187,6 +2187,36 @@ static int64_t vph_door(AudioState *a, const AVFrame *frame)
     return a->vph_us;
 }
 
+/* 2.3.0 T-664: the door's upper bound, the counterpart of its lower one (what lies behind the front is trimmed): sound is
+ * never placed further ahead of the house than the clock lets a picture run ("resync: picture far ahead of the house").
+ * A source back on a clock hours ahead: the picture's resync writes the new D from the first picture's label, but a frame
+ * read before that write (T-637 keeps the D of its read), or labelled a few ms before that picture, still found the old D:
+ * placed 9091 s ahead, aresample padded it with silence until its buffer was full (46 min) and the track stayed dark after
+ * the source was back (cow-1 FaithNFreedom_TV 2026-12-21, glo-1 Nilo_Filmes 10:46-11:32). Such a frame takes the newest D
+ * if that puts it within the bound. If no D does, no program decision covers it yet: above the audio lead the delivery
+ * gate can hold it is not played (door_far, the fill goes on); below that it is a lead the source labels, as sent. */
+static void door_ahead(AudioState *a, int64_t lab)
+{
+    int64_t pos = atomic_load_explicit(&g_house_out_us, memory_order_relaxed), h0, lead, x, dn;
+    a->door_far = 0;
+    if (a->nbs_feeding || pos <= 0 || !a->h0 || !a->h0_lock)
+        return;
+    pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
+    if (h0 == AV_NOPTS_VALUE)
+        return;
+    lead = FFMAX3(atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed),
+                  atomic_load_explicit(&g_bank_us, memory_order_relaxed),
+                  (int64_t)g_curt.cur_sp * atomic_load_explicit(&g_house_tick_us, memory_order_relaxed)) + 2000000;
+    x = lab + (g_aglue_ms > 0 ? a->glue_off_us : 0) - h0 - pos;      /* ahead of the house, D not counted */
+    if (x + a->hsg_hs <= lead)
+        return;
+    dn = ptv_pmap_us(AV_NOPTS_VALUE);
+    if (llabs(x + dn) <= lead)
+        a->hsg_hs = dn;
+    else if (x + a->hsg_hs > lead + PTV_DLV_HOLD_S * 1000000LL)
+        a->door_far = x + a->hsg_hs;
+}
+
 /* 2.0.0 T-321: the house_skew a real frame meets at the graph door. A short source gap (no hold) ends at the door
  * before it ends on air: the returning audio arrives while the video still repeats frames through the gap, so
  * house_skew carries that dup run (2 s flaps: +600 ms); ~1.6 s later the video shows the post-gap content, house_skew
@@ -2204,6 +2234,7 @@ static int64_t hs_door(AudioState *a, const AVFrame *frame, int64_t hs, int64_t 
      * decision, so there is nothing to keep over a short gap and nothing to freeze in a video-only hold */
     if (pm_on(a)) {
         a->hsg_hs = a->hring_dset ? a->hring_dcur : ptv_pmap_us(lab);   /* T-637: a kept frame keeps its read's D */
+        door_ahead(a, lab);
         return a->hsg_hs;
     }
     if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
@@ -2370,6 +2401,41 @@ static int cv_feed(AudioState *a, const AVFrame *in)
 
 static int audio_feed(AudioState *a, AVFrame *frame);
 
+/* 2.3.0 T-665: the silence of a long forward step is fed here, not left to aresample. It pads the whole step into its own
+ * buffer, but gives it out only as more frames come in (measured: 1 s with the frame that stepped, 1 s and 2.6 s with the
+ * two after it). One frame placed 4.6 s ahead just before the program's D stepped back, the frames after it dropped behind
+ * the door: 3.5 s of silence stayed in the buffer, nothing was sent for 2.7 s (rich2997long-t389/sync_storm_2 at 78 s) */
+#define PTV_BRIDGE_US     500000                          /* shorter: aresample gives it out with the frame itself */
+#define PTV_BRIDGE_MAX_US (1000000LL * PTV_DLV_HOLD_S)    /* longer: left to aresample as before (what the delivery gate holds) */
+static int gap_bridge(AudioState *a, const AVFrame *like, int64_t from, int64_t to)
+{
+    int64_t left = av_rescale(to - from, like->sample_rate, 1000000), done = 0;
+    int ret = 0;
+    while (left > 0 && ret >= 0) {
+        AVFrame *s = av_frame_alloc();
+        if (!s)
+            return AVERROR(ENOMEM);
+        s->nb_samples  = FFMIN(left, 1024);
+        s->format      = like->format;
+        s->sample_rate = like->sample_rate;
+        s->pts         = av_rescale_q(from + av_rescale(done, 1000000, like->sample_rate), AV_TIME_BASE_Q, a->ist_tb);
+        if ((ret = av_channel_layout_copy(&s->ch_layout, &like->ch_layout)) >= 0 &&
+            (ret = av_frame_get_buffer(s, 0)) >= 0) {
+            av_samples_set_silence(s->extended_data, 0, s->nb_samples, s->ch_layout.nb_channels, s->format);
+            done += s->nb_samples;
+            left -= s->nb_samples;
+            if (g_diag)
+                a->dbg_in_samp += s->nb_samples;
+            if ((ret = av_buffersrc_add_frame(a->afsrc, s)) >= 0) {
+                a->fg_end_us = from + av_rescale(done, 1000000, like->sample_rate);
+                ret = audio_drain_fg(a);
+            }
+        }
+        av_frame_free(&s);
+    }
+    return ret;
+}
+
 /* T-637: feed one frame with its own ring D (NOPTS: none — a synthesized frame, or a frame read outside a hold); the
  * outer frame's D is restored after (the feeds nest: a held frame's replay, the silence a frame's pass synthesizes) */
 static int feed_with_d(AudioState *a, AVFrame *frame, int64_t d)
@@ -2443,6 +2509,7 @@ static void hring_flush(AudioState *a)
 static int audio_feed(AudioState *a, AVFrame *frame)
 {
     uint8_t **out = NULL;
+    int64_t fg_end = AV_NOPTS_VALUE;               /* T-665: this frame's end at the graph's input */
     int out_max, got, ret = 0;
     int hold_end = 0;                              /* T-640 */
     if (a->cv_feeding && !a->hold_feeding && !a->nbs_feeding) {
@@ -3027,6 +3094,20 @@ graph_in:
             if (g_vphase && !a->multiview)          /* 2.2.2 T-499: + the shown picture's sub-frame phase */
                 sk += vph_door(a, frame);
             if (sk) frame->pts += av_rescale_q(sk, AV_TIME_BASE_Q, a->ist_tb);
+            if (a->door_far) {                  /* T-664: no program decision covers this frame: silence until one does */
+                int64_t fw = av_gettime_relative();
+                if (!a->door_far_wc || fw - a->door_far_wc > 60000000) {
+                    a->door_far_wc = fw;
+                    av_log(NULL, AV_LOG_WARNING, "[PTV-ADISC] a%d(in%d) sound labelled far ahead of the house (%.1f s) — "
+                           "not played, silence until the program map covers it\n", a->dbg_k, a->dbg_in, a->door_far / 1e6);
+                }
+                a->door_far = 0;
+                if (a->gs_ok) {                 /* T-478: not played — not the track's last arrival */
+                    a->glue_raw_last_us = a->gs_raw; a->glue_raw_dur_us = a->gs_dur; a->glue_wall_last_us = a->gs_wall;
+                }
+                nbs_fill_quantum(a);
+                return 0;
+            }
         }
         /* 1.0.1-pre14 steer bus (§5 rule 1): the corrector's cumulative trim, injected at the
          * SAME single graph-door site as glue_off/house_skew — aresample=async
@@ -3193,18 +3274,26 @@ graph_in:
          * a house_skew or LAYERA step that reaches swr counts, by design). */
         if (frame->pts != AV_NOPTS_VALUE) {
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
-            if (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000) {
+            /* T-665: against the graph's own end — acomp_exp_us is cleared at every deliberate step, the graph goes on */
+            int64_t gap0 = a->fg_end_us;
+            int bridge;
+            fg_end = inus + (frame->sample_rate > 0 ? av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
+            bridge = gap0 != AV_NOPTS_VALUE && inus - gap0 > PTV_BRIDGE_US && inus - gap0 <= PTV_BRIDGE_MAX_US;
+            if (bridge || (a->acomp_exp_us != AV_NOPTS_VALUE && llabs(inus - a->acomp_exp_us) > 25000)) {
                 int64_t nowc = av_gettime_relative();
                 a->acomp_cnt++;
                 if (a->acomp_log_us == 0 || nowc - a->acomp_log_us >= 10000000) {
                     a->acomp_log_us = nowc;
                     av_log(NULL, AV_LOG_WARNING,
-                           "[PTV-ACOMP] a%d(in%d) input pts step %+"PRId64"ms — swr hard compensation likely (click risk) (total %"PRId64")\n",
-                           a->dbg_k, a->dbg_in, (inus - a->acomp_exp_us) / 1000, a->acomp_cnt);
+                           "[PTV-ACOMP] a%d(in%d) input pts step %+"PRId64"ms — %s (total %"PRId64")\n",
+                           a->dbg_k, a->dbg_in, (inus - (bridge ? gap0 : a->acomp_exp_us)) / 1000, bridge ? "filled with silence" :
+                           "swr hard compensation likely (click risk)", a->acomp_cnt);
                 }
             }
             a->acomp_exp_us = inus + (frame->sample_rate > 0 ?
                 av_rescale(frame->nb_samples, 1000000, frame->sample_rate) : 0);
+            if (bridge && (ret = gap_bridge(a, frame, gap0, inus)) < 0)
+                return ret;
         }
         if (g_diag && frame->pts != AV_NOPTS_VALUE) {   /* [PTV-ASTEP] pre-graph label-step detector */
             int64_t inus = av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
@@ -3222,6 +3311,8 @@ graph_in:
         }
         if ((ret = av_buffersrc_add_frame(a->afsrc, frame)) < 0)
             return ret;
+        if (fg_end != AV_NOPTS_VALUE)
+            a->fg_end_us = fg_end;                 /* before the drain: a re-anchor in it does not move the graph */
         return audio_drain_fg(a);
     }
     if (!a->swr)                       /* v0.9.17.1: path dead (init failed, AFMT retry pending) — drop, never deref NULL */
@@ -4484,6 +4575,7 @@ int build_audio_filter(AudioState *a, AVCodecContext *adec, AVRational tb,
              tb.num, tb.den, a->fg_in_rate,
              av_get_sample_fmt_name(a->fg_in_fmt), chl);
     if ((ret = avfilter_graph_create_filter(&a->afsrc, bsrc, "in", args, NULL, a->afg)) < 0) goto end;
+    a->fg_end_us = AV_NOPTS_VALUE;
     if ((ret = avfilter_graph_create_filter(&a->afsink, bsink, "out", NULL, NULL, a->afg)) < 0) goto end;
 
     av_channel_layout_describe(&a->out_chl, outchl, sizeof outchl);   /* -ac:a:N target layout */
