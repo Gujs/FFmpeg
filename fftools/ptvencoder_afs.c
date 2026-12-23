@@ -8,7 +8,8 @@
  * + L on a mosaic slot, and then plays on contiguously: the phase loop (slice 2, contract 8) keeps it on its place by a
  * resampling ratio within +-1 % (time constant 30 s) and one faded step when it is off by more than the labels' jitter
  * for 1 s (single input) or by half a frame (a mosaic slot, at once). A hole or a label step starts a new run at its place. Sound that arrives after its
- * place is dropped, missing sound is silence: the track never stops and never waits.
+ * place is dropped, missing sound is silence: the track never stops. A source that keeps sending its sound late is read
+ * that much later (T-670, at most AFS_WAIT_MAX); its place does not change.
  *
  * Ownership: label edits (glue_off) and decoder events are the writer's and ride on each ring item; placement, the
  * graph, the encoders, the sensor and the post-event sync check (observe only) are the reader's.
