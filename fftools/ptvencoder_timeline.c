@@ -623,9 +623,10 @@ static void tl_event(PtvTimeline *t)
     for (i = 0; i < t->nst; i++) {
         TlStream *s = &t->st[i];
         int64_t ref;
-        if (s->chk == TL_CHK_NONE && chk_place(s, t->v_run, chk_tol(0), &ref)) {
+        /* up to its own last reading: an outage takes the sound first, the pictures run on without it (vt-t636o) */
+        if (s->chk == TL_CHK_NONE && s->skew_n && chk_place(s, s->skew[0].v, chk_tol(0), &ref)) {
             s->chk_keep     = ref;
-            s->chk_keep_v   = t->v_run;
+            s->chk_keep_v   = s->skew[0].v;
             s->chk_keep_rep = s->skew_rep;
             s->chk_keep_ok = 1;
         }
