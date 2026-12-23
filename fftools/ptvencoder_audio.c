@@ -3584,7 +3584,7 @@ static void rl_eval(AudioState *a, int64_t now)
 
     if (!a->rl_pend || a->rl_n - a->rl_pos < W || now - a->rl_wc < 1200000)
         return;
-    if (a->rl_pend == 1 && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO &&
+    if (a->rl_pend == 1 && !a->rl_ask && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO &&
         atomic_load_explicit(&g_rl_undone[a->dbg_k], memory_order_relaxed) == a->rl_seq) {
         a->rl_pend = 0;                                 /* the demux reverted the erase (one corrupt timestamp) */
         return;
@@ -3623,12 +3623,12 @@ static void rl_eval(AudioState *a, int64_t now)
             if (a->rl_pos - sb + oth[i] >= lo && a->rl_pos - sb + oth[i] + W <= a->rl_pos)
                 c_oth = FFMAX(c_oth, rl_corr(a->rl_env, a->rl_pos, a->rl_pos - sb + oth[i], W));
     }
-    /* 2.4 T-663: nothing was erased, the timeline asks (rl_post): only a clear repeat is an answer. "Does not repeat" is
+    /* 2.4 T-663: nothing was erased, the timeline asks (chk_ask): only a clear repeat is an answer. "Does not repeat" is
      * none: other content after an honest splice does not either */
     if (a->rl_ask) {
         int twice = !why && c_rep >= 0.8 && c_rep - c_oth >= 0.3;
         if (twice)
-            atomic_store_explicit(&g_rl_twice[a->dbg_k], a->rl_seq, memory_order_relaxed);
+            atomic_store_explicit(&g_rl_twice[a->dbg_k], a->rl_ask >> 24, memory_order_relaxed);
         av_log(NULL, AV_LOG_INFO, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms step, labels as sent: %s (corr %.2f, other lags "
                "%.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" : why ? why :
                "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth);
@@ -3710,13 +3710,25 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_ev_last   = ev;
         a->rl_ev_chg_wc = now;
     }
+    if (a->rl_ask_new && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
+        if (a->rl_pend || a->rl_armed)                  /* one seam at a time */
+            atomic_store_explicit(&g_rl_lost[a->dbg_k], a->rl_ask_new >> 24, memory_order_relaxed);
+        else {
+            a->rl_pend = 1;
+            a->rl_ask  = a->rl_ask_new;
+            a->rl_pos  = a->rl_n;
+            a->rl_S_us = a->rl_ask & 0xffffff;
+            a->rl_wc   = now;
+        }
+    }
+    a->rl_ask_new = 0;
     if (a->rl_armed && !a->rl_pend && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
         a->rl_pend  = 1;
+        a->rl_ask   = 0;
         a->rl_pos   = a->rl_n;
         a->rl_S_us  = atomic_load_explicit(&g_rl_step_us[a->dbg_k], memory_order_relaxed);
         a->rl_wc    = atomic_load_explicit(&g_rl_wc[a->dbg_k], memory_order_relaxed);
         a->rl_seq   = atomic_load_explicit(&g_rl_seq[a->dbg_k], memory_order_relaxed);
-        a->rl_ask   = !!atomic_load_explicit(&g_rl_ask[a->dbg_k], memory_order_relaxed);
     }
     a->rl_armed = 0;
     if (a->rl_ch && ch != a->rl_ch) {                   /* a format switch (splice): its envelopes do not compare */
@@ -4427,6 +4439,8 @@ void *audio_thread(void *arg)
         if (!a->wd_frame_us) a->wd_frame_us = av_gettime_relative();   /* seed at first packet */
         if (pkt && (pkt->flags & PTV_PKT_FLAG_RELABEL))
             a->rl_armed = 1;                     /* 2.0.1 T-087: the next decoded frame starts the seam */
+        if (pkt && (pkt->flags & PTV_PKT_FLAG_ASK))
+            a->rl_ask_new = (intptr_t)pkt->opaque;   /* T-663: likewise */
         if (pkt)
             a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP);   /* T-656: all its frames are received below; the AAC, AC-3
                                                                  * and MPEG decoders hold none back (one that does: Opus,

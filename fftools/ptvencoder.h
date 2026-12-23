@@ -271,6 +271,9 @@ typedef struct DlvGate {
 #define PTV_PKT_FLAG_CC_ONLY (1 << 21)    /* 2.1 T-326: the EIA-608 data of a corrupt-discarded video packet (A53 side data);
                                            * dts = its dts step after the previous video packet, pts = its pts - dts */
 #define PTV_PKT_FLAG_STEP (1 << 22)       /* 2.4 T-656 (AFS): a step of this audio packet's labels is not answered */
+#define PTV_PKT_FLAG_ASK (1 << 23)        /* 2.4 T-663 (AFS): the first packet after a step back that goes out as sent: does the
+                                           * sound repeat? pkt->opaque = PTV_ASK(question, the step back in us) */
+#define PTV_ASK(id, us) ((void *)(intptr_t)((id) << 24 | (us)))     /* us < 16 s */
 #define PTV_CC_PEND       8               /* T-326: such captions waiting for their place in display order */
 #define PTV_CC_PEND_BYTES 96              /* ... cc_data of one picture: up to 31 triplets */
 typedef struct PtvSlotBind { AVCodecParameters *par; AVRational tb, avg; } PtvSlotBind;
@@ -1324,7 +1327,7 @@ typedef struct AudioState {
     int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded */
     int              rl_armed;                        /* a flagged packet was sent: the next frame starts the seam */
     int              rl_pend;                         /* 1 = demux erase pending, 2 = graph-door (AGLUE) erase pending */
-    int              rl_ask;                          /* 2.4 T-663: the pending seam is a question of the timeline (g_rl_ask) */
+    int64_t          rl_ask_new, rl_ask;              /* 2.4 T-663: PTV_ASK of a packet sent / of the pending seam; 0 = none */
     int64_t          rl_pos, rl_S_us, rl_wc, rl_seq;  /* seam bin, erased step, wall time, demux sequence */
     int64_t          rl_ev_last, rl_ev_chg_wc;        /* this slot's video edit ledger: last value, wall µs of its last change */
     int              rl_ch;                           /* T-087: channel count of the last decoded frame */
@@ -2290,9 +2293,8 @@ extern _Atomic int64_t g_acorrupt;                        /* total corrupt-disca
 extern _Atomic int64_t g_rl_step_us[PTV_MAX_AUDIO];      /* 2.0.1 T-087: per global track, the edit the demux posted with its
                                                            * last audio-first backward erase (+ = labels moved later) */
 extern _Atomic int64_t g_rl_wc[PTV_MAX_AUDIO], g_rl_seq[PTV_MAX_AUDIO], g_rl_undone[PTV_MAX_AUDIO];
-extern _Atomic int64_t g_rl_ask[PTV_MAX_AUDIO];          /* 2.4 T-663: that edit was not made, the labels go out as sent: 1 = only
-                                                           * ask whether the sound repeats across the step ... */
-extern _Atomic int64_t g_rl_twice[PTV_MAX_AUDIO];        /* ... yes, for the g_rl_seq given here (audio thread → demux) */
+extern _Atomic int64_t g_rl_twice[PTV_MAX_AUDIO], g_rl_lost[PTV_MAX_AUDIO];   /* 2.4 T-663: per global track, the last question
+                                                           * (PTV_ASK) whose sound repeats / that another one kept from being judged */
 extern _Atomic int64_t g_rl_force_us[PTV_MAX_AUDIO];     /* 2.2.1 rc8: per-stream erases of a joint relabel — sensor-neutral by construction */
 extern _Atomic int64_t g_adamage_wc[PTV_MAX_AUDIO];      /* 2.0.0-pre9.3 (T-080 A2): per global track, wall us of the
                                                            * last corrupt-discarded packet (demux → audio thread) */

@@ -116,7 +116,8 @@ typedef struct TlStream {
     int     skew_n;
     int     chk;                              /* TL_CHK_*: its steps against the pictures (the table above skew_blocks) */
     int     chk_new;                          /* a step back in this window opens a question */
-    int64_t chk_ask;                          /* T-663: that step, asked of the audio thread (rl_post); 0 = none */
+    int64_t ask0, ask, ask_us;                /* T-663: the open question's first and last PTV_ASK, the last one's step */
+    void   *ask_mark;                         /* ... still to go out with its packet */
     int64_t chk_s, chk_ref;                   /* the sum of its steps since the reference, which is before the first */
     int64_t chk_keep;                         /* T-639: its place against the pictures before the last event ... */
     int64_t chk_keep_dev;                     /* ... this steady */
@@ -523,8 +524,8 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               a step, its own or the pictures'                          OPEN, S grows, read anew, 20 s from now
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
- * OPEN               the sound itself repeats across its step (T-663)         NONE, labels stay as sent; more steps than
- *                                                                              that one: OPEN, never a repair
+ * OPEN               the sound repeats across its step, the only one (T-663)  NONE, labels stay as sent
+ * OPEN               ... across one of several, or one could not be judged     OPEN, only the answer at the reference counts
  * OPEN               a reading, the answer at reference + S (2 s at most),     NONE, one repair by -S
  *                    the reference right before the step
  * OPEN               20 s of pictures, its own sound there or not (none while   UNANSWERED, one warning; not while a window
@@ -536,9 +537,9 @@ static int cmp_i64(const void *a, const void *b)
  * mute decides it.
  * OPEN and UNANSWERED: every packet sent says so (ptv_demux_dispatch), its frames take it to lipsync= and the sync check.
  * Only for a stream all of whose transcoded tracks run the audio frame sync (chk_on); the others are repaired at once.
- * T-663: sound sent twice whose delay stays (a mux with a fixed audio rate) has the place of a relabel. The T-087 check
- * reads the sound across the step, ~1.2 s after it: only its clear "repeats" counts (music that repeats by itself after just
- * S and not after S +-250, 500 ms reads the same: accepted). No such verdict: the place decides alone.
+ * T-663: sound sent twice whose delay stays (a mux with a fixed audio rate) has the place of a relabel. Each step back of
+ * its own is also asked of the audio thread (PTV_ASK, the T-087 check, ~1.2 s): only its clear "repeats" counts (sound that
+ * repeats by itself after just S and not after S +-250, 500 ms reads the same: accepted). Else the place decides alone.
  * Not covered: a step back below 150 ms alone */
 
 /* a reading, at most one every TL_SKEW_US of picture time; 1 = stored */
@@ -681,34 +682,6 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t)
 }
 
 /* a stream moved against the pictures by js; end = v_run at its arrival if it may have been a relabel, else AV_NOPTS_VALUE */
-/* T-087: the audio thread checks the content across the seam (relabel or repeat) and the sensor reads it accordingly, as after
- * the demux absorber's backward erase this replaces; ask = nothing is erased, only the question (T-663) */
-static void rl_post(const DemuxArgs *d, TlStream *s, int si, int64_t step, int64_t nw, int ask)
-{
-    int j;
-    for (j = 0; g_rlcheck && j < d->n_audio; j++)
-        if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO) {
-            int g = d->aglobal[j];
-            atomic_store_explicit(&g_rl_step_us[g], step, memory_order_relaxed);
-            atomic_store_explicit(&g_rl_wc[g], nw, memory_order_relaxed);
-            atomic_store_explicit(&g_rl_ask[g], ask, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_rl_seq[g], 1, memory_order_relaxed);
-            s->rl_mark = 1;
-        }
-}
-
-/* T-663: the audio thread found the sound repeated across the step last asked */
-static int rl_twice(const DemuxArgs *d, int si)
-{
-    int j;
-    for (j = 0; j < d->n_audio; j++)
-        if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO &&
-            atomic_load_explicit(&g_rl_twice[d->aglobal[j]], memory_order_relaxed) ==
-            atomic_load_explicit(&g_rl_seq[d->aglobal[j]], memory_order_relaxed))
-            return 1;
-    return 0;
-}
-
 static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int64_t end)
 {
     TlStream *s = &t->st[si];
@@ -730,27 +703,33 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         if (s->chk_stay)
             s->chk_ref = s->chk_keep;
         s->chk = TL_CHK_OPEN;
-        s->chk_ask = 0;
+        s->ask0 = 0;
     } else
         s->chk_keep_ok = 0;                    /* it moved: its place from before is gone */
     s->skew_n = 0;
     s->chk_v = s->chk_from = t->v_run;
-    if (s->chk == TL_CHK_OPEN && end != AV_NOPTS_VALUE) {      /* its own step back, its packets go out next */
-        rl_post(d, s, si, -js, av_gettime_relative(), 1);
-        s->chk_ask = s->rl_mark ? js : 0;
-    }
 }
 
 /* a reading was just taken; returns the repair (us) */
+/* T-663: the latest question answered so by the audio thread, on any track of the stream */
+static int64_t ask_last(const DemuxArgs *d, int si, _Atomic int64_t *v)
+{
+    int64_t r = 0;
+    int j;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
+            r = FFMAX(r, atomic_load_explicit(&v[d->aglobal[j]], memory_order_relaxed));
+    return r;
+}
+
 static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
 {
     TlStream *s = &t->st[si];
     int64_t m[TL_BLK_ANS], S = s->chk_s;
     int stay;
-    if (s->chk_ask && rl_twice(d, si)) {
-        int one = s->chk_ask == S && !s->chk_stay;
-        s->chk_ask = 0;
-        if (one) {
+    if (s->ask0 && !s->chk_stay) {
+        int64_t tw = ask_last(d, si, g_rl_twice);
+        if (tw == s->ask && s->ask == s->ask0 && s->ask_us == S) {
             s->chk = TL_CHK_NONE;
             t->ev_n++;
             av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d event #%"PRId64" (stream %d): its step %+.3f s was sound sent twice, labels "
@@ -758,7 +737,8 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
                    s->rep_us / 1e6);
             return 0;
         }
-        s->chk_stay = 1;                       /* one of several steps: what they add up to is no relabel */
+        if (tw >= s->ask0 || ask_last(d, si, g_rl_lost) >= s->ask0)
+            s->chk_stay = 1;                   /* one of several steps, or one not judged: the sum is no proven relabel */
     }
     if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, m))
         return 0;
@@ -820,6 +800,14 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
         }
         if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old)))
             chk_step(d, t, i, chk_own(t, i) - jv, s->chk_new ? end : AV_NOPTS_VALUE);
+        s->ask_mark = NULL;
+        if (s->chk_new && s->chk == TL_CHK_OPEN && g_rlcheck && chk_own(t, i) < 0 && chk_own(t, i) > -2000000) {
+            static _Atomic int64_t ids;        /* never the same twice: a late verdict answers no later question */
+            s->ask_us   = chk_own(t, i);       /* its own step, whatever the pictures did */
+            s->ask      = atomic_fetch_add_explicit(&ids, 1, memory_order_relaxed) + 1;
+            s->ask0     = s->ask0 ? s->ask0 : s->ask;
+            s->ask_mark = PTV_ASK(s->ask, -s->ask_us);
+        }
         s->chk_new = 0;
     }
 }
@@ -1335,6 +1323,11 @@ static int release(DemuxArgs *d, PtvTimeline *t, int64_t k_old, int64_t k_new, i
                     p->flags |= PTV_PKT_FLAG_RELABEL;
                     t->st[h->si].rl_mark = 0;
                 }
+                if (t->st[h->si].ask_mark) {
+                    p->flags |= PTV_PKT_FLAG_ASK;
+                    p->opaque = t->st[h->si].ask_mark;
+                    t->st[h->si].ask_mark = NULL;
+                }
             }
             if (prog_event && h->path != 3 && !t->st[h->si].await_new &&
                 d->ifmt->streams[h->si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -1703,8 +1696,19 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 s->rep_new = -FFMIN(js, s->rep_us - s->rep_big);
             if (!big && llabs(s->rep_us - s->rep_big + s->rep_new) > 2000000)
                 s->rep_new = 0;               /* bounded: a repair that keeps growing is no relabel (labels as sent) */
-            if (!big && s->rep_new > 0)
-                rl_post(d, s, si, s->rep_new, nw, 0);
+            if (!big && s->rep_new > 0 && g_rlcheck) {
+                /* T-087: the audio thread checks the content across the seam (relabel or repeat) and the sensor reads it
+                 * accordingly, as after the demux absorber's backward erase this replaces */
+                int j;
+                for (j = 0; j < d->n_audio; j++)
+                    if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO) {
+                        int g = d->aglobal[j];
+                        atomic_store_explicit(&g_rl_step_us[g], s->rep_new, memory_order_relaxed);
+                        atomic_store_explicit(&g_rl_wc[g], nw, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&g_rl_seq[g], 1, memory_order_relaxed);
+                        s->rl_mark = 1;
+                    }
+            }
             if (s->rep_new) {
                 s->rep_us += s->rep_new;
                 if (big)

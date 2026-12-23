@@ -295,7 +295,7 @@ int afs_put(AudioState *a, const AVFrame *f)
     it.gen    = atomic_load_explicit(&a->afs_gen, memory_order_relaxed);
     it.afmt   = a->afmt_rebuilds;
     it.reop   = a->dec_reopens;
-    it.mon.rlp   = a->rl_pend || a->rl_undo_us;
+    it.mon.rlp   = (a->rl_pend && !a->rl_ask) || a->rl_undo_us;   /* (a question changes nothing) */
     it.mon.nov   = a->afs_nov;
     it.mon.dmg   = a->dmg_wc;
     it.mon.epoch = a->corr_epoch ? atomic_load_explicit(a->corr_epoch, memory_order_relaxed) : 0;
