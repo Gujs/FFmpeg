@@ -53,8 +53,9 @@ int g_afs;
 #define AFS_META      64            /* fed frames whose start the output has not passed yet */
 #define AFS_WAIT_MAX  4000000       /* T-670: the reader reads at most this much later for sound that comes late (us); under
                                      * the video gate's 6 s, which holds the pictures' packets for the sound */
-#define AFS_WAIT_MARG 150000        /* ... beyond the latest it came (us): fewer steps, each costs AFS_WAIT_EV of sound */
-#define AFS_WAIT_EV   300000        /* ... on this much late sound over at least this much wall time (us) ... */
+#define AFS_WAIT_MARG 150000        /* ... beyond the latest it came (us): fewer steps, each costs the sound it is seen on */
+#define AFS_WAIT_EV0  100000        /* ... on as much late sound, over as much wall time, as it is late: at least this (us) */
+#define AFS_WAIT_EV   300000        /* ... at most this (us) ... */
 #define AFS_WAIT_WIN  5000000       /* ... within this (us) */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
@@ -1190,7 +1191,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         ;
     for (; i < st->q.n; i++) {
         AfsItem *it  = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
-        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), lag, need;
+        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), lag, need, ev;
         it->seen = 1;
         if (!st->base_ok)
             continue;
@@ -1206,7 +1207,8 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         }
         st->lw_us  += dur;
         st->lw_max  = FFMAX(st->lw_max, need);
-        if (st->lw_us >= AFS_WAIT_EV && it->wc - st->lw_wc >= AFS_WAIT_EV) {
+        ev = av_clip64(st->lw_max, AFS_WAIT_EV0, AFS_WAIT_EV);
+        if (st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
                    (st->lw_max + AFS_WAIT_MARG) / 1000.0, st->wait / 1000.0);
