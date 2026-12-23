@@ -58,6 +58,7 @@ int g_afs;
 #define AFS_WAIT_EV   300000        /* ... at most this (us) ... */
 #define AFS_WAIT_WIN  5000000       /* ... within this (us) */
 #define AFS_WAIT_BACK 10000000      /* ... taken back when the program delay goes up within this (us) */
+#define AFS_WAIT_STEP 50000         /* ... by this much: a slot's lag wobbles by ms, its half-frame steps come and go (us) */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
 typedef struct AfsItem {
@@ -139,7 +140,8 @@ typedef struct AfsState {
     int      base_ok;
     int64_t  lw_wc, lw_us, lw_max;  /* late sound: the window's start, how much, how late (its second latest arrival) */
     int64_t  lw_at, lw_cur, lw_top; /* ... this arrival's start, how late it is, those before */
-    int64_t  lw_d, wait0, wait_wc;  /* ... the program delay it saw; the wait before its latest growths, when they began */
+    int64_t  lw_d, lw_dwc;          /* ... the lowest program delay it saw in the last AFS_WAIT_BACK, when */
+    int64_t  wait0, wait_wc;        /* ... the wait before its latest growths, when they began */
     int      lw_dset, lw_gen, lw_reop;       /* ... of one label edit and one decoder */
 } AfsState;
 
@@ -1216,7 +1218,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         else if (place_of(st, it, INT64_MIN / 4, st->base, a->fg_in_rate, &need, &step, &skip) >= it->f->nb_samples)
             continue;
         d = av_rescale(need - (a->tl_map ? it->off : 0), 1000000, a->fg_in_rate) - st->base - it->lab_us;
-        if (d >= st->lw_d + AFS_WAIT_EV0 && st->lw_dset) {   /* the program delay (the slot's lag) stepped up, no wobble */
+        if (d >= st->lw_d + AFS_WAIT_STEP && st->lw_dset) {  /* the program delay (the slot's lag) went up, at once or in steps */
             int64_t up = d - st->lw_d, old = st->wait;
             st->lw_max -= up; st->lw_cur -= up; st->lw_top -= up;
             if (FFMAX(st->lw_cur, st->lw_top) <= 0)
@@ -1227,8 +1229,11 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
                 av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the pictures were late too and the program delay took it (+%.0f ms): "
                        "the sound is read %.0f ms later (was %.0f ms)\n", a->dbg_k, a->dbg_in, up / 1000.0, st->wait / 1000.0, old / 1000.0);
         }
-        st->lw_d    = d;
-        st->lw_dset = 1;
+        if (!st->lw_dset || d <= st->lw_d || d >= st->lw_d + AFS_WAIT_STEP || it->wc - st->lw_dwc >= AFS_WAIT_BACK) {
+            st->lw_d    = d;
+            st->lw_dwc  = it->wc;
+            st->lw_dset = 1;
+        }
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
