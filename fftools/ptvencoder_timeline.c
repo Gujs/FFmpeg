@@ -118,6 +118,7 @@ typedef struct TlStream {
     int     chk_new;                          /* a step back in this window opens a question */
     int64_t chk_s, chk_ref;                   /* the sum of its steps since the reference, which is before the first */
     int64_t chk_keep;                         /* T-639: its place against the pictures before the last event ... */
+    int64_t chk_keep_dev;                     /* ... this steady */
     int64_t chk_keep_v, chk_keep_rep;         /* ... read up to this v_run, with this repair on the stream */
     int64_t skew_rep;                         /* the repair on the stream at the latest reading */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
@@ -603,16 +604,16 @@ static void chk_again(const PtvTimeline *t, TlStream *s)
     }
 }
 
-/* its steady place against the pictures over the blocks up to the picture time `end`; 0 = none */
-static int chk_place(const TlStream *s, int64_t end, int64_t tol, int64_t *ref)
+/* its place against the pictures over the blocks up to the picture time `end`; returns how steady it is (the farthest block
+ * from it, us), INT64_MAX = no place */
+static int64_t chk_place(const TlStream *s, int64_t end, int64_t *ref)
 {
-    int64_t m[TL_BLK_REF], v[TL_BLK_REF];
+    int64_t m[TL_BLK_REF];
     if (!skew_blocks(s, end, TL_BLK_REF, m))
-        return 0;
-    memcpy(v, m, sizeof(v));
-    qsort(v, TL_BLK_REF, sizeof(*v), cmp_i64);
-    *ref = (v[TL_BLK_REF / 2 - 1] + v[TL_BLK_REF / 2]) / 2;
-    return skew_at(m, TL_BLK_REF, *ref, tol);
+        return INT64_MAX;
+    qsort(m, TL_BLK_REF, sizeof(*m), cmp_i64);
+    *ref = (m[TL_BLK_REF / 2 - 1] + m[TL_BLK_REF / 2]) / 2;
+    return FFMAX(m[TL_BLK_REF - 1] - *ref, *ref - m[0]);
 }
 
 /* every event of the source on the timeline: no reading from before it answers a question after it */
@@ -622,10 +623,13 @@ static void tl_event(PtvTimeline *t)
     t->ev_n++;
     for (i = 0; i < t->nst; i++) {
         TlStream *s = &t->st[i];
-        int64_t ref;
-        /* up to its own last reading: an outage takes the sound first, the pictures run on without it (vt-t636o) */
-        if (s->chk == TL_CHK_NONE && s->skew_n && chk_place(s, s->skew[0].v, chk_tol(0), &ref)) {
+        int64_t ref, dev;
+        /* up to its own last reading: an outage can take the sound first, the pictures run on without it. How steady it must
+         * be is for the step to say (chk_step), as for every other place: at the least tolerance a source of 170 ms per PES
+         * lost its place by the luck of its phase (vt-t636o: 37 ms of 30, the step -3 s) */
+        if (s->chk == TL_CHK_NONE && s->skew_n && (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_tol(INT64_MAX)) {
             s->chk_keep     = ref;
+            s->chk_keep_dev = dev;
             s->chk_keep_v   = s->skew[0].v;
             s->chk_keep_rep = s->skew_rep;
             s->chk_keep_ok = 1;
@@ -683,9 +687,9 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     } else if (end != AV_NOPTS_VALUE) {
         s->chk_s    = js;
         s->chk_clk  = s->clk_ref;
-        s->chk_stay = !chk_place(s, end, chk_tol(js), &s->chk_ref);
-        if (s->chk_stay && !(s->chk_keep_ok && end >= s->chk_keep_v && end - s->chk_keep_v <= TL_CHK_KEEP && s->rep_us == s->chk_keep_rep &&
-                             !s->mute && !s->mute_old)) {
+        s->chk_stay = chk_place(s, end, &s->chk_ref) > chk_tol(js);
+        if (s->chk_stay && !(s->chk_keep_ok && s->chk_keep_dev <= chk_tol(js) && end >= s->chk_keep_v &&
+                             end - s->chk_keep_v <= TL_CHK_KEEP && s->rep_us == s->chk_keep_rep && !s->mute && !s->mute_old)) {
             chk_unanswered(d, t, si, "no steady place against the pictures before it");
             return;
         }
