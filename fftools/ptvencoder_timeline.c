@@ -506,9 +506,9 @@ static int cmp_i64(const void *a, const void *b)
  * d = its label minus the latest picture's (tl_skew), read at most every TL_SKEW_US of picture time. S = the sum of its
  * steps since the question opened. A relabel moves d by S for good; sound sent twice only until the mux has caught up.
  * ONE rule of evidence (skew_blocks, skew_at): so many blocks of 1.25 s of picture time in a row, each with 2 readings or
- * more, the mean of each within |S|/4 of the place (|S| from 150 ms to the repair bound, 2 s). T-668, 18 real sources: the
- * medians within |S|/5, 60 ms at most, found a relabel of 240 / 600 ms at 52 / 58 % of all times, this at 62 / 82 %, with no
- * more wrong repairs (0.2 % at 240 ms, sound sent twice and caught up within 6 s); |S|/3 or longer blocks have more.
+ * more, the mean of each near the place: the reference may spread by |S|/4 (chk_spread), the answer must be within 30 .. 60 ms
+ * of its place (chk_tol). T-668, 18 real sources: medians and 30 .. 60 ms for both found a relabel of 240 / 600 ms at 52 / 58 %
+ * of all times, this at 61 / 76 %. |S|/4 for the answer too would repair sound sent twice that is caught up over 30 s
  *   reference     the 6 blocks up to the arrival of the step are at their own median
  *   answer        the 4 blocks up to the reading just taken, all later than 1.5 s after the last event, are at reference
  *                 + S (a relabel) or at the reference (sound sent twice, or steps that took each other back)
@@ -573,7 +573,14 @@ static int skew_at(const int64_t *m, int K, int64_t at, int64_t tol)
     return j == K;
 }
 
+/* how far an answer may be from its place */
 static int64_t chk_tol(int64_t S)
+{
+    return av_clip64(llabs(S), 150000, 300000) / 5;
+}
+
+/* how far the blocks of a reference may be from it */
+static int64_t chk_spread(int64_t S)
 {
     return av_clip64(llabs(S), 150000, 2000000) / 4;
 }
@@ -628,7 +635,7 @@ static void tl_event(PtvTimeline *t)
         /* up to its own last reading: an outage can take the sound first, the pictures run on without it. How steady it must
          * be is for the step to say (chk_step), as for every other place: at the least tolerance a source of 170 ms per PES
          * lost its place by the luck of its phase (vt-t636o: 37 ms of 30, the step -3 s) */
-        if (s->chk == TL_CHK_NONE && s->skew_n && (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_tol(INT64_MAX)) {
+        if (s->chk == TL_CHK_NONE && s->skew_n && (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_spread(INT64_MAX)) {
             s->chk_keep     = ref;
             s->chk_keep_dev = dev;
             s->chk_keep_v   = s->skew[0].v;
@@ -688,8 +695,8 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     } else if (end != AV_NOPTS_VALUE) {
         s->chk_s    = js;
         s->chk_clk  = s->clk_ref;
-        s->chk_stay = chk_place(s, end, &s->chk_ref) > chk_tol(js);
-        if (s->chk_stay && !(s->chk_keep_ok && s->chk_keep_dev <= chk_tol(js) && end >= s->chk_keep_v &&
+        s->chk_stay = chk_place(s, end, &s->chk_ref) > chk_spread(js);
+        if (s->chk_stay && !(s->chk_keep_ok && s->chk_keep_dev <= chk_spread(js) && end >= s->chk_keep_v &&
                              end - s->chk_keep_v <= TL_CHK_KEEP && s->rep_us == s->chk_keep_rep && !s->mute && !s->mute_old)) {
             chk_unanswered(d, t, si, "no steady place against the pictures before it");
             return;
