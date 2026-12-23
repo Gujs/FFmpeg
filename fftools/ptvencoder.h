@@ -959,7 +959,7 @@ typedef struct VideoCtx {
     AVRational       out_tb;         /* time_base of frames at this rung's sink (or ist_tb) */
     int64_t         *h0;             /* shared A/V input anchor (us) */
     pthread_mutex_t *h0_lock;
-    int64_t         *house_skew;     /* master publishes house-vs-content skew (us) here */
+    _Atomic int64_t *house_skew;     /* master publishes house-vs-content skew (us) here */
     AVThreadMessageQueue *hold_aq[PTV_MAX_AUDIO];   /* 2.0.0-pre6: transcoded audio queues the master
                                                      * output thread fills while input 0 holds */
     int              n_hold_aq;
@@ -1180,8 +1180,8 @@ typedef struct AudioState {
     AVChannelLayout  out_chl;
     int64_t         *h0;
     pthread_mutex_t *h0_lock;
-    int64_t         *house_skew;    /* video's house-vs-content skew (us); -af audio rides it */
-    int64_t         *house_lag_true;/* PTV_DIAG: uncapped true video lag for the lip-sync err (NULL single-input → use house_skew) */
+    _Atomic int64_t *house_skew;    /* video's house-vs-content skew (us); -af audio rides it */
+    _Atomic int64_t *house_lag_true;/* PTV_DIAG: uncapped true video lag for the lip-sync err (NULL single-input → use house_skew) */
     int              pts_set;
     int64_t          next_pts;
     int64_t          in_frames, out_frames;
@@ -1622,7 +1622,7 @@ typedef struct DemuxArgs {
     int                   n_pass;
     int64_t              *h0;             /* house origin (us); copy ts rebased onto it */
     pthread_mutex_t      *h0_lock;
-    int64_t              *house_skew;     /* video's house-vs-content skew (us); copy rides it */
+    _Atomic int64_t      *house_skew;     /* video's house-vs-content skew (us); copy rides it */
     _Atomic int_least64_t *disturb_epoch; /* B3: bump this input's disturbance epoch when the discont absorber fires */
     RateEstimator        *est;            /* this input's rate sensor (0.9.18 R4; demux thread is the sole feeder) */
     int64_t              *wrap_off;       /* per input stream: cumulative 33-bit wrap offset (stream tb) */
@@ -1841,8 +1841,8 @@ typedef struct Input {
     AVThreadMessageQueue *video_q;           /* demux -> decode */
     int64_t               h0;                /* this input's A/V anchor (us); decode sets it */
     pthread_mutex_t       h0_lock;
-    int64_t               house_skew;        /* compositor publishes; this input's audio/copy ride it */
-    int64_t               house_lag_true;     /* PTV_DIAG: compositor publishes the UNCAPPED signed video lag
+    _Atomic int64_t        house_skew;        /* compositor publishes; this input's audio/copy ride it */
+    _Atomic int64_t        house_lag_true;     /* PTV_DIAG: compositor publishes the UNCAPPED signed video lag
                                                * (output−content) for the lip-sync probe; = house_skew unless the
                                                * 250ms cap / non-decreasing floor clips it (multiview only) */
     VOutRing              vring;             /* A/V probe: this input's (displayed content → out_v) ring */
