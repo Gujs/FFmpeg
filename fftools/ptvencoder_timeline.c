@@ -524,7 +524,8 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               a step, its own or the pictures'                          OPEN, S grows, read anew, 20 s from now
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
- * OPEN               the sound repeats across its step, the only one (T-663)  NONE, labels stay as sent
+ * OPEN               the sound repeats across its step, the only one, the     NONE, labels stay as sent
+ *                    reference right before it (T-663)
  * OPEN               ... across one of several, or a next step before the      OPEN, only the answer at the reference counts
  *                    last one was judged
  * OPEN               a reading, the answer at reference + S (2 s at most),     NONE, one repair by -S

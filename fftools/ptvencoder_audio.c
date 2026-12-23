@@ -3701,7 +3701,11 @@ static void rl_feed(AudioState *a, const AVFrame *f)
     planar = av_sample_fmt_is_planar(fmt);
     fmt = av_get_packed_sample_fmt(fmt);
     if (fmt != AV_SAMPLE_FMT_FLT && fmt != AV_SAMPLE_FMT_S16 && fmt != AV_SAMPLE_FMT_S32) {
-        ask_judged(a, a->rl_ask_new);                   /* no verdict from such sound */
+        if (a->rl_pend && a->rl_ask) {                  /* no verdict from such sound */
+            ask_judged(a, a->rl_ask);
+            a->rl_pend = 0;
+        }
+        ask_judged(a, a->rl_ask_new);
         a->rl_ask_new = 0;
         return;
     }
