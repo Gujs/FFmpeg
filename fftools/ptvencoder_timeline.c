@@ -117,6 +117,7 @@ typedef struct TlStream {
     int     skew_n;
     int     chk;                              /* TL_CHK_*: its steps against the pictures (the table above skew_blocks) */
     int     chk_new;                          /* a step back in this window opens a question */
+    int64_t chk_ret;                          /* T-659: ... a repair taken back in it: that much, 0 = its own step */
     int64_t ask0, ask, ask_us;                /* T-663: the open question's first and last PTV_ASK, the last one's step */
     void   *ask_mark;                         /* ... still to go out with its packet */
     int64_t chk_s, chk_ref;                   /* the sum of its steps since the reference, which is before the first */
@@ -525,6 +526,9 @@ static int cmp_i64(const void *a, const void *b)
  *                    the pictures first, the sound crossing later)
  * any                the video is on another stream                            readings void; OPEN: UNANSWERED
  * NONE               a step back > 150 ms alone (chk_new)                     OPEN, 20 s from now; no reference: UNANSWERED
+ * NONE               a forward step that takes a repair back (T-659)           OPEN as by a step back of that repair: at the
+ *                                                                              reference = its labels returned; at reference + S
+ *                                                                              = sound was lost, repaired again
  * NONE               such a step back, its reference steady to S/4 only       OPEN: only the answer at the reference counts
  * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared; their sum, while >= 150 ms,
  *                                                                              kept with the place from before it, 20 s from the
@@ -848,9 +852,9 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
             }
         }
         if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old)))
-            chk_step(d, t, i, chk_own(t, i) - jv, s->chk_new ? end : AV_NOPTS_VALUE);
+            chk_step(d, t, i, (s->chk_ret ? s->chk_ret : chk_own(t, i)) - jv, s->chk_new ? end : AV_NOPTS_VALUE);
         s->ask_mark = NULL;
-        if (s->chk_new && s->chk == TL_CHK_OPEN && g_rlcheck) {
+        if (s->chk_new && !s->chk_ret && s->chk == TL_CHK_OPEN && g_rlcheck) {
             static _Atomic int64_t ids;        /* never the same twice: a late verdict answers no later question */
             if (s->ask0 && ask_last(d, i, g_rl_judged) < s->ask)
                 s->chk_stay = 1;
@@ -859,7 +863,7 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
             s->ask0     = s->ask0 ? s->ask0 : s->ask;
             s->ask_mark = PTV_ASK(s->ask, av_clip64(-s->ask_us, 0, 0xffffff));
         }
-        s->chk_new = 0;
+        s->chk_new = s->chk_ret = 0;
     }
 }
 
@@ -1764,6 +1768,17 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 s->rep_us += s->rep_new;
                 if (big)
                     s->rep_big += s->rep_new;
+                if (!big && s->rep_new < 0 && chk_on(d, si)) {
+                    /* T-659: the repair was sensor-neutral (a relabel, below at its answer), so is taking it back: left in,
+                     * lipsync= read +600 ms for good with the sound in sync. And it is a question like any step back: the
+                     * labels returned (its place stays), or sound was lost under them (its place moves by it: repaired again) */
+                    int j;
+                    s->chk_ret = s->rep_new;
+                    s->chk_new = 1;
+                    for (j = 0; j < d->n_audio; j++)
+                        if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
+                            atomic_fetch_add_explicit(&g_rl_force_us[d->aglobal[j]], s->rep_new, memory_order_relaxed);
+                }
                 cls = big ? (s->rep_big ? "single-stream clock step under running pictures, repaired on the stream" :
                                          "single-stream clock step back, repair undone") :
                       s->rep_new > 0 ? "single-stream relabel, repaired on the stream" :
