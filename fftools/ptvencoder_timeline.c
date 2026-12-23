@@ -118,6 +118,7 @@ typedef struct TlStream {
     int     chk;                              /* TL_CHK_*: its steps against the pictures (the table above skew_blocks) */
     int     chk_new;                          /* a step back in this window opens a question */
     int64_t chk_ret;                          /* T-659: ... a repair taken back in it: that much, 0 = its own step */
+    int     chk_isret;                        /* ... opened the question (its line) */
     int64_t ask0, ask, ask_us;                /* T-663: the open question's first and last PTV_ASK, the last one's step */
     void   *ask_mark;                         /* ... still to go out with its packet */
     int64_t chk_s, chk_ref;                   /* the sum of its steps since the reference, which is before the first */
@@ -806,7 +807,8 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
            "their place against the pictures %.1f s after the last event (repair now %+.3f s)\n", d->rsync_slot, t->ev_n, si,
            S / 1e6, !stay ? "a relabel, repaired on the stream" : s->chk_stay ?
            "back to its place from before the last event, labels stay as sent" : llabs(S) < TL_CHK_MIN ?
-           "taken back, labels stay as sent" : "sound sent twice, labels stay as sent", (m[0] - s->chk_ref) / 1e3,
+           "taken back, labels stay as sent" : s->chk_isret ?
+           "a repair taken back, its labels had returned" : "sound sent twice, labels stay as sent", (m[0] - s->chk_ref) / 1e3,
            (t->v_run - s->chk_v) / 1e6, (s->rep_us - (stay ? 0 : S)) / 1e6);
     return stay ? 0 : -S;
 }
@@ -851,8 +853,11 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
                     skew_add(s, t->held[j].skew, t->held[j].v);
             }
         }
-        if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old)))
+        if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old))) {
+            if (s->chk == TL_CHK_NONE)
+                s->chk_isret = s->chk_ret != 0;
             chk_step(d, t, i, (s->chk_ret ? s->chk_ret : chk_own(t, i)) - jv, s->chk_new ? end : AV_NOPTS_VALUE);
+        }
         s->ask_mark = NULL;
         if (s->chk_new && !s->chk_ret && s->chk == TL_CHK_OPEN && g_rlcheck) {
             static _Atomic int64_t ids;        /* never the same twice: a late verdict answers no later question */
