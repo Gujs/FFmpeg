@@ -61,7 +61,7 @@ typedef struct TlPkt {
                                      * the mux has caught up (measured 0.3-1.5 s) */
 #define TL_CHK_MAX    20000000      /* not answered by here (picture time: no picture, no answer); a place from before an event is
                                      * a reference, and a step can be taken back, for as long */
-#define TL_CHK_BACK   150000        /* ... from this size: smaller ones happen by themselves (holes, jitter) */
+#define TL_CHK_BACK   150000        /* ... each from this size: smaller ones happen by themselves (holes, jitter) */
 #define TL_CHK_MIN    40000         /* a smaller step moves nothing worth a new reference */
 enum { TL_CHK_NONE, TL_CHK_OPEN, TL_CHK_UNANSWERED };
 
@@ -124,7 +124,7 @@ typedef struct TlStream {
     int64_t chk_keep_dev;                     /* ... this steady */
     int64_t chk_keep_v, chk_keep_rep;         /* ... read up to this v_run, with this repair on the stream */
     int64_t skew_rep;                         /* the repair on the stream at the latest reading */
-    int64_t chk_moved, chk_moved_v;           /* T-667: its steps against the pictures since that place, no question; ... when */
+    int64_t chk_moved, chk_moved_v;           /* T-667: its steps >= 150 ms against the pictures since that place, no question; the last */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
     int64_t chk_v, chk_from;                  /* v_run at the last event; ... when its 20 s began */
     int64_t chk_clk;                          /* clk_ref before it */
@@ -524,7 +524,8 @@ static int cmp_i64(const void *a, const void *b)
  * any                the video is on another stream                            readings void; OPEN: UNANSWERED
  * NONE               a step back > 150 ms alone (chk_new)                     OPEN, 20 s from now; no reference: UNANSWERED
  * NONE               such a step back, its reference steady to S/4 only       OPEN: only the answer at the reference counts
- * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared, the sum kept for 20 s
+ * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared; the sum of those >= 150 ms
+ *                                                                              kept for 20 s, the place from before with it
  * NONE               such a step back against that sum, it >= 150 ms (T-667:   OPEN: only the answer at the place from before
  *                    the pictures restarted first, the sound crosses later)    that sum counts; that place not known: UNANSWERED
  * OPEN               a step, its own or the pictures'                          OPEN, S grows, read anew, 20 s from now
@@ -594,7 +595,8 @@ static int64_t chk_tol(int64_t S)
 }
 
 /* T-668: to find it back at its place moves nothing: rougher readings do (sound in PES of 170 ms varies by 65 ms); at most a
- * quarter of the step on the reference and on the answer, so never the place a relabel goes to */
+ * quarter of the step on the reference and on the answer, so never the place a relabel goes to (S from 120 ms; steps that took
+ * each other back to less are no relabel to repair) */
 static int64_t chk_tol_stay(int64_t S)
 {
     return FFMAX(chk_tol(S), FFMIN(llabs(S) / 4, 150000));
@@ -639,6 +641,13 @@ static int64_t chk_place(const TlStream *s, int64_t end, int64_t *ref)
     return FFMAX(m[TL_BLK_REF - 1] - *ref, *ref - m[0]);
 }
 
+/* moved against the pictures and stayed there: its own place now */
+static void chk_settled(const PtvTimeline *t, TlStream *s)
+{
+    if (s->chk_moved && t->v_run - s->chk_moved_v > TL_CHK_MAX)
+        s->chk_moved = s->chk_keep_ok = 0;
+}
+
 /* every event of the source on the timeline: no reading from before it answers a question after it */
 static void tl_event(PtvTimeline *t)
 {
@@ -647,19 +656,17 @@ static void tl_event(PtvTimeline *t)
     for (i = 0; i < t->nst; i++) {
         TlStream *s = &t->st[i];
         int64_t ref, dev;
-        if (s->chk_moved && t->v_run - s->chk_moved_v > TL_CHK_MAX)
-            s->chk_moved = s->chk_keep_ok = 0; /* it stayed there: its own place now */
+        chk_settled(t, s);
         /* up to its own last reading: an outage can take the sound first, the pictures run on without it. How steady it must
          * be is for the step to say (chk_step), as for every other place: at the least tolerance a source of 170 ms per PES
          * lost its place by the luck of its phase (vt-t636o: 37 ms of 30, the step -3 s) */
-        if (s->chk == TL_CHK_NONE && llabs(s->chk_moved) < TL_CHK_BACK && s->skew_n &&
+        if (s->chk == TL_CHK_NONE && !s->chk_moved && s->skew_n &&
             (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_tol_stay(INT64_MAX)) {
             s->chk_keep     = ref;
             s->chk_keep_dev = dev;
             s->chk_keep_v   = s->skew[0].v;
             s->chk_keep_rep = s->skew_rep;
             s->chk_keep_ok = 1;
-            s->chk_moved   = 0;
         }
         chk_again(t, s);
     }
@@ -707,6 +714,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     TlStream *s = &t->st[si];
     if (!js || s->chk == TL_CHK_UNANSWERED || (s->chk == TL_CHK_NONE && llabs(js) < TL_CHK_MIN))
         return;
+    chk_settled(t, s);
     if (s->chk == TL_CHK_OPEN) {
         s->chk_s += js;
         av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d stream %d: another step %+.3f s against the pictures before the last was "
@@ -714,7 +722,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     } else if (end != AV_NOPTS_VALUE) {
         /* T-667: the pictures stepped back without it (a restart), it steps back seconds later: on its way back to its place
          * from before, no relabel, however steady it was between the two */
-        int back = llabs(s->chk_moved) >= TL_CHK_BACK && (s->chk_moved > 0) != (js > 0) && t->v_run - s->chk_moved_v <= TL_CHK_MAX;
+        int back = llabs(s->chk_moved) >= TL_CHK_BACK && (s->chk_moved > 0) != (js > 0);
         int same = back || !s->chk_moved;
         int64_t dev = chk_place(s, end, &s->chk_ref);
         s->chk_s     = js;
@@ -732,8 +740,11 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         s->chk = TL_CHK_OPEN;
         s->ask0 = 0;
     } else {
-        s->chk_moved  += js;                   /* away from its place from before */
-        s->chk_moved_v = t->v_run;
+        if (llabs(js) >= TL_CHK_BACK) {        /* away from its place from before */
+            s->chk_moved  += js;
+            s->chk_moved_v = t->v_run;
+        } else if (!s->chk_moved)
+            s->chk_keep_ok = 0;                /* it moved a little: that place is gone */
     }
     s->skew_n = 0;
     s->chk_v = s->chk_from = t->v_run;
