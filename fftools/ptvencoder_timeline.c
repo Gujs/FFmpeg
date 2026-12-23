@@ -2175,6 +2175,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             s->clk_cand_wc = 0;
             for (j = 0; j < s->skew_n; j++)        /* the readings are of labels now moved */
                 s->skew[j].d += rp;
+            s->skew_rep = s->rep_us;
         }
     }
     path_take(s, s_us, nw);
