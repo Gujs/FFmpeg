@@ -139,7 +139,7 @@ typedef struct AfsState {
     int      base_ok;
     int64_t  lw_wc, lw_us, lw_max;  /* late sound: the window's start, how much, how late (its second latest arrival) */
     int64_t  lw_at, lw_cur, lw_top; /* ... this arrival's start, how late it is, those before */
-    int64_t  lw_d, wait0, wait_wc;  /* ... the program delay it saw; the wait before its latest growths, and when */
+    int64_t  lw_d, wait0, wait_wc;  /* ... the program delay it saw; the wait before its latest growths, when they began */
     int      lw_dset, lw_gen, lw_reop;       /* ... of one label edit and one decoder */
 } AfsState;
 
@@ -1253,9 +1253,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
                    (st->lw_max + AFS_WAIT_MARG) / 1000.0, st->wait / 1000.0);
-            if (it->wc - st->wait_wc >= AFS_WAIT_BACK)
-                st->wait0 = st->wait;
-            st->wait_wc = it->wc;
+            if (it->wc - st->wait_wc >= AFS_WAIT_BACK) { /* the first of these growths: all are taken back up to then */
+                st->wait0   = st->wait;
+                st->wait_wc = it->wc;
+            }
             st->wait  = st->lw_max + AFS_WAIT_MARG;
             st->lw_us = 0;
         }
