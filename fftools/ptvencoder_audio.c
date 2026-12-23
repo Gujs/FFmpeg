@@ -3623,6 +3623,18 @@ static void rl_eval(AudioState *a, int64_t now)
             if (a->rl_pos - sb + oth[i] >= lo && a->rl_pos - sb + oth[i] + W <= a->rl_pos)
                 c_oth = FFMAX(c_oth, rl_corr(a->rl_env, a->rl_pos, a->rl_pos - sb + oth[i], W));
     }
+    /* 2.4 T-663: nothing was erased, the timeline asks (rl_post): only a clear repeat is an answer. "Does not repeat" is
+     * none: other content after an honest splice does not either */
+    if (a->rl_ask) {
+        int twice = !why && c_rep >= 0.8 && c_rep - c_oth >= 0.3;
+        if (twice)
+            atomic_store_explicit(&g_rl_twice[a->dbg_k], a->rl_seq, memory_order_relaxed);
+        av_log(NULL, AV_LOG_INFO, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms step, labels as sent: %s (corr %.2f, other lags "
+               "%.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" : why ? why :
+               "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth);
+        a->rl_pend = 0;
+        return;
+    }
     /* 2.0.2 T-395: an audio-only erase over SILENCE has no evidence either way, and the no-verdict path ends at the
      * source's A/V anyway (the corrector steers back to it after its dwell). On a restless input that dwell never
      * completes: glo-1 Atlântico_TV 2026-10-19 22:18, a −76 ms audio-only absorb after a rejoin, sensor −94…−131 ms
@@ -3704,6 +3716,7 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_S_us  = atomic_load_explicit(&g_rl_step_us[a->dbg_k], memory_order_relaxed);
         a->rl_wc    = atomic_load_explicit(&g_rl_wc[a->dbg_k], memory_order_relaxed);
         a->rl_seq   = atomic_load_explicit(&g_rl_seq[a->dbg_k], memory_order_relaxed);
+        a->rl_ask   = !!atomic_load_explicit(&g_rl_ask[a->dbg_k], memory_order_relaxed);
     }
     a->rl_armed = 0;
     if (a->rl_ch && ch != a->rl_ch) {                   /* a format switch (splice): its envelopes do not compare */

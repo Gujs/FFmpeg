@@ -550,6 +550,7 @@ void ptv_print_log_legend(void)
         "                 RELABEL' (the sound did not repeat: the repair stands) | 'the audio REPEATS' (a real step\n"
         "                 back: left to the sync check / corrector) | 'no verdict' (tone, silence, a splice) |\n"
         "                 'erase UNDONE' (silent on both sides, no evidence). Decides what the lipsync sensor reads after it\n"
+        "                 'step, labels as sent: ...' (PTV_AFS=1): nothing was repaired yet; REPEATS answers the question\n"
         "  [PTV-WALLEV]   measurement only: more real audio than video (or the reverse) was deleted without wall-\n"
         "                 time evidence, by more than 0.5 s — pressure towards a lasting offset; watch the lipsync sensor\n");
     av_log(NULL, AV_LOG_INFO,
