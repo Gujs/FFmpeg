@@ -389,16 +389,17 @@ static int take_ring(AudioState *a, AfsState *st)
     return eof;
 }
 
+/* n samples came late (0 = none now, once per tick: what came since the last line is told at most 10 s later) */
 static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
 {
     int64_t now;
-    if (!n)
-        return;
     if (pre) {
         st->pre_samp += n;
         return;
     }
     st->late_samp += n;
+    if (st->late_samp == st->late_logged)
+        return;
     now = av_gettime_relative();
     if (now - st->late_log_wc >= 10000000) {
         st->late_log_wc = now;
@@ -1292,6 +1293,7 @@ void *afs_reader_thread(void *arg)
         }
         eof = take_ring(a, st);
         wait_check(a, st, fs, w, hu, pt, td);
+        note_late(a, st, 0, 0);
         if (eof && !st->q.n && !st->run && !st->tail_n)
             break;                                   /* all the writer's sound is out (a run on air played out): no padding */
         if (h0 == AV_NOPTS_VALUE) {
