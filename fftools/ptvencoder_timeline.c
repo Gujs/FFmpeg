@@ -629,6 +629,15 @@ int ptv_tl_in_question(const DemuxArgs *d, int si)
     return d->tl && si < d->tl->nst && d->tl->st[si].chk != TL_CHK_NONE;
 }
 
+/* a repair by us that is the stream's own relabel, or the taking back of one: the sync check follows it (as T-476) */
+static void rep_neutral(const DemuxArgs *d, int si, int64_t us)
+{
+    int j;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
+            atomic_fetch_add_explicit(&g_rl_force_us[d->aglobal[j]], us, memory_order_relaxed);
+}
+
 /* an open question is read anew */
 static void chk_again(const PtvTimeline *t, TlStream *s)
 {
@@ -1777,12 +1786,9 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                     /* T-659: the repair was sensor-neutral (a relabel, below at its answer), so is taking it back: left in,
                      * lipsync= read +600 ms for good with the sound in sync. And it is a question like any step back: the
                      * labels returned (its place stays), or sound was lost under them (its place moves by it: repaired again) */
-                    int j;
                     s->chk_ret = s->rep_new;
                     s->chk_new = 1;
-                    for (j = 0; j < d->n_audio; j++)
-                        if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
-                            atomic_fetch_add_explicit(&g_rl_force_us[d->aglobal[j]], s->rep_new, memory_order_relaxed);
+                    rep_neutral(d, si, s->rep_new);
                 }
                 cls = big ? (s->rep_big ? "single-stream clock step under running pictures, repaired on the stream" :
                                          "single-stream clock step back, repair undone") :
@@ -2094,17 +2100,16 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         s->ok = 0;                            /* crossed: re-seeded on its new path by this packet, labels as they come */
         path_take(s, s_us, nw);
         s->await_j = s->strag_until_wc = 0;
+        if (s_us >= t->er_hi)
+            s->er_past = 1;
         if (t->active)
             s->last_us = s_us - s->step_us;   /* (held by a window opened meanwhile: on its path, not judged as a step) */
         else if (!s->er_past && s_us >= t->er_lo && s_us < t->er_hi) {
             t->strag_n++;                     /* new-path sound before the first new picture: the erased span */
             av_packet_free(&pkt);
             return 0;
-        } else {
-            if (s_us >= t->er_hi)
-                s->er_past = 1;
+        } else
             return tl_out(d, t, si, pkt);
-        }
     }
 
     if (t->active) {
@@ -2208,6 +2213,12 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d event #%"PRId64" (stream %d): single-stream %s %+.3f s on the stream "
                    "(repair now %+.3f s)\n", d->rsync_slot, t->ev_n, si, rp > 0 ? "relabel, repaired" :
                    "return leg, repair undone", rp / 1e6, s->rep_us / 1e6);
+            if (rp < 0 && chk_on(d, si)) {    /* T-659, as in close_window */
+                rep_neutral(d, si, rp);
+                if (s->chk == TL_CHK_NONE)
+                    s->chk_isret = 1;
+                chk_step(d, t, si, rp, t->v_run);
+            }
         }
     }
     if (g_afs && !off_path(s, s_us)) {
@@ -2293,9 +2304,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             s->rep_us += rp;
             d->wrap_off[si] += av_rescale_q(rp, AV_TIME_BASE_Q, d->ifmt->streams[si]->time_base);
             ptv_rsync_post_edit(d, si, rp);
-            for (j = 0; j < d->n_audio; j++)       /* judged a relabel: the sync check follows it (as T-476) */
-                if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
-                    atomic_fetch_add_explicit(&g_rl_force_us[d->aglobal[j]], rp, memory_order_relaxed);
+            rep_neutral(d, si, rp);                /* judged a relabel */
             relabel(d, pkt, 0, rp);
             s_us          += rp;
             s->clk_ref     = s->chk_clk;           /* on its place against the program clock from before the step */

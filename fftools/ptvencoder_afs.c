@@ -1183,7 +1183,7 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
 
 /* T-670: sound that keeps coming after its place was read, by no more than AFS_WAIT_MAX: read that much later from here. Its
  * labels and its place do not change. A tail that comes at once (after an outage) is no evidence: it spans no wall time */
-static void wait_check(AudioState *a, AfsState *st, int64_t w, int64_t hu, int64_t pt, int64_t td)
+static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t hu, int64_t pt, int64_t td)
 {
     int i;
     for (i = st->q.n; i > 0 && !st->q.it[(st->q.head + i - 1) % AFS_CAP_ITEMS].seen; i--)
@@ -1195,8 +1195,9 @@ static void wait_check(AudioState *a, AfsState *st, int64_t w, int64_t hu, int64
         if (!st->base_ok)
             continue;
         lag  = !a->tl_map ? afs_door_us(a, it->lab_us) : st->tab.n ? st->tab.seg[st->tab.n - 1].lag : st->tab.lag0;
-        /* the house position when it came against its own */
-        need = hu + av_rescale(it->wc - w, td, pt) - (it->lab_us + lag + st->base) + td;
+        /* the house position when it came against the start of the reader's tick that its place is in */
+        need = av_rescale(av_rescale(it->lab_us + lag + st->base, a->fg_in_rate, 1000000) / fs * fs, 1000000, a->fg_in_rate);
+        need = hu + av_rescale(it->wc - w, td, pt) - need;
         if (need <= st->wait || need > AFS_WAIT_MAX - AFS_WAIT_MARG)
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN) {
@@ -1266,7 +1267,7 @@ void *afs_reader_thread(void *arg)
             }
         }
         eof = take_ring(a, st);
-        wait_check(a, st, w, hu, pt, td);
+        wait_check(a, st, fs, w, hu, pt, td);
         if (eof && !st->q.n && !st->run && !st->tail_n)
             break;                                   /* all the writer's sound is out (a run on air played out): no padding */
         if (h0 == AV_NOPTS_VALUE) {
