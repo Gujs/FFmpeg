@@ -51,6 +51,11 @@ int g_afs;
 #define AFS_TAU_US    30000000.0    /* phase loop time constant (critically damped PI: Kp = 2/tau, Ki = 1/tau^2) */
 #define AFS_RATIO_MAX 0.01          /* +-1 % */
 #define AFS_META      64            /* fed frames whose start the output has not passed yet */
+#define AFS_WAIT_MAX  4000000       /* T-670: the reader reads at most this much later for sound that comes late (us); under
+                                     * the video gate's 6 s, which holds the pictures' packets for the sound */
+#define AFS_WAIT_MARG 60000         /* ... beyond the latest it came (us) */
+#define AFS_WAIT_EV   300000        /* ... on this much late sound over at least this much wall time (us) ... */
+#define AFS_WAIT_WIN  5000000       /* ... within this (us) */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
 typedef struct AfsItem {
@@ -64,6 +69,8 @@ typedef struct AfsItem {
     int      off;                   /* samples already used or dropped */
     int      fixed;                 /* part of it is fed or dropped: it belongs to a run */
     int      back;                  /* the labels went back by more than 1 s with it: another timeline's first */
+    int64_t  wc;                    /* T-670: when it came; its lateness is read */
+    int      seen;
 } AfsItem;
 
 typedef struct AfsFifo {
@@ -123,6 +130,12 @@ typedef struct AfsState {
     int      n_rec;                 /* content label, has a reading */
     int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc, end_samp;
     int64_t  sil_samp;
+    /* T-670: a source may send its sound later than its pictures (muxed 0.9 s behind them: legal, common): their cushion does
+     * not cover it. The reader reads wait later than the pictures are shown, the delivery gate holds the pictures for it */
+    int64_t  wait;                  /* us */
+    int64_t  base;                  /* the last tick's phase - h0 (us) */
+    int      base_ok;
+    int64_t  lw_wc, lw_last, lw_us, lw_max;   /* late sound: the window's start, the latest, how much, how late at most */
 } AfsState;
 
 /* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
@@ -314,6 +327,7 @@ int afs_put(AudioState *a, const AVFrame *f)
     }
     it.mon.rln = a->afs_rln;
     it.mon.chk = f->opaque != NULL;                      /* T-656: its packet's, set in audio_push */
+    it.wc = av_gettime_relative();
     pthread_mutex_lock(&st->lock);
     st->ovf_samp += fifo_room(&st->ring, f->nb_samples, (int64_t)AFS_CAP_SEC * a->fg_in_rate);
     fifo_push(&st->ring, &it);
@@ -958,6 +972,8 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
     st->ctl  = 1;
     st->seam = 0;
     map_read(a, st, P);
+    st->base    = vph - h0;
+    st->base_ok = 1;
     if ((ret = follow_back(a, st, P, fs, vph - h0)) < 0)
         return ret;
 
@@ -1165,6 +1181,40 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
     return 0;
 }
 
+/* T-670: sound that keeps coming after its place was read, by no more than AFS_WAIT_MAX: read that much later from here. Its
+ * labels and its place do not change. A tail that comes at once (after an outage) is no evidence: it spans no wall time */
+static void wait_check(AudioState *a, AfsState *st, int64_t w, int64_t hu, int64_t pt, int64_t td)
+{
+    int i;
+    for (i = st->q.n; i > 0 && !st->q.it[(st->q.head + i - 1) % AFS_CAP_ITEMS].seen; i--)
+        ;
+    for (; i < st->q.n; i++) {
+        AfsItem *it  = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
+        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), lag, need;
+        it->seen = 1;
+        if (!st->base_ok)
+            continue;
+        lag  = !a->tl_map ? afs_door_us(a, it->lab_us) : st->tab.n ? st->tab.seg[st->tab.n - 1].lag : st->tab.lag0;
+        /* the house position when it came against its own */
+        need = hu + av_rescale(it->wc - w, td, pt) - (it->lab_us + lag + st->base) + td;
+        if (need <= st->wait || need > AFS_WAIT_MAX - AFS_WAIT_MARG)
+            continue;
+        if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN) {
+            st->lw_wc = it->wc;
+            st->lw_us = st->lw_max = 0;
+        }
+        st->lw_us  += dur;
+        st->lw_max  = FFMAX(st->lw_max, need);
+        if (st->lw_us >= AFS_WAIT_EV && it->wc - st->lw_wc >= AFS_WAIT_EV) {
+            av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
+                   "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
+                   (st->lw_max + AFS_WAIT_MARG) / 1000.0, st->wait / 1000.0);
+            st->wait  = st->lw_max + AFS_WAIT_MARG;
+            st->lw_us = 0;
+        }
+    }
+}
+
 static void drop_queue(AfsState *st)
 {
     while (st->q.n) {
@@ -1201,9 +1251,9 @@ void *afs_reader_thread(void *arg)
             for (;;) {                               /* due when the picture passed T, at the latest a tick after it */
                 int64_t dl;
                 if (atomic_load_explicit(&anc_end, memory_order_acquire) ||
-                    !anchor_read(&w, &hu, &pt, &td) || hu >= T)
+                    !anchor_read(&w, &hu, &pt, &td) || hu >= T + st->wait)
                     break;
-                dl  = w + av_rescale(T - hu, pt, td) + td;
+                dl  = w + av_rescale(T + st->wait - hu, pt, td) + td;
                 now = av_gettime_relative();
                 if (now >= dl)
                     break;
@@ -1216,6 +1266,7 @@ void *afs_reader_thread(void *arg)
             }
         }
         eof = take_ring(a, st);
+        wait_check(a, st, w, hu, pt, td);
         if (eof && !st->q.n && !st->run && !st->tail_n)
             break;                                   /* all the writer's sound is out (a run on air played out): no padding */
         if (h0 == AV_NOPTS_VALUE) {
