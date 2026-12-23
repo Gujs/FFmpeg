@@ -506,9 +506,7 @@ static int cmp_i64(const void *a, const void *b)
  * d = its label minus the latest picture's (tl_skew), read at most every TL_SKEW_US of picture time. S = the sum of its
  * steps since the question opened. A relabel moves d by S for good; sound sent twice only until the mux has caught up.
  * ONE rule of evidence (skew_blocks, skew_at): so many blocks of 1.25 s of picture time in a row, each with 2 readings or
- * more, the mean of each within |S|/4 of the place (|S| from 150 ms to the repair bound, 2 s). T-668, 18 real sources: the
- * medians within |S|/5, 60 ms at most, found a relabel of 240 / 600 ms at 52 / 58 % of all times, this at 62 / 82 %, with no
- * more wrong repairs (0.2 % at 240 ms, sound sent twice and caught up within 6 s); |S|/3 or longer blocks have more.
+ * more, the median of each within A/5 of the place; A = |S|, 150 .. 300 ms.
  *   reference     the 6 blocks up to the arrival of the step are at their own median
  *   answer        the 4 blocks up to the reading just taken, all later than 1.5 s after the last event, are at reference
  *                 + S (a relabel) or at the reference (sound sent twice, or steps that took each other back)
@@ -550,17 +548,18 @@ static int skew_add(TlStream *s, int64_t d, int64_t v)
     return 1;
 }
 
-/* the means of the K blocks up to the picture time `end`, the newest first; 0 = one of them has too few readings */
+/* the medians of the K blocks up to the picture time `end`, the newest first; 0 = one of them has too few readings */
 static int skew_blocks(const TlStream *s, int64_t end, int K, int64_t *m)
 {
+    int64_t v[TL_SKEW_N];
     int i = 0, j, n;
     for (j = 0; j < K; j++) {
-        int64_t sum = 0;
-        for (n = 0; i < s->skew_n && end - s->skew[i].v < (j + 1) * TL_BLK_US; i++, n++)
-            sum += s->skew[i].d;
+        for (n = 0; i < s->skew_n && end - s->skew[i].v < (j + 1) * TL_BLK_US; i++)
+            v[n++] = s->skew[i].d;
         if (n < TL_BLK_MIN)
             return 0;
-        m[j] = sum / n;
+        qsort(v, n, sizeof(*v), cmp_i64);
+        m[j] = (v[(n - 1) / 2] + v[n / 2]) / 2;
     }
     return 1;
 }
@@ -575,7 +574,7 @@ static int skew_at(const int64_t *m, int K, int64_t at, int64_t tol)
 
 static int64_t chk_tol(int64_t S)
 {
-    return av_clip64(llabs(S), 150000, 2000000) / 4;
+    return av_clip64(llabs(S), 150000, 300000) / 5;
 }
 
 /* fixed at start: a track on the classic path has no reader to wait for the answer */
