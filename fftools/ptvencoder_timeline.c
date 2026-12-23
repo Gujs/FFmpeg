@@ -523,8 +523,8 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
  * OPEN               a reading, the answer at reference + S (2 s at most),     NONE, one repair by -S
  *                    the reference right before the step
- * OPEN               20 s of pictures, its own sound there or not (none while   UNANSWERED, one warning; an open window
- *                    they are away: T-658, an outage's sound comes first)     has TL_WIN_SIL_US more to be decided
+ * OPEN               20 s of pictures, its own sound there or not (none while   UNANSWERED, one warning; not while a window
+ *                    they are away: T-658, an outage's sound comes first)     is open: its step may count (T-662)
  * UNANSWERED         anything but a reopen                                     UNANSWERED
  * A source that steps every < 20 s keeps the question open: accepted. Its labels go out as sent, lipsync= says --, one line
  * per step; a limit from the first step would end in UNANSWERED for good what the next quiet 6.5 s can still answer.
@@ -658,7 +658,7 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t)
                        "forgotten\n", d->rsync_slot, i, s->chk_s / 1e6);
             s->chk      = TL_CHK_NONE;
             s->chk_gone = 0;
-        } else if (s->chk == TL_CHK_OPEN && (vmove || t->v_run - s->chk_from >= TL_CHK_MAX + (t->active ? TL_WIN_SIL_US : 0)))
+        } else if (s->chk == TL_CHK_OPEN && (vmove || (!t->active && t->v_run - s->chk_from >= TL_CHK_MAX)))
             chk_unanswered(d, t, i, vmove ? "the video moved to another stream" : "no steady place against the pictures "
                            "in time");
         if (ro != t->reop_wc || vmove)
