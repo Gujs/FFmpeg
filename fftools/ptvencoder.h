@@ -2293,8 +2293,8 @@ extern _Atomic int64_t g_acorrupt;                        /* total corrupt-disca
 extern _Atomic int64_t g_rl_step_us[PTV_MAX_AUDIO];      /* 2.0.1 T-087: per global track, the edit the demux posted with its
                                                            * last audio-first backward erase (+ = labels moved later) */
 extern _Atomic int64_t g_rl_wc[PTV_MAX_AUDIO], g_rl_seq[PTV_MAX_AUDIO], g_rl_undone[PTV_MAX_AUDIO];
-extern _Atomic int64_t g_rl_twice[PTV_MAX_AUDIO], g_rl_lost[PTV_MAX_AUDIO];   /* 2.4 T-663: per global track, the last question
-                                                           * (PTV_ASK) whose sound repeats / that another one kept from being judged */
+extern _Atomic int64_t g_rl_twice[PTV_MAX_AUDIO], g_rl_judged[PTV_MAX_AUDIO];   /* 2.4 T-663: per global track, the last question
+                                                           * (PTV_ASK) whose sound repeats / that was judged, whatever the verdict */
 extern _Atomic int64_t g_rl_force_us[PTV_MAX_AUDIO];     /* 2.2.1 rc8: per-stream erases of a joint relabel — sensor-neutral by construction */
 extern _Atomic int64_t g_adamage_wc[PTV_MAX_AUDIO];      /* 2.0.0-pre9.3 (T-080 A2): per global track, wall us of the
                                                            * last corrupt-discarded packet (demux → audio thread) */

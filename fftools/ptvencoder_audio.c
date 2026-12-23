@@ -3573,6 +3573,12 @@ static double rl_corr(const float *env, int64_t a0, int64_t b0, int n)
     return saa > 0 && sbb > 0 ? sab / sqrt(saa * sbb) : 0;
 }
 
+static void ask_judged(AudioState *a, int64_t ask)     /* 2.4 T-663: without it the timeline repairs nothing */
+{
+    if (ask && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
+        atomic_store_explicit(&g_rl_judged[a->dbg_k], ask >> 24, memory_order_release);
+}
+
 static void rl_eval(AudioState *a, int64_t now)
 {
     int W = 100;                                        /* up to 1 s of 10 ms bins, see below */
@@ -3632,6 +3638,7 @@ static void rl_eval(AudioState *a, int64_t now)
         av_log(NULL, AV_LOG_INFO, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms step, labels as sent: %s (corr %.2f, other lags "
                "%.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" : why ? why :
                "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth);
+        ask_judged(a, a->rl_ask);
         a->rl_pend = 0;
         return;
     }
@@ -3693,13 +3700,18 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         return;
     planar = av_sample_fmt_is_planar(fmt);
     fmt = av_get_packed_sample_fmt(fmt);
-    if (fmt != AV_SAMPLE_FMT_FLT && fmt != AV_SAMPLE_FMT_S16 && fmt != AV_SAMPLE_FMT_S32)
+    if (fmt != AV_SAMPLE_FMT_FLT && fmt != AV_SAMPLE_FMT_S16 && fmt != AV_SAMPLE_FMT_S32) {
+        ask_judged(a, a->rl_ask_new);                   /* no verdict from such sound */
+        a->rl_ask_new = 0;
         return;
+    }
     if (!a->rl_bin || a->rl_bin != f->sample_rate / 100) {
         a->rl_bin   = f->sample_rate / 100;
         a->rl_undo_us = 0;
         a->rl_acc   = 0;
         a->rl_acc_n = 0;
+        if (a->rl_pend)
+            ask_judged(a, a->rl_ask);                   /* another sample rate: no verdict */
         a->rl_pend  = 0;
         a->rl_ev_last = a->dbg_in >= 0 && a->dbg_in < PTV_MAX_INPUT ?
                         atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) : 0;
@@ -3710,16 +3722,12 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_ev_last   = ev;
         a->rl_ev_chg_wc = now;
     }
-    if (a->rl_ask_new && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
-        if (a->rl_pend || a->rl_armed)                  /* one seam at a time */
-            atomic_store_explicit(&g_rl_lost[a->dbg_k], a->rl_ask_new >> 24, memory_order_relaxed);
-        else {
-            a->rl_pend = 1;
-            a->rl_ask  = a->rl_ask_new;
-            a->rl_pos  = a->rl_n;
-            a->rl_S_us = a->rl_ask & 0xffffff;
-            a->rl_wc   = now;
-        }
+    if (a->rl_ask_new && !a->rl_pend && !a->rl_armed) { /* one seam at a time: another is never judged */
+        a->rl_pend = 1;
+        a->rl_ask  = a->rl_ask_new;
+        a->rl_pos  = a->rl_n;
+        a->rl_S_us = a->rl_ask & 0xffffff;
+        a->rl_wc   = now;
     }
     a->rl_ask_new = 0;
     if (a->rl_armed && !a->rl_pend && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
@@ -4497,6 +4505,7 @@ void *audio_thread(void *arg)
             av_frame_unref(frame);
             if (ret < 0) goto done;
         }
+        a->rl_ask_new = 0;                       /* T-663: its packet gave no sound: the next one is not at the step */
         if (g_adecwd && a->wd_pkts > 0 &&
             av_gettime_relative() - a->wd_frame_us > PTV_ADECWD_US)
             adec_reopen(a);

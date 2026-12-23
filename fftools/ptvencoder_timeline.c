@@ -525,9 +525,10 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
  * OPEN               the sound repeats across its step, the only one (T-663)  NONE, labels stay as sent
- * OPEN               ... across one of several, or one could not be judged     OPEN, only the answer at the reference counts
+ * OPEN               ... across one of several, or a next step before the      OPEN, only the answer at the reference counts
+ *                    last one was judged
  * OPEN               a reading, the answer at reference + S (2 s at most),     NONE, one repair by -S
- *                    the reference right before the step
+ *                    the reference right before the step, its sound judged
  * OPEN               20 s of pictures, its own sound there or not (none while   UNANSWERED, one warning; not while a window
  *                    they are away: T-658, an outage's sound comes first)     is open: its step may count (T-662)
  * UNANSWERED         anything but a reopen                                     UNANSWERED
@@ -539,7 +540,8 @@ static int cmp_i64(const void *a, const void *b)
  * Only for a stream all of whose transcoded tracks run the audio frame sync (chk_on); the others are repaired at once.
  * T-663: sound sent twice whose delay stays (a mux with a fixed audio rate) has the place of a relabel. Each step back of
  * its own is also asked of the audio thread (PTV_ASK, the T-087 check, ~1.2 s): only its clear "repeats" counts (sound that
- * repeats by itself after just S and not after S +-250, 500 ms reads the same: accepted). Else the place decides alone.
+ * repeats by itself after just S and not after S +-250, 500 ms reads the same: accepted). Any other verdict: the place
+ * decides alone; none (its packet lost, not decoded, still queued): no repair until there is one.
  * Not covered: a step back below 150 ms alone */
 
 /* a reading, at most one every TL_SKEW_US of picture time; 1 = stored */
@@ -718,7 +720,7 @@ static int64_t ask_last(const DemuxArgs *d, int si, _Atomic int64_t *v)
     int j;
     for (j = 0; j < d->n_audio; j++)
         if (d->astream[j] == si && d->aglobal[j] >= 0 && d->aglobal[j] < PTV_MAX_AUDIO)
-            r = FFMAX(r, atomic_load_explicit(&v[d->aglobal[j]], memory_order_relaxed));
+            r = FFMAX(r, atomic_load_explicit(&v[d->aglobal[j]], memory_order_acquire));
     return r;
 }
 
@@ -726,9 +728,9 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
 {
     TlStream *s = &t->st[si];
     int64_t m[TL_BLK_ANS], S = s->chk_s;
-    int stay;
+    int stay, judged = 1;
     if (s->ask0 && !s->chk_stay) {
-        int64_t tw = ask_last(d, si, g_rl_twice);
+        int64_t jd = ask_last(d, si, g_rl_judged), tw = ask_last(d, si, g_rl_twice);
         if (tw == s->ask && s->ask == s->ask0 && s->ask_us == S) {
             s->chk = TL_CHK_NONE;
             t->ev_n++;
@@ -737,13 +739,14 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
                    s->rep_us / 1e6);
             return 0;
         }
-        if (tw >= s->ask0 || ask_last(d, si, g_rl_lost) >= s->ask0)
-            s->chk_stay = 1;                   /* one of several steps, or one not judged: the sum is no proven relabel */
+        if (tw >= s->ask0)
+            s->chk_stay = 1;                   /* one of several steps: the sum is no proven relabel */
+        judged = jd >= s->ask;
     }
     if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, m))
         return 0;
     stay = skew_at(m, TL_BLK_ANS, s->chk_ref, chk_tol(S));
-    if (!stay && s->chk_stay)
+    if (!stay && (s->chk_stay || !judged))
         return 0;
     if (!stay && !(skew_at(m, TL_BLK_ANS, s->chk_ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
         return 0;
@@ -801,12 +804,14 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
         if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old)))
             chk_step(d, t, i, chk_own(t, i) - jv, s->chk_new ? end : AV_NOPTS_VALUE);
         s->ask_mark = NULL;
-        if (s->chk_new && s->chk == TL_CHK_OPEN && g_rlcheck && chk_own(t, i) < 0 && chk_own(t, i) > -2000000) {
+        if (s->chk_new && s->chk == TL_CHK_OPEN && g_rlcheck) {
             static _Atomic int64_t ids;        /* never the same twice: a late verdict answers no later question */
+            if (s->ask0 && ask_last(d, i, g_rl_judged) < s->ask)
+                s->chk_stay = 1;
             s->ask_us   = chk_own(t, i);       /* its own step, whatever the pictures did */
             s->ask      = atomic_fetch_add_explicit(&ids, 1, memory_order_relaxed) + 1;
             s->ask0     = s->ask0 ? s->ask0 : s->ask;
-            s->ask_mark = PTV_ASK(s->ask, -s->ask_us);
+            s->ask_mark = PTV_ASK(s->ask, av_clip64(-s->ask_us, 0, 0xffffff));
         }
         s->chk_new = 0;
     }
