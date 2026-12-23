@@ -902,8 +902,10 @@ static int follow_back(AudioState *a, AfsState *st, int64_t P, int fs, int64_t b
         if (!back && !i && !st->run)
             waits = pos >= P + rate;
         else if (pos < P + (st->run ? 1 : fs) && (k < it->f->nb_samples || waits)) {
-            hit  = i;                                    /* (the last such stretch counts) */
+            hit  = i;                                    /* (the last such stretch counts, from its first frame) */
             back = 0;
+            if (!a->tl_map)
+                waits = 0;                               /* the head goes: what is behind it waits for nothing */
         }
     }
     if (hit < 0)

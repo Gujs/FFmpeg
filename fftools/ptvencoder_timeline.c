@@ -59,6 +59,7 @@ typedef struct TlPkt {
 #define TL_BLK_ANS    4             /* ... behind an answer */
 #define TL_CHK_FROM   1500000       /* they count from here after the last event: sound sent twice reads like a relabel until
                                      * the mux has caught up (measured 0.3-1.5 s) */
+#define TL_CHK_KEEP   10000000      /* ... a place from before an event is a reference for this much picture time */
 #define TL_CHK_MAX    20000000      /* not answered by here (wall) */
 #define TL_CHK_MIN    40000         /* a smaller step moves nothing worth a new reference */
 enum { TL_CHK_NONE, TL_CHK_OPEN, TL_CHK_UNANSWERED };
@@ -117,6 +118,7 @@ typedef struct TlStream {
     int     chk_new;                          /* a step back in this window opens a question */
     int64_t chk_s, chk_ref;                   /* the sum of its steps since the reference, which is before the first */
     int64_t chk_keep;                         /* T-639: its place against the pictures before the last event ... */
+    int64_t chk_keep_v, chk_keep_rep;         /* ... read up to this v_run, with this repair on the stream */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
     int64_t chk_v, chk_wc;                    /* v_run at the last event; when its 20 s began */
     int64_t chk_clk;                          /* clk_ref before it */
@@ -509,15 +511,17 @@ static int cmp_i64(const void *a, const void *b)
  * State              input                                                     becomes
  * any                the source is opened again                                NONE, all forgotten
  * NONE               such a step back, no reference right before it, but one   OPEN: only the answer at the reference counts
- *                    from before the last event (T-639: a restart after an     (the steps between are not known: no repair)
- *                    outage, the pictures first, the sound crossing later)
+ *                    from before an event, 10 s of pictures old at most, no    (the steps between are not known: never a
+ *                    repair or mute since (T-639: a restart after an outage,   repair)
+ *                    the pictures first, the sound crossing later)
  * any                the video is on another stream                            readings void; OPEN: UNANSWERED
  * NONE               a step back >= 150 ms the pictures ran past (chk_new)     OPEN, 20 s from now; no reference: UNANSWERED
  * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared
  * OPEN               a step, its own or the pictures'                          OPEN, S grows, read anew, 20 s from now
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
- * OPEN               a reading, the answer at reference + S (2 s at most)      NONE, one repair by -S
+ * OPEN               a reading, the answer at reference + S (2 s at most),     NONE, one repair by -S
+ *                    the reference right before the step
  * OPEN               20 s (any packet of the input, its own sound may be gone) UNANSWERED, one warning; an open window
  *                                                                              has TL_WIN_SIL_US more to be decided
  * UNANSWERED         anything but a reopen                                     UNANSWERED
@@ -618,7 +622,9 @@ static void tl_event(PtvTimeline *t)
         TlStream *s = &t->st[i];
         int64_t ref;
         if (s->chk == TL_CHK_NONE && chk_place(s, t->v_run, chk_tol(0), &ref)) {
-            s->chk_keep    = ref;
+            s->chk_keep     = ref;
+            s->chk_keep_v   = t->v_run;
+            s->chk_keep_rep = s->rep_us;
             s->chk_keep_ok = 1;
         }
         chk_again(t, s);
@@ -675,7 +681,8 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         s->chk_s    = js;
         s->chk_clk  = s->clk_ref;
         s->chk_stay = !chk_place(s, end, chk_tol(js), &s->chk_ref);
-        if (s->chk_stay && !s->chk_keep_ok) {
+        if (s->chk_stay && !(s->chk_keep_ok && end - s->chk_keep_v <= TL_CHK_KEEP && s->rep_us == s->chk_keep_rep &&
+                             !s->mute && !s->mute_old)) {
             chk_unanswered(d, t, si, "no steady place against the pictures before it");
             return;
         }
