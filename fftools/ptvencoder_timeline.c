@@ -516,7 +516,7 @@ static int cmp_i64(const void *a, const void *b)
  *                    repair or mute since (T-639: a restart after an outage,   repair)
  *                    the pictures first, the sound crossing later)
  * any                the video is on another stream                            readings void; OPEN: UNANSWERED
- * NONE               a step back >= 150 ms the pictures ran past (chk_new)     OPEN, 20 s from now; no reference: UNANSWERED
+ * NONE               a step back >= 150 ms alone (chk_new)                    OPEN, 20 s from now; no reference: UNANSWERED
  * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared
  * OPEN               a step, its own or the pictures'                          OPEN, S grows, read anew, 20 s from now
  * OPEN               any other event, or its place is not known (ingest)       OPEN, read anew, the 20 s run on
@@ -532,7 +532,7 @@ static int cmp_i64(const void *a, const void *b)
  * mute decides it.
  * OPEN and UNANSWERED: every packet sent says so (ptv_demux_dispatch), its frames take it to lipsync= and the sync check.
  * Only for a stream all of whose transcoded tracks run the audio frame sync (chk_on); the others are repaired at once.
- * Not covered: sound ahead of its labels (T-658), a step back below 150 ms alone */
+ * Not covered: a step back below 150 ms alone */
 
 /* a reading, at most one every TL_SKEW_US of picture time; 1 = stored */
 static int skew_add(TlStream *s, int64_t d, int64_t v)
@@ -1624,10 +1624,12 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                  * pictures after an outage, its new run 221 ms under its old end — repaired, lip sync +243 ms for good).
                  * No video, a video-opened window, or a step past the repair bound (2 s, labels as sent below): as before */
                 if (js <= -2000000 || vs < 0 || vs >= t->nst || t->trig == vs ||
-                    d->ifmt->streams[t->trig]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+                    d->ifmt->streams[t->trig]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || chk_on(d, si) ||
                     tl_witness(t, vs, t->st[t->trig].old_end_us, tl_run_wc(t, si, vs))) {
                     /* 2.4 T-656 (g_afs): a stereo -> mono switch sends 170 ms of sound again: repaired as a relabel, the
-                     * sound was +192 ms late for good. Labels as sent, checked against the pictures (chk_step) */
+                     * sound was +192 ms late for good. Labels as sent, checked against the pictures (chk_step).
+                     * T-658: with or without the witness: sound sent seconds ahead of its pictures never has one in the
+                     * window (4 s ahead, a -300 ms relabel: off for good, lipsync= +0); its place answers both */
                     if (chk_on(d, si))
                         s->chk_new = 1;
                     else
