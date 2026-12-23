@@ -20,6 +20,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 #include "libavutil/avutil.h"
 #include "libavutil/log.h"
@@ -1250,7 +1251,15 @@ void *afs_reader_thread(void *arg)
         P += fs;
     }
     goto finish;
-fail:                                                /* the writer ends the track too: demux is unblocked, no silent run */
+fail:
+    /* T-657: no memory or a failed filter — like a dead video graph the channel restarts, it never runs on without its sound */
+    if (!atomic_load_explicit(&anc_end, memory_order_acquire)) {
+        av_log(NULL, AV_LOG_ERROR, "[PTV-AFS] a%d(in%d) the audio frame sync failed at %.1f s — exiting 4 for a re-probe\n",
+               a->dbg_k, a->dbg_in, P / (double)rate);
+        fflush(NULL);
+        _exit(4);
+    }
+    /* the channel is ending: only the track ends, the writer too (demux is unblocked) */
     av_log(NULL, AV_LOG_ERROR, "[PTV-AFS] a%d(in%d) the audio frame sync failed at %.1f s — this audio track ends\n",
            a->dbg_k, a->dbg_in, P / (double)rate);
     atomic_store_explicit(&a->afs_failed, 1, memory_order_relaxed);
