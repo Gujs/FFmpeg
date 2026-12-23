@@ -2080,8 +2080,11 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             t->strag_n++;                     /* new-path sound before the first new picture: the erased span */
             av_packet_free(&pkt);
             return 0;
-        } else
+        } else {
+            if (s_us >= t->er_hi)
+                s->er_past = 1;
             return tl_out(d, t, si, pkt);
+        }
     }
 
     if (t->active) {
