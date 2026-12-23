@@ -130,8 +130,8 @@ typedef struct TlStream {
     int64_t chk_clk;                          /* clk_ref before it */
     int64_t chk_gone;                         /* its sound dropped here past its path's end: no step of its next packet, which
                                                * uses it up (path_take, release) */
-    int64_t er_lo, er_hi;                     /* source time the last program event erased, until this stream is past it
-                                               * (T-661: its own — the first audio past it ended it for the others) */
+    int     er_past;                          /* T-661: past the span the last program event erased (er_lo/er_hi) — its own:
+                                               * the first audio past it ended it for the others */
 } TlStream;
 
 struct PtvTimeline {
@@ -150,6 +150,7 @@ struct PtvTimeline {
     int       chk_vs;                            /* T-656: the video stream the readings are against */
     int64_t   v_us;                              /* T-656: the latest picture's DTS as it came (AV_NOPTS_VALUE = none) */
     int64_t   v_run;                             /* T-656: picture time gone by, without the pictures' steps */
+    int64_t   er_lo, er_hi;                      /* source time the last program event erased (audio arriving late) */
     int64_t   ev_va, ev_dk, ev_wc;               /* the last program event: old content ends at ev_va; its offset move */
     _Atomic int64_t prog_wc;                     /* wall time of the last program event (read by the copy path) */
     TlStream *st;
@@ -1927,10 +1928,10 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         s->res = 0;
     }
     if (prog_event) {                         /* a stream joining late must not bring back what the event erased */
-        for (si = 0; si < t->cap; si++) {     /* (a stream adopted later too) */
-            t->st[si].er_lo = erase > 0 ? va : 0;
-            t->st[si].er_hi = erase > 0 ? vb : 0;
-        }
+        t->er_lo = erase > 0 ? va : 0;
+        t->er_hi = erase > 0 ? vb : 0;
+        for (si = 0; si < t->nst; si++)       /* (a stream adopted later starts not past it) */
+            t->st[si].er_past = 0;
         /* 2.2 T-451: the event took the damage phase it saw into account — the next corrupt packet starts a new one. Kept, a
          * return 2 s after a damaged departure measured its "damage" from the departure: 2.12 s kept as a hole of content
          * that was all there (sync_excursion; live cor-3 Curiosity 1.88 s) */
@@ -2041,7 +2042,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
                 s->mute_rep = 0;
             }
             s->mute_rep -= s->aw_dk;
-            s->er_lo = s->er_hi = 0;          /* the span the video erased is no sound of its to drop */
+            s->er_past = 1;                   /* the span the video erased is no sound of its to drop */
             av_log(NULL, AV_LOG_WARNING, "[PTV-TL] in%d stream %d: did not cross the video's step %+.3f s in %.0f s — off the "
                    "program clock, MUTED (%+.3f s)\n", d->rsync_slot, si, s->await_j / 1e6, TL_AWAIT_US / 1e6,
                    s->mute_rep / 1e6);
@@ -2059,7 +2060,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             d->wrap_off[si] += av_rescale_q(rp, AV_TIME_BASE_Q, d->ifmt->streams[si]->time_base);
             ptv_rsync_post_edit(d, si, rp);
             relabel(d, pkt, 0, rp);
-            s->er_lo = s->er_hi = 0;          /* the span the video erased is no sound of its to drop */
+            s->er_past = 1;                   /* the span the video erased is no sound of its to drop */
             av_log(NULL, AV_LOG_WARNING, "[PTV-TL] in%d stream %d: did not cross the video's step %+.3f s in %.0f s — a clock of "
                    "its own, repaired on the stream %+.3f s (repair now %+.3f s)\n", d->rsync_slot, si, s->await_j / 1e6,
                    TL_AWAIT_US / 1e6, rp / 1e6, s->rep_us / 1e6);
@@ -2075,7 +2076,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         s->await_j = s->strag_until_wc = 0;
         if (t->active)
             s->last_us = s_us - s->step_us;   /* (held by a window opened meanwhile: on its path, not judged as a step) */
-        else if (s->er_hi > s->er_lo && s_us >= s->er_lo && s_us < s->er_hi) {
+        else if (!s->er_past && s_us >= t->er_lo && s_us < t->er_hi) {
             t->strag_n++;                     /* new-path sound before the first new picture: the erased span */
             av_packet_free(&pkt);
             return 0;
@@ -2143,15 +2144,15 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         return ptv_demux_dispatch(d, pkt);
     /* sound of a span the last program event erased, arriving after it (the audio was not flowing at the event: a storm,
      * sync_storm 430 s — 14 s of erased content played under the next pictures, 16 flashes without their beep) */
-    if (s->er_hi > s->er_lo && si != d->vstream) {
-        if (s_us >= s->er_lo && s_us < s->er_hi) {
+    if (t->er_hi > t->er_lo && !s->er_past && si != d->vstream) {
+        if (s_us >= t->er_lo && s_us < t->er_hi) {
             t->strag_n++;
             s->chk_gone += s->step_us;
             av_packet_free(&pkt);
             return 0;
         }
-        if (s_us >= s->er_hi)
-            s->er_lo = s->er_hi = 0;          /* past it (a later restart may reuse these source times) */
+        if (s_us >= t->er_hi)
+            s->er_past = 1;                   /* past it (a later restart may reuse these source times) */
     }
     if (!s->ok) {
         path_take(s, s_us, nw);
