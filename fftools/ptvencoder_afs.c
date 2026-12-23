@@ -888,24 +888,26 @@ static void went_back(AfsState *st, AfsItem *it)
  * the labels do not go back, so sound that is due behind a head that waits is enough */
 static int follow_back(AudioState *a, AfsState *st, int64_t P, int fs, int64_t base)
 {
-    int      rate = a->fg_in_rate, i, k, back = 0, hit = -1, waits = st->run && st->pend_sil >= rate, step, skip, ret;
+    int      rate = a->fg_in_rate, i, k, back = 0, hit = -1, step, skip, ret;
+    int      waits = st->run && st->pend_sil >= rate, head = !st->run;
     int64_t  pos;
     AfsItem *it;
     for (i = 0; i < st->q.n; i++) {
         it   = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
         back |= it->back;
-        if (!back && (i || st->run) && (a->tl_map || !waits))
+        if (!back && (a->tl_map ? i || st->run : !head && !waits))
             continue;
         if (!a->tl_map)
             st->tab.lag0 = afs_door_us(a, it->lab_us - it->off_us + av_rescale(it->off, 1000000, rate));
         k = place_of(st, it, P, base, rate, &pos, &step, &skip);
-        if (!back && !i && !st->run)
+        if (!back && head) {
             waits = pos >= P + rate;
-        else if (pos < P + (st->run ? 1 : fs) && (k < it->f->nb_samples || waits)) {
+            head  = !a->tl_map && k == it->f->nb_samples;   /* (it is late itself: the next one is the head) */
+        } else if (pos < P + (st->run ? 1 : fs) && (k < it->f->nb_samples || waits)) {
             hit  = i;                                    /* (the last such stretch counts, from its first frame) */
             back = 0;
-            if (!a->tl_map)
-                waits = 0;                               /* the head goes: what is behind it waits for nothing */
+            waits = a->tl_map ? waits : 0;               /* the head goes, what is behind it waits for nothing ... */
+            head  = !a->tl_map && k == it->f->nb_samples;   /* ... but this one is late too: the next one is the head */
         }
     }
     if (hit < 0)

@@ -119,6 +119,7 @@ typedef struct TlStream {
     int64_t chk_s, chk_ref;                   /* the sum of its steps since the reference, which is before the first */
     int64_t chk_keep;                         /* T-639: its place against the pictures before the last event ... */
     int64_t chk_keep_v, chk_keep_rep;         /* ... read up to this v_run, with this repair on the stream */
+    int64_t skew_rep;                         /* the repair on the stream at the latest reading */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
     int64_t chk_v, chk_wc;                    /* v_run at the last event; when its 20 s began */
     int64_t chk_clk;                          /* clk_ref before it */
@@ -541,6 +542,7 @@ static int skew_add(TlStream *s, int64_t d, int64_t v)
     memmove(s->skew + 1, s->skew, (TL_SKEW_N - 1) * sizeof(*s->skew));
     s->skew[0].d = d;
     s->skew[0].v = v;
+    s->skew_rep  = s->rep_us;
     s->skew_n    = FFMIN(s->skew_n + 1, TL_SKEW_N);
     return 1;
 }
@@ -624,7 +626,7 @@ static void tl_event(PtvTimeline *t)
         if (s->chk == TL_CHK_NONE && chk_place(s, t->v_run, chk_tol(0), &ref)) {
             s->chk_keep     = ref;
             s->chk_keep_v   = t->v_run;
-            s->chk_keep_rep = s->rep_us;
+            s->chk_keep_rep = s->skew_rep;
             s->chk_keep_ok = 1;
         }
         chk_again(t, s);
@@ -681,7 +683,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         s->chk_s    = js;
         s->chk_clk  = s->clk_ref;
         s->chk_stay = !chk_place(s, end, chk_tol(js), &s->chk_ref);
-        if (s->chk_stay && !(s->chk_keep_ok && end - s->chk_keep_v <= TL_CHK_KEEP && s->rep_us == s->chk_keep_rep &&
+        if (s->chk_stay && !(s->chk_keep_ok && end >= s->chk_keep_v && end - s->chk_keep_v <= TL_CHK_KEEP && s->rep_us == s->chk_keep_rep &&
                              !s->mute && !s->mute_old)) {
             chk_unanswered(d, t, si, "no steady place against the pictures before it");
             return;
