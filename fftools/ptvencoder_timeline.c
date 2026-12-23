@@ -61,7 +61,7 @@ typedef struct TlPkt {
                                      * the mux has caught up (measured 0.3-1.5 s) */
 #define TL_CHK_MAX    20000000      /* not answered by here (picture time: no picture, no answer); a place from before an event is
                                      * a reference, and a step can be taken back, for as long */
-#define TL_CHK_BACK   150000        /* ... each from this size: smaller ones happen by themselves (holes, jitter) */
+#define TL_CHK_BACK   150000        /* ... from this size: smaller ones happen by themselves (holes, jitter) */
 #define TL_CHK_MIN    40000         /* a smaller step moves nothing worth a new reference */
 enum { TL_CHK_NONE, TL_CHK_OPEN, TL_CHK_UNANSWERED };
 
@@ -124,7 +124,7 @@ typedef struct TlStream {
     int64_t chk_keep_dev;                     /* ... this steady */
     int64_t chk_keep_v, chk_keep_rep;         /* ... read up to this v_run, with this repair on the stream */
     int64_t skew_rep;                         /* the repair on the stream at the latest reading */
-    int64_t chk_moved, chk_moved_v;           /* T-667: its steps >= 150 ms against the pictures since that place, no question; the last */
+    int64_t chk_moved, chk_moved_v;           /* T-667: its steps against the pictures since that place, no question: 0 or >= 150 ms; the last such step */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
     int64_t chk_v, chk_from;                  /* v_run at the last event; ... when its 20 s began */
     int64_t chk_clk;                          /* clk_ref before it */
@@ -524,8 +524,10 @@ static int cmp_i64(const void *a, const void *b)
  * any                the video is on another stream                            readings void; OPEN: UNANSWERED
  * NONE               a step back > 150 ms alone (chk_new)                     OPEN, 20 s from now; no reference: UNANSWERED
  * NONE               such a step back, its reference steady to S/4 only       OPEN: only the answer at the reference counts
- * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared; the sum of those >= 150 ms
- *                                                                              kept for 20 s, the place from before with it
+ * NONE               any other step >= 40 ms, its own or the pictures'         NONE, readings cleared; their sum, while >= 150 ms,
+ *                                                                              kept with the place from before it, 20 s from the
+ *                                                                              last step >= 150 ms; below: no sum (that place
+ *                                                                              holds only if it is < 40 ms)
  * NONE               such a step back against that sum, it >= 150 ms (T-667:   OPEN: only the answer at the place from before
  *                    the pictures restarted first, the sound crosses later)    that sum counts; that place not known: UNANSWERED
  * OPEN               a step, its own or the pictures'                          OPEN, S grows, read anew, 20 s from now
@@ -722,7 +724,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     } else if (end != AV_NOPTS_VALUE) {
         /* T-667: the pictures stepped back without it (a restart), it steps back seconds later: on its way back to its place
          * from before, no relabel, however steady it was between the two */
-        int back = llabs(s->chk_moved) >= TL_CHK_BACK && (s->chk_moved > 0) != (js > 0);
+        int back = s->chk_moved && (s->chk_moved > 0) != (js > 0);
         int same = back || !s->chk_moved;
         int64_t dev = chk_place(s, end, &s->chk_ref);
         s->chk_s     = js;
@@ -740,11 +742,15 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         s->chk = TL_CHK_OPEN;
         s->ask0 = 0;
     } else {
-        if (llabs(js) >= TL_CHK_BACK) {        /* away from its place from before */
-            s->chk_moved  += js;
+        int64_t m = s->chk_moved + js;
+        if (llabs(js) >= TL_CHK_BACK)
             s->chk_moved_v = t->v_run;
-        } else if (!s->chk_moved)
-            s->chk_keep_ok = 0;                /* it moved a little: that place is gone */
+        if (llabs(m) >= TL_CHK_BACK)
+            s->chk_moved = m;                  /* away from its place from before */
+        else {                                 /* never far, or no longer: only back on it does that place hold */
+            s->chk_keep_ok = s->chk_keep_ok && s->chk_moved && llabs(m) < TL_CHK_MIN;
+            s->chk_moved   = 0;
+        }
     }
     s->skew_n = 0;
     s->chk_v = s->chk_from = t->v_run;
