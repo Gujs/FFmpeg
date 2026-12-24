@@ -1263,9 +1263,20 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
             if ((big || s->mute) && tl_mute_on()) {
                 int64_t eu = s->new_last_us, ew = nw, off = 0;
                 run_end(t, si, &eu, &ew);
-                if (clk_off(d, t, si, eu, ew, 1, &off) && s->clk_ok && llabs(off) <= TL_CLK_US) {
+                int judged = clk_off(d, t, si, eu, ew, 1, &off) && s->clk_ok;
+                /* 2.3 T-673: the offset is read at the arrival: sound that comes late reads behind its reference, and a
+                 * reference learned from late sound makes sound on time read ahead of it. A delay never puts sound AHEAD
+                 * of its pictures: labels as sent that step forward and still do not lie ahead of them are lost sound in
+                 * a late stream, no clock of its own. (glo-1 / glo-8 Fe_TV 2026-12-23: nothing on the audio PID for 9-15 s,
+                 * then the backlog, 5.4 s of it missing. The step over the missing part was muted, its offset adopted,
+                 * again at every hole: -902 s, silent for hours with half the sound on time) */
+                int late = judged && js > 0 && !s->mute && !s->rep_big &&
+                           off + s->clk_ref <= FFMAX(s->clk_ref, 0) + TL_CLK_US;
+                if (late || (judged && llabs(off) <= TL_CLK_US)) {
                     cls = s->mute || s->rep_big ? "audio back on the program clock, labels as sent" :
-                                                  "single-stream step onto the program clock, labels as sent";
+                          llabs(off) <= TL_CLK_US ? "single-stream step onto the program clock, labels as sent" :
+                                                    "single-stream step not ahead of the pictures (late sound, a part of it "
+                                                    "lost), labels as sent";
                     s->rep_new  = -s->rep_big;
                     s->rep_us  -= s->rep_big;
                     s->rep_big  = 0;
@@ -1281,7 +1292,8 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                     s->mute_rep -= js;
                 }
                 av_log(NULL, AV_LOG_WARNING, "[PTV-TL] in%d stream %d: %s — step %+.3f s, %+.3f s from the program clock "
-                       "(band %.1f s)\n", d->rsync_slot, si, s->mute ? "MUTED" : "on the program clock", js / 1e6,
+                       "(band %.1f s)\n", d->rsync_slot, si, s->mute ? "MUTED" :
+                       late && llabs(off) > TL_CLK_US ? "late sound" : "on the program clock", js / 1e6,
                        off / 1e6, TL_CLK_US / 1e6);
                 continue;
             }
