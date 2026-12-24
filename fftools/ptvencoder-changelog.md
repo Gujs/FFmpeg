@@ -24,8 +24,9 @@ and only on lasting evidence against the pictures. Without that evidence the lab
 shows `--`. A return of the labels takes the repair back.
 
 **T-670: sound that a source sends late against its pictures is not lost.** When it keeps coming after its place was
-read, the reader reads that much later (at most 1.4 s; sound later than that is dropped, and so is a backlog the source is catching up on). Labels and lip sync do not change; the output waits for it, so the
-output delay of such a source grows. If the program delay goes up as well, the wait is given back.
+read, the reader reads that much later (at most 1.4 s; sound later than that is dropped). A backlog that a source
+catches up on after a stall does not count, unless it does so at less than about 1.25x real time. Labels and lip sync do
+not change; the output waits for it, so the output delay of such a source grows. If the program delay goes up as well, the wait is given back.
 
 **T-511: label jitter below 3/4 of a frame (at most 20 ms) no longer cuts the sound** (WildTV, a join every few
 seconds); the phase loop centres it.

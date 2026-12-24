@@ -1278,7 +1278,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         st->lw_cur  = FFMAX(st->lw_cur, need);
         st->lw_max  = FFMAX(st->lw_max, FFMIN(st->lw_top, st->lw_cur));   /* the second latest arrival's */
         ev = av_clip64(st->lw_max, AFS_WAIT_EV0, AFS_WAIT_EV);
-        if (st->lw_max > st->wait && need >= st->lw_max - AFS_WAIT_FALL && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
+        /* a backlog caught up on: less late with every frame, or from burst to burst (then not for this window) */
+        if (need < st->lw_max - AFS_WAIT_FALL || FFMAX(st->lw_top, st->lw_cur) > st->lw_max + AFS_WAIT_MARG)
+            continue;
+        if (st->lw_max > st->wait && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
                    FFMIN(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX) / 1000.0, st->wait / 1000.0);
