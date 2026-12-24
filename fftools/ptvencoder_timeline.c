@@ -1746,9 +1746,10 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                                                     "single-stream step not ahead of the pictures (late sound, a part of it "
                                                     "lost), labels as sent";
                     /* T-675: ... no step against the pictures: it would be added to a question still open, and no place
-                     * answers the sum. The step in question returning is one */
+                     * answers the sum. The step in question returning is one, by the tolerance of its answer (as much sound lost
+                     * reads the same: then no place answers it, said so) */
                     s->chk_lost = js > 0 && !s->mute && !s->rep_big &&
-                                  !(s->chk == TL_CHK_OPEN && llabs(s->chk_s + js) < TL_SAME_US);
+                                  !(s->chk == TL_CHK_OPEN && llabs(s->chk_s + js) <= chk_tol(s->chk_s));
                     s->rep_new  = -s->rep_big;
                     s->rep_us  -= s->rep_big;
                     s->rep_big  = 0;
