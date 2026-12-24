@@ -59,6 +59,7 @@ int g_afs;
 #define AFS_WAIT_EV0  100000        /* ... on as much late sound, over as much wall time, as it is late: at least this (us) */
 #define AFS_WAIT_EV   300000        /* ... at most this (us) ... */
 #define AFS_WAIT_WIN  5000000       /* ... within this (us) */
+#define AFS_WAIT_SLOT 150000        /* ... a mosaic slot's pictures come this late (us) and its lag stays (2 ticks for 1 s) */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
 typedef struct AfsItem {
@@ -1224,7 +1225,9 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
  * slower than real time they are late all the time and the program delay takes that, never the sound's own distance behind
  * them (T-672: 1.25 s muxed, silent for minutes). Sound late together with its picture (a stall) says nothing. A tail that
  * comes at once (after an outage) is no evidence either: it spans no wall time, and how late it was does not count, only
- * what a second arrival confirms. Sound less late with every frame is a backlog. What a lag step skips has no place */
+ * what a second arrival confirms. Sound less late with every frame is a backlog. What a lag step skips has no place.
+ * A mosaic slot's lag does not move for pictures up to 2 ticks late (T-532): sound that late has its final place too, its
+ * picture shown or not (a starved slot lost 4 s of sound in 13, mv-t540) */
 static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t hu, int64_t pt, int64_t td)
 {
     int i;
@@ -1233,9 +1236,9 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
     for (; i < st->q.n; i++) {
         AfsItem *it  = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
         int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), need, ev;
-        int      step, skip;
+        int      step, skip, early = it->lab_us - it->off_us + dur > it->pic;
         it->seen = 1;
-        if (!st->base_ok || it->lab_us - it->off_us + dur > it->pic)
+        if (!st->base_ok || (early && !a->tl_map))
             continue;
         if (!a->tl_map)
             need = av_rescale(it->lab_us + afs_door_us(a, it->lab_us - it->off_us) + st->base, a->fg_in_rate, 1000000);
@@ -1244,7 +1247,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
-        if (need <= st->wait || need > AFS_WAIT_MAX)
+        if (need <= st->wait || need > (early ? AFS_WAIT_SLOT : AFS_WAIT_MAX))
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
             st->lw_wc  = st->lw_at = it->wc;
