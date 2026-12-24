@@ -133,6 +133,7 @@ typedef struct AfsState {
     struct AfsRec { int64_t p, c; int ok; AfsTag tag; } *rec;   /* ... the last AFS_REC_SEC of them: position (-1 = none), */
     int      n_rec;                 /* content label, has a reading */
     int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc, end_samp;
+    int64_t  ovf_logged, ovf_log_wc;
     int64_t  sil_samp;
     /* T-670: a source may send its sound later than its pictures (muxed 0.9 s behind them: legal, common): their cushion does
      * not cover it. The reader reads wait later than the pictures are shown, the delivery gate holds the pictures for it */
@@ -343,6 +344,18 @@ int afs_put(AudioState *a, const AVFrame *f)
     return 0;
 }
 
+/* T-657: no memory or a failed converter in the audio thread: the restart the reader's failures take. Returns only when
+ * the channel is ending: then the track ends */
+void afs_put_failed(AudioState *a, int err)
+{
+    if (atomic_load_explicit(&anc_end, memory_order_acquire))
+        return;
+    av_log(NULL, AV_LOG_ERROR, "[PTV-AFS] a%d(in%d) the audio frame sync failed before its ring (%s) — exiting 4 for a "
+           "re-probe\n", a->dbg_k, a->dbg_in, av_err2str(err));
+    fflush(NULL);
+    _exit(4);
+}
+
 void afs_eof(AudioState *a)
 {
     AfsState *st = a->afs_st;
@@ -380,7 +393,7 @@ static void queue_put(AfsState *st, AfsItem *it)
 /* take what the writer has appended; returns the eof flag (after the take) */
 static int take_ring(AudioState *a, AfsState *st)
 {
-    int64_t cap = (int64_t)AFS_CAP_SEC * a->fg_in_rate;
+    int64_t cap = (int64_t)AFS_CAP_SEC * a->fg_in_rate, ovf, now;
     int eof;
     pthread_mutex_lock(&st->lock);
     while (st->ring.n) {
@@ -390,7 +403,15 @@ static int take_ring(AudioState *a, AfsState *st)
         queue_put(st, &it);
     }
     eof = st->eof;
+    ovf = st->ovf_samp + st->qovf_samp;
     pthread_mutex_unlock(&st->lock);
+    if (ovf != st->ovf_logged && (now = av_gettime_relative()) - st->ovf_log_wc >= 10000000) {
+        av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) more than %d s of sound waited for its place — the oldest %.0f ms "
+               "dropped (total %.0f ms)\n", a->dbg_k, a->dbg_in, AFS_CAP_SEC, (ovf - st->ovf_logged) * 1000.0 / a->fg_in_rate,
+               ovf * 1000.0 / a->fg_in_rate);
+        st->ovf_logged = ovf;
+        st->ovf_log_wc = now;
+    }
     return eof;
 }
 

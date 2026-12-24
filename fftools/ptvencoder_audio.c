@@ -4508,7 +4508,11 @@ void *audio_thread(void *arg)
             rl_feed(a, frame);                   /* 2.0.1 T-087 */
             ret = audio_push(a, frame);
             av_frame_unref(frame);
-            if (ret < 0) goto done;
+            if (ret < 0) {
+                if (a->afs)
+                    afs_put_failed(a, ret);
+                goto done;
+            }
         }
         a->rl_ask_new = 0;                       /* T-663: its packet gave no sound: the next one is not at the step */
         if (g_adecwd && a->wd_pkts > 0 &&

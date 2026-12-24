@@ -2389,6 +2389,7 @@ int     afs_init(AudioState *a);                    /* all of the reader's alloc
 void    afs_free(AudioState *a);
 int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
 void    afs_eof(AudioState *a);                     /* writer: no more frames */
+void afs_put_failed(AudioState *a, int err);
 void   *afs_reader_thread(void *arg);
 /* reader: what was put at out_samp — its label and the frame's record; 0 = a record without a reading (silence, a
  * junction: the label is not set), -1 = no record of it (neither is set) */

@@ -16,7 +16,7 @@ there: `label + program delay` on a single input, `label + the slot's lag` on a 
   the corrector are off, the post-event sync check only observes
 - a track without an audio filter graph at the output rate stays on the classic path (in a mosaic with its whole slot),
   said once at start: `[PTV-AFS] ... cannot use the audio frame sync`
-- a failure in a reader while running ends the process with code 4, so that the supervisor restarts it (T-657)
+- a failure of a track (no memory, a filter) while running ends the process with code 4, so that the supervisor restarts it (T-657)
 
 **Steps of the audio labels alone (T-656, T-658, T-659, T-662, T-663, T-667).** A step back of only the sound's labels is
 either a relabel or sound sent twice, and the labels do not tell which. It is first played as sent; it is repaired once,
