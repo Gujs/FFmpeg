@@ -1263,10 +1263,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
-        if (it->wc - plate < AFS_WAIT_EV0) {             /* the pictures are late as well: no evidence, before or now */
+        if (plate + AFS_WAIT_EV0 > st->lw_wc)            /* the pictures were late since the window began (sound or not) ... */
             st->lw_us = 0;
+        if (it->wc - plate < AFS_WAIT_EV0)               /* ... or are now, as this sound is: no evidence */
             continue;
-        }
         if (need <= st->wait || need > AFS_WAIT_MAX)
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
