@@ -141,6 +141,7 @@ typedef struct AfsState {
     int      base_ok;
     int64_t  lw_wc, lw_us, lw_max;  /* late sound: the window's start, how much, how late (its second latest arrival) */
     int64_t  lw_at, lw_cur, lw_top; /* ... this arrival's start, how late it is, those before */
+    int64_t  lw_marg, lw_up;        /* ... the last step's margin, and when it was */
     int      lw_gen, lw_reop;       /* ... of one label edit and one decoder */
 } AfsState;
 
@@ -1261,7 +1262,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         ev = av_clip64(st->lw_max, AFS_WAIT_EV0, AFS_WAIT_EV);
         if (st->lw_max > st->wait && need >= st->lw_max - AFS_WAIT_FALL && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
             int64_t old = st->wait;
-            st->wait  = FFMIN3(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX, old + AFS_WAIT_STEP);
+            /* later and later (a source that falls behind, not jitter): each step twice the margin of the last */
+            st->lw_marg = st->lw_marg && it->wc - st->lw_up < AFS_WAIT_WIN ? 2 * st->lw_marg : AFS_WAIT_MARG;
+            st->lw_up   = it->wc;
+            st->wait  = FFMIN3(st->lw_max + st->lw_marg, AFS_WAIT_MAX, old + AFS_WAIT_STEP);
             st->lw_us = 0;
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
