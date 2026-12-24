@@ -406,8 +406,8 @@ static int take_ring(AudioState *a, AfsState *st)
     ovf = st->ovf_samp + st->qovf_samp;
     pthread_mutex_unlock(&st->lock);
     if (ovf != st->ovf_logged && (now = av_gettime_relative()) - st->ovf_log_wc >= 10000000) {
-        av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) more than %d s of sound waited for its place — the oldest %.0f ms "
-               "dropped (total %.0f ms)\n", a->dbg_k, a->dbg_in, AFS_CAP_SEC, (ovf - st->ovf_logged) * 1000.0 / a->fg_in_rate,
+        av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) too much sound waited for its place (%d s or %d frames at most) — the "
+               "oldest %.0f ms dropped (total %.0f ms)\n", a->dbg_k, a->dbg_in, AFS_CAP_SEC, AFS_CAP_ITEMS, (ovf - st->ovf_logged) * 1000.0 / a->fg_in_rate,
                ovf * 1000.0 / a->fg_in_rate);
         st->ovf_logged = ovf;
         st->ovf_log_wc = now;
