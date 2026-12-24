@@ -615,6 +615,7 @@ static _Atomic int64_t g_muxed_bytes;
  * separates source-inherent A/V drift (raw grows) from demux_unwrap per-stream rebase
  * divergence (unwrap_inj grows) from ptvencoder restamp (introduced). Coarse 10s, relaxed atomics. */
 _Atomic int64_t g_ch_vsrc, g_ch_asrc, g_ch_vout_src, g_ch_aout_src;
+_Atomic int64_t g_pic_late_wc[PTV_MAX_INPUT];  /* 2.4 T-670: when an input's pictures were last late (see ptvencoder.h) */
 int64_t g_t_start_us, g_t_setup_us;           /* 2.0.0 [PTV-START] start-up timing (see ptvencoder.h) */
 _Atomic int64_t g_t_live_us, g_t_dec_us;
 _Atomic int64_t g_ch_vsrc_raw, g_ch_asrc_raw;   /* [PTV-CHAIN] PRE-unwrap raw source ts (us) */

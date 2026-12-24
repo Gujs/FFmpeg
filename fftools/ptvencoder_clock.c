@@ -1511,6 +1511,7 @@ void *output_thread(void *arg)
         int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
         int64_t pm_late_hc = 0;                     /* T-600: content index of its first late picture */
         int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
+        int64_t pic_vpts = AV_NOPTS_VALUE;          /* 2.4 T-670: the tick that showed the source's last picture */
         int64_t back_run = 0;                       /* T-582: pictures in a row more than PTV_SURPLUS_US behind the cursor */
         if (v->is_master)
             ptv_pmap_rate(v->out_fps);
@@ -1826,6 +1827,14 @@ void *output_thread(void *arg)
                 }
             }
             av_usleep(2000); continue;
+        }
+
+        if (v->is_master && !v->passthrough) {      /* 2.4 T-670: late pictures are not shown (dropped above, until D takes it) */
+            int64_t per = FFMAX3(v->tick_dur_us, v->src_per_us, slow_per);
+            if (fresh ? held->opaque != &ptv_hold_tag : next_have || pic_vpts == AV_NOPTS_VALUE)
+                pic_vpts = last_vpts + 1;           /* (one that waits for its slot is not late either) */
+            else if ((last_vpts + 1 - pic_vpts) * v->tick_dur_us > per + PTV_PIC_LATE_T * v->tick_dur_us)
+                atomic_store_explicit(&g_pic_late_wc[0], av_gettime_relative(), memory_order_relaxed);
         }
 
         if (fresh && g_pulldown) {                  /* film-mode detector: progressive frames with rff==1 only
