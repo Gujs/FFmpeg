@@ -96,7 +96,10 @@ typedef struct TlStream {
     int64_t clk_ref;                          /* the source's own A/V label offset: its labels (less a big offset) minus the
                                                * video's path at the same arrival time, while it is on the program clock */
     int64_t bk_wc;                            /* 2.3 T-673: its sound last came late (its PID paused over 1 s, labels ran on) */
-    int64_t near_wc;                          /* ... its own labels lie at the pictures since then (0 = not) */
+    int64_t clk_top;                          /* ... where its labels lie when it is on time: the highest offset (as clk_ref)
+                                               * they held for 2 s on the program clock. A delay only moves them down from it */
+    int64_t top_min, top_wc, top_at;          /* ... the 2 s being read: their lowest offset, since when, the last packet */
+    int64_t near_wc;                          /* ... muted / offset: its own labels lie at clk_top since then (0 = not) */
     int64_t clk_cand, clk_cand_wc;            /* a new offset its labels as sent settle on (2 s steady: the new truth) */
     int64_t big_pub;                          /* T-480: rep_big as last published to the sync check (g_rsx.eo_us) */
 } TlStream;
@@ -346,12 +349,12 @@ static int clk_off(const DemuxArgs *d, const PtvTimeline *t, int si, int64_t s_u
     return 1;
 }
 
-/* 2.3 T-673: the stream's own labels (less any offset held on it) lie at the pictures: not ahead of them, at most TL_BIG_US
- * behind. Independent of clk_ref, which late sound can teach wrong. off = clk_off()'s */
+/* 2.3 T-673: the stream's own labels (less any offset held on it) lie where its sound lies on time: not ahead of clk_top, at
+ * most TL_BIG_US behind it. off = clk_off()'s */
 static int clk_near(const TlStream *s, int64_t off)
 {
-    off += s->clk_ref;
-    return off <= FFMAX(s->clk_ref, 0) + TL_CLK_US && off >= -TL_BIG_US;
+    off += s->clk_ref - s->clk_top;
+    return off <= TL_CLK_US && off >= -TL_BIG_US;
 }
 
 /* T-480: learn the source's own A/V label offset from an audio packet on its path — only while the stream is on the
@@ -365,7 +368,18 @@ static void clk_learn(const DemuxArgs *d, PtvTimeline *t, int si, int64_t s_us, 
     if (s->mute || s->rep_big || d->ifmt->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !clk_off(d, t, si, s_us, nw, 0, &off))
         return;
+    if (!s->top_wc || nw - s->top_at > 500000) {
+        s->top_wc  = nw;
+        s->top_min = INT64_MAX;
+    }
+    s->top_at  = nw;
+    s->top_min = FFMIN(s->top_min, off + s->clk_ref);
+    if (nw - s->top_wc >= 2000000) {
+        s->clk_top = FFMAX(s->clk_top, s->top_min);
+        s->top_wc  = 0;
+    }
     if (!s->clk_ok) {
+        s->clk_top     = off;
         s->clk_ref     = off;
         s->clk_ok      = 1;
         s->clk_cand_wc = 0;
@@ -1276,14 +1290,15 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 run_end(t, si, &eu, &ew);
                 int judged = clk_off(d, t, si, eu, ew, 1, &off) && s->clk_ok;
                 /* 2.3 T-673: the offset is read at the arrival: sound that comes late reads behind its reference, and a
-                 * reference learned from late sound makes sound on time read ahead of it. A delay never puts sound AHEAD
-                 * of its pictures: a forward step that lands at them, or behind them within TL_LATE_US of a pause its
-                 * labels ran on through, is lost sound in a late stream, no clock of its own. (glo-1 / glo-8 Fe_TV 2026-12-23: nothing on the audio PID for 9-15 s,
-                 * then the backlog, 5.4 s of it missing. The step over the missing part was muted, its offset adopted,
-                 * again at every hole: -902 s, silent for hours with half the sound on time) */
-                int late = judged && js > 0 &&
-                           (clk_near(s, off) || (!s->mute && !s->rep_big && s->bk_wc && nw - s->bk_wc < TL_LATE_US &&
-                                                 off + s->clk_ref <= FFMAX(s->clk_ref, 0) + TL_CLK_US));
+                 * reference learned from late sound makes sound on time read ahead of it. A delay never puts sound ahead of
+                 * where it lies on time (clk_top): a forward step that lands there or behind is lost sound in a late stream,
+                 * no clock of its own. Within TL_LATE_US of a pause its labels ran on through clk_top may not be known yet
+                 * (never on time so far): then not ahead of the pictures. (glo-1 / glo-8 Fe_TV 2026-12-23: nothing on the
+                 * audio PID for 9-15 s, then the backlog, 5.4 s of it missing. The step over the missing part was muted, its
+                 * offset adopted, again at every hole: -902 s, silent for hours with half the sound on time) */
+                int64_t top = s->bk_wc && nw - s->bk_wc < TL_LATE_US ? FFMAX(s->clk_top, 0) : s->clk_top;
+                int late = judged && js > 0 && (s->mute || s->rep_big ? clk_near(s, off) :
+                                                off + s->clk_ref <= top + TL_CLK_US);
                 if (late || (judged && llabs(off) <= TL_CLK_US)) {
                     cls = s->mute || s->rep_big ? "audio back on the program clock, labels as sent" :
                           llabs(off) <= TL_CLK_US ? "single-stream step onto the program clock, labels as sent" :
@@ -1300,6 +1315,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                         s->mute     = 1;
                         s->mute_wc  = nw;
                         s->mute_rep = 0;
+                        s->near_wc  = 0;
                     }
                     s->mute_rep -= js;
                 }
@@ -1814,8 +1830,8 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
          * to it, or it came back below the window threshold): unmuted, labels as sent. Still off it TL_MUTE_US after it
          * left: it stays there — placed by its arrival next to the pictures: the offset that keeps its labels where they
          * were (its content ran on with the wall) is adopted, once; its step back to the program clock undoes it.
-         * 2.3 T-673: an offset that places it later (a forward step taken back), while its own labels lie at the pictures
-         * for 2 s, was late sound: not adopted, or undone. Kept, it grew at every hole of such a source */
+         * 2.3 T-673: an offset that places it later (a forward step taken back), while its own labels lie where its sound
+         * lies on time (clk_top) for 2 s, was late sound: not adopted, or undone. Kept, it grew at every hole of such a source */
         int64_t off = 0, rp = s->mute_rep;
         int ref = clk_off(d, t, si, s_us, nw, 0, &off) && s->clk_ok;
         int on  = s->mute && !s->rep_big && ref && llabs(off) <= TL_CLK_US, own;
@@ -1845,12 +1861,14 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             av_log(NULL, AV_LOG_WARNING, "[PTV-TL] in%d event #%"PRId64" (stream %d): %s — %+.3f s off the program clock, "
                    "silent %.1f s, offset on the stream %+.3f s\n", d->rsync_slot, t->ev_n, si,
                    on ? "audio back on the program clock, unmuted, labels as sent" :
-                   own ? "audio at its pictures by its own labels, labels as sent" :
+                   own ? "audio on time by its own labels, labels as sent" :
                         "audio steadily off the program clock, placed by its arrival (offset adopted)",
                    off / 1e6, muted ? (nw - s->mute_wc) / 1e6 : 0.0, s->rep_big / 1e6);
         }
-    } else
+    } else {
+        s->near_wc = 0;
         clk_learn(d, t, si, s_us, nw);
+    }
     path_take(s, s_us, nw);
     return tl_out(d, t, si, pkt);
 }
