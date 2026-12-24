@@ -31,7 +31,8 @@ output delay of such a source grows. If the program delay goes up as well, the w
 seconds); the phase loop centres it.
 
 **With and without the switch:** `house_skew` and `house_lag_true` are atomic (T-652); in a program with several audio
-tracks each one marks itself past an erased span, the first no longer ends it for the others (T-661).
+tracks each one marks itself past an erased span, the first no longer ends it for the others (T-661); an audio thread that
+cannot be created no longer blocks the demuxer.
 
 **Known limits (`PTV_AFS=1`):** each time a source's lateness is learned a short piece of sound is lost, mostly well
 under 1 s; a bursty input can leave +-25 ms for single flashes (T-651).

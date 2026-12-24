@@ -774,7 +774,7 @@ void ptv_print_log_legend(void)
         "                 last sync check verdict, rc10). PASSIVE — nothing consumes R\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CHAIN]    A/V trace demux→output (rawA-V / srcA-V / unwrap_inj / outA-V) to localize\n"
-        "                 where an A/V offset enters\n"
+        "                 where an A/V offset enters (not with PTV_AFS=1, nor [PTV-AFLOW])\n"
         "  [PTV-LIPSYNC]  (single input) per-track err = the ring-paired offset (picture vs sound, + = audio late);\n"
         "                 a mosaic slot's lip sync is its inK:lipsync on the mv stats line\n"
         "  [PTV-ASTEP]    audio label steps > 5 ms: 'in-pts step' before the graph, 'sink-pts step' after it\n"

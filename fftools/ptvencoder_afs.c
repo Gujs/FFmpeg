@@ -147,13 +147,13 @@ typedef struct AfsState {
 } AfsState;
 
 /* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
-static _Atomic uint32_t anc_seq;
+static _Atomic uint64_t anc_seq;    /* 0 = no tick yet: it never wraps back to it */
 static _Atomic int64_t  anc_wall, anc_house, anc_pt, anc_td;
 static _Atomic int      anc_end;
 
 void afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur)
 {
-    uint32_t s = atomic_load_explicit(&anc_seq, memory_order_relaxed);
+    uint64_t s = atomic_load_explicit(&anc_seq, memory_order_relaxed);
     atomic_store_explicit(&anc_seq, s + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&anc_wall,  wall,     memory_order_relaxed);
@@ -171,7 +171,7 @@ void afs_anchor_end(void)
 static int anchor_read(int64_t *wall, int64_t *house, int64_t *pt, int64_t *td)
 {
     for (;;) {
-        uint32_t s1 = atomic_load_explicit(&anc_seq, memory_order_acquire), s2;
+        uint64_t s1 = atomic_load_explicit(&anc_seq, memory_order_acquire), s2;
         int64_t  w, h, p, t;
         if (!s1)
             return 0;
@@ -1238,7 +1238,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
-        if (need <= st->wait || need > AFS_WAIT_MAX - AFS_WAIT_MARG)
+        if (need <= st->wait || need > AFS_WAIT_MAX)
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
             st->lw_wc  = st->lw_at = it->wc;
@@ -1258,12 +1258,12 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         if (st->lw_max > st->wait && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
-                   (st->lw_max + AFS_WAIT_MARG) / 1000.0, st->wait / 1000.0);
+                   FFMIN(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX) / 1000.0, st->wait / 1000.0);
             if (it->wc - st->wait_wc >= AFS_WAIT_BACK) { /* the first of these growths: all are taken back up to then */
                 st->wait0   = st->wait;
                 st->wait_wc = it->wc;
             }
-            st->wait  = st->lw_max + AFS_WAIT_MARG;
+            st->wait  = FFMIN(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX);
             st->lw_us = 0;
         }
     }

@@ -1199,7 +1199,7 @@ static int audio_drain_fg(AudioState *a)
         }
         if (filt->pts != AV_NOPTS_VALUE) {
             int64_t src_abs_us = av_rescale_q(filt->pts, sink_tb, AV_TIME_BASE_Q);  /* A/V probe: this frame's (post-async) source content time (us), before pts is rebased */
-            if (a->dbg_k == 0)   /* [PTV-CHAIN] primary-audio source-content being emitted (us) */
+            if (a->dbg_k == 0 && !a->afs)   /* [PTV-CHAIN] primary-audio source-content being emitted (us) */
                 atomic_store_explicit(&g_ch_aout_src, src_abs_us, memory_order_relaxed);
             if (g_diag) {   /* [PTV-ASTEP]/[PTV-AFLOW]: post-graph step detector + content-flow ledger */
                 if (a->dbg_sink_us && llabs(src_abs_us - (a->dbg_sink_us + a->dbg_sink_dur_us)) > 5000) {
@@ -1213,7 +1213,8 @@ static int audio_drain_fg(AudioState *a)
                 a->dbg_sink_dur_us = av_rescale(filt->nb_samples, 1000000, a->out_rate);
                 a->dbg_out_samp += filt->nb_samples;
                 int64_t nowf = av_gettime_relative();
-                if (nowf - a->dbg_flow_last_us >= FFMAX(5000000, g_stats_period_us)) {   /* 2.0.0: per stats period */
+                if (!a->afs &&           /* 2.4 T-643: the reader feeds the graph, on the house axis: nothing to compare */
+                    nowf - a->dbg_flow_last_us >= FFMAX(5000000, g_stats_period_us)) {   /* 2.0.0: per stats period */
                     a->dbg_flow_last_us = nowf;
                     av_log(NULL, AV_LOG_INFO,
                            "[PTV-AFLOW] a%d in_samp=%lld out_samp=%lld imbalance=%+lldms in_pts=%lldms sink_pts=%lldms\n",
@@ -1912,7 +1913,7 @@ static int audio_drain_fg(AudioState *a)
                             "[PTV-SWRDELAY] a%d(in%d) swr_delay=%"PRId64"ms (%"PRId64" samp, max %"PRId64"ms)\n",
                             a->dbg_k, a->dbg_in, dms, dsamp, a->fg_swr_delay_max_ms);
                     }
-                    if (a->dbg_k == 0) {   /* [PTV-CHAIN] data-driven A/V trace, primary track only */
+                    if (a->dbg_k == 0 && !a->afs) {   /* (likewise) [PTV-CHAIN] data-driven A/V trace, primary track only */
                         int64_t vs  = atomic_load_explicit(&g_ch_vsrc, memory_order_relaxed);
                         int64_t as  = atomic_load_explicit(&g_ch_asrc, memory_order_relaxed);
                         int64_t vsr = atomic_load_explicit(&g_ch_vsrc_raw, memory_order_relaxed);
@@ -3399,7 +3400,7 @@ static void slot_bind_audio(AudioState *a, AVPacket *pkt)
     a->ist_tb = a->ist_pkt_tb = b->tb;
     if (a->ist_par)
         avcodec_parameters_copy(a->ist_par, b->par);
-    if (a->pts_set) {   /* 2.2 T-427: a re-bind of a live track — same source clock, the timing carries on */
+    if (a->afs ? a->wd_frame_us != 0 : a->pts_set) {   /* 2.2 T-427 (AFS has no anchor: a packet came before): a re-bind of a live track — same source clock, the timing carries on */
         a->dec_ts_carry = AV_NOPTS_VALUE;
         a->wd_pkts      = 0;
         av_log(NULL, AV_LOG_INFO, "[PTV-BIND] a%d(in%d) decoder %s %d Hz %dch open — the track continues from it\n",
