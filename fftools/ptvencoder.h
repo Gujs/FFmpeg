@@ -1190,6 +1190,9 @@ typedef struct AudioState {
      * reaches the output: the silence fill must go on, not stop for a frame that is not played) */
     int64_t          gs_raw, gs_dur, gs_wall;
     int64_t          hfe_wc;                          /* T-478: wall time the last hold fill ended */
+    int64_t          alag_us;                         /* 2.3 T-672: how far behind the picture on air its real sound comes (us) */
+    int64_t          alag_wc0, alag_wc;               /* ... this window's start, the last real frame (wall us) */
+    int64_t          alag_lo, alag_hi, alag_ref;      /* ... its nearest and latest frame, the window before's nearest */
     int              gs_ok;
     int64_t          hsg_src, hsg_dur, hsg_hs, hsg_wc;  /* T-321: previous door frame's source pts / span / applied
                                                          * house_skew / wall time (2.3 v2, single input: hsg_hs =
