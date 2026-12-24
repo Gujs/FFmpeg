@@ -73,6 +73,7 @@ typedef struct AfsItem {
     int      fixed;                 /* part of it is fed or dropped: it belongs to a run */
     int      back;                  /* the labels went back by more than 1 s with it: another timeline's first */
     int64_t  wc;                    /* T-670: when it came; its lateness is read */
+    int64_t  pic;                   /* ... the source label of the picture on air then */
     int      seen;
 } AfsItem;
 
@@ -334,7 +335,8 @@ int afs_put(AudioState *a, const AVFrame *f)
     }
     it.mon.rln = a->afs_rln;
     it.mon.chk = f->opaque != NULL;                      /* T-656: its packet's, set in audio_push */
-    it.wc = av_gettime_relative();
+    it.wc  = av_gettime_relative();
+    it.pic = in >= 0 && in < PTV_MAX_INPUT ? atomic_load_explicit(&g_pic_lab[in], memory_order_relaxed) : INT64_MIN;
     pthread_mutex_lock(&st->lock);
     st->ovf_samp += fifo_room(&st->ring, f->nb_samples, (int64_t)AFS_CAP_SEC * a->fg_in_rate);
     fifo_push(&st->ring, &it);
@@ -1225,7 +1227,6 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
  * what a second arrival confirms. Sound less late with every frame is a backlog. What a lag step skips has no place */
 static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t hu, int64_t pt, int64_t td)
 {
-    int64_t pic = atomic_load_explicit(&g_pic_lab[a->dbg_in], memory_order_relaxed);
     int i;
     for (i = st->q.n; i > 0 && !st->q.it[(st->q.head + i - 1) % AFS_CAP_ITEMS].seen; i--)
         ;
@@ -1234,7 +1235,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), need, ev;
         int      step, skip;
         it->seen = 1;
-        if (!st->base_ok || it->lab_us - it->off_us + dur > pic)
+        if (!st->base_ok || it->lab_us - it->off_us + dur > it->pic)
             continue;
         if (!a->tl_map)
             need = av_rescale(it->lab_us + afs_door_us(a, it->lab_us - it->off_us) + st->base, a->fg_in_rate, 1000000);

@@ -26,7 +26,8 @@ shows `--`. A return of the labels takes the repair back.
 **T-670: sound that a source sends late against its pictures is not lost.** When it keeps coming after its place was
 read, the reader reads that much later (at most 3 s; sound later than that is dropped). Only sound whose own picture was
 already shown when it came counts: sound late together with its picture (a stall, a source slower than real time) is the
-program delay's. Labels and lip sync do not change; the output waits for it, so the output delay of such a source grows.
+program delay's. Labels and lip sync do not change; the output waits for it, so the output delay of such a source grows. It stays so until the
+channel is restarted: giving it back on air would be another disturbance.
 
 **T-511: label jitter below 3/4 of a frame (at most 20 ms) no longer cuts the sound** (WildTV, a join every few
 seconds); the phase loop centres it.

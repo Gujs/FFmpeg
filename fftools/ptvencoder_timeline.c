@@ -123,6 +123,7 @@ typedef struct TlStream {
     int     skew_n;
     int     chk;                              /* TL_CHK_*: its steps against the pictures (the table above skew_blocks) */
     int     chk_new;                          /* a step back in this window opens a question */
+    int     chk_lost;                         /* T-675: its step in this window is sound lost in a late stream, no move */
     int64_t chk_ret;                          /* T-659: ... a repair taken back in it: that much, 0 = its own step */
     int     chk_isret;                        /* ... opened the question (its line) */
     int64_t ask0, ask, ask_us;                /* T-663: the open question's first and last PTV_ASK, the last one's step */
@@ -867,7 +868,7 @@ static int64_t chk_own(const PtvTimeline *t, int si)
 {
     const TlStream *s = &t->st[si];
     int64_t js = s->res == 1 ? tl_js(s) + s->rep_new : 0;
-    return js > 0 && js <= stream_silence(t, s, si) + s->chk_gone + tol_us(s) ? 0 : js;
+    return s->chk_lost || (js > 0 && js <= stream_silence(t, s, si) + s->chk_gone + tol_us(s)) ? 0 : js;
 }
 
 /* a window decided, before its packets go out (a program event moves the pictures and the sound together) */
@@ -904,7 +905,7 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
             s->ask0     = s->ask0 ? s->ask0 : s->ask;
             s->ask_mark = PTV_ASK(s->ask, av_clip64(-s->ask_us, 0, 0xffffff));
         }
-        s->chk_new = s->chk_ret = 0;
+        s->chk_new = s->chk_ret = s->chk_lost = 0;
     }
 }
 
@@ -1744,6 +1745,10 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                           llabs(off) <= TL_CLK_US ? "single-stream step onto the program clock, labels as sent" :
                                                     "single-stream step not ahead of the pictures (late sound, a part of it "
                                                     "lost), labels as sent";
+                    /* T-675: ... no step against the pictures: it would be added to a question still open, and no place
+                     * answers the sum. The step in question returning is one */
+                    s->chk_lost = js > 0 && !s->mute && !s->rep_big &&
+                                  !(s->chk == TL_CHK_OPEN && llabs(s->chk_s + js) < TL_SAME_US);
                     s->rep_new  = -s->rep_big;
                     s->rep_us  -= s->rep_big;
                     s->rep_big  = 0;
