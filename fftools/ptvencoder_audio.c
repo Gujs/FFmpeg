@@ -4199,6 +4199,8 @@ static void hold_fill_quantum(AudioState *a)
     pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
     if (h0 == AV_NOPTS_VALUE || pos <= 0)
         return;
+    if (!a->hold_fill_us && a->alag_dur >= 200000 && a->alag_hi < a->alag_us)   /* T-672: it came nearer just before it stopped */
+        a->alag_us = FFMAX(a->alag_hi, 0);
     dur_us = av_rescale(1024, 1000000, a->fg_in_rate);
     target = pos + h0 + a->corr.corr_us + a->sstep_us   /* T-488: + the sync-check steps */
            - FFMAX(200000, a->alag_us);                /* T-672: never past the sound still to come */
@@ -4214,8 +4216,6 @@ static void hold_fill_quantum(AudioState *a)
         a->hold_cls_seq0 = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
         a->hold_drop_n   = 0;
         hring_clear(a);
-        if (a->alag_dur >= 200000 && a->alag_hi < a->alag_us)   /* T-672: it came nearer just before it stopped */
-            a->alag_us = FFMAX(a->alag_hi, 0);
     }
     a->hold_feeding = 1;
     for (i = 0; i < n && ret >= 0; i++) {
