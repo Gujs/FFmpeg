@@ -52,8 +52,9 @@ int g_afs;
 #define AFS_TAU_US    30000000.0    /* phase loop time constant (critically damped PI: Kp = 2/tau, Ki = 1/tau^2) */
 #define AFS_RATIO_MAX 0.01          /* +-1 % */
 #define AFS_META      64            /* fed frames whose start the output has not passed yet */
-#define AFS_WAIT_MAX  4000000       /* T-670: the reader reads at most this much later for sound that comes late (us); under
-                                     * the video gate's 6 s, which holds the pictures' packets for the sound */
+#define AFS_WAIT_MAX  1400000       /* T-670: the reader reads at most this much later for sound that comes late (us): the
+                                     * output pauses as long when it starts to; a TS may keep them about 1 s apart */
+#define AFS_WAIT_FALL 50000         /* ... for sound still as late as that when it is decided, within this (us) */
 #define AFS_WAIT_MARG 150000        /* ... beyond the latest it came (us): fewer steps, each costs the sound it is seen on */
 #define AFS_WAIT_EV0  100000        /* ... on as much late sound, over as much wall time, as it is late: at least this (us) */
 #define AFS_WAIT_EV   300000        /* ... at most this (us) ... */
@@ -1220,7 +1221,8 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
 
 /* T-670: sound that keeps coming after its place was read, by no more than AFS_WAIT_MAX: read that much later from here. Its
  * labels and its place do not change. A tail that comes at once (after an outage) is no evidence: it spans no wall time, and
- * how late it was does not count, only what a second arrival confirms. What a lag step skips has no place: it is not late.
+ * how late it was does not count, only what a second arrival confirms. Nor is a source that catches up after a stall: its
+ * sound is less late with every frame. What a lag step skips has no place: it is not late.
  * Sound late together with the pictures is the program delay's: once that steps up, the late sound seen before is that much
  * less late, and what the reader waits since less than AFS_WAIT_BACK for it goes again */
 static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t hu, int64_t pt, int64_t td)
@@ -1276,7 +1278,7 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         st->lw_cur  = FFMAX(st->lw_cur, need);
         st->lw_max  = FFMAX(st->lw_max, FFMIN(st->lw_top, st->lw_cur));   /* the second latest arrival's */
         ev = av_clip64(st->lw_max, AFS_WAIT_EV0, AFS_WAIT_EV);
-        if (st->lw_max > st->wait && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
+        if (st->lw_max > st->wait && need >= st->lw_max - AFS_WAIT_FALL && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
                    FFMIN(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX) / 1000.0, st->wait / 1000.0);
