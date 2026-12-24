@@ -381,6 +381,8 @@ static void clk_learn(const DemuxArgs *d, PtvTimeline *t, int si, int64_t s_us, 
     if (!s->clk_ok) {
         s->clk_top     = off;
         s->clk_ref     = off;
+        if (off < -TL_CLK_US)
+            s->bk_wc = nw;                    /* T-673: its first sound came late: the pause was before it */
         s->clk_ok      = 1;
         s->clk_cand_wc = 0;
     } else if (llabs(off) <= TL_CLK_US / 4) {
@@ -1317,6 +1319,8 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                         s->mute_rep = 0;
                         s->near_wc  = 0;
                     }
+                    if (js < 0)
+                        s->clk_top += js;     /* T-673: labels that step back lose no sound: it lies on time that much lower */
                     s->mute_rep -= js;
                 }
                 av_log(NULL, AV_LOG_WARNING, "[PTV-TL] in%d stream %d: %s — step %+.3f s, %+.3f s from the program clock "
