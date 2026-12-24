@@ -2289,7 +2289,9 @@ static int vonly_outage(int64_t now)
  * its pictures: the fill, 200 ms behind the picture, ran past sound still to come; every frame then landed 1.0-1.4 s behind
  * the fill and was dropped, and the fill never ended (glo-8 ForwardOps_TV 2026-12-23: 20 min silent). It grows only to what
  * two seconds in a row confirm (not for one stale frame) and goes down with the first; sound that comes nearer by 80 ms and
- * more per second is a backlog after a stall: it reaches the fill by itself. At most what the early-video hold can wait. */
+ * more per second is a backlog after a stall: it reaches the fill by itself. At most PTV_ALAG_MAX_US: the pictures wait for
+ * it in the early-video hold, which gives up after 6 s without sound (or 1.5 x the lateness it measured) */
+#define PTV_ALAG_MAX_US 4000000
 static void alag_track(AudioState *a, const AVFrame *frame)
 {
     int64_t pos = atomic_load_explicit(&g_house_out_us, memory_order_relaxed), h0, lag;
@@ -2307,7 +2309,7 @@ static void alag_track(AudioState *a, const AVFrame *frame)
     if (a->alag_hi < a->alag_us)
         a->alag_us = FFMAX(a->alag_hi, 0);
     else if (a->alag_n && a->alag_lo >= a->alag_plo - 80000)
-        a->alag_us = av_clip64(FFMIN(a->alag_hi, a->alag_phi), a->alag_us, PTV_VDLV_CEIL_US);
+        a->alag_us = av_clip64(FFMIN(a->alag_hi, a->alag_phi), a->alag_us, PTV_ALAG_MAX_US);
     a->alag_plo = a->alag_lo;
     a->alag_phi = a->alag_hi;
     a->alag_n   = 1;
