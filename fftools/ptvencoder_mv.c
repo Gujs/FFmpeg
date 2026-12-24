@@ -464,8 +464,6 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
          * the source comes back on time: no re-prime (it added the margin to the lag at every outage) */
         if (src != AV_NOPTS_VALUE && !s->stepping) {
             int64_t late = out - s->lag - src;
-            if (late > PTV_PIC_LATE_T * c->tick_dur_us)     /* 2.4 T-670 */
-                atomic_store_explicit(&g_pic_late_wc[k], now_us, memory_order_relaxed);
             /* 2.2.3 T-532: late by more than 2 ticks (was 0.5 s). A source PCR step back held by the regulator (TruBlue
              * -0.7 s, 1.2 s held) left a slot's pictures 0.23-0.26 s late with the buffer empty for ~10 s, catching up a
              * tick a second: the sound follows the shown pictures' lag only through `real` (1/32 of a tick a picture,
@@ -573,8 +571,10 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
                 }
             }
         }
-        if (src != AV_NOPTS_VALUE)
+        if (src != AV_NOPTS_VALUE) {
             s->shown_src = src;
+            atomic_store_explicit(&g_pic_lab[k], src, memory_order_relaxed);   /* 2.4 T-670 */
+        }
         if (s->reseed && !s->stepping) {
             s->reseed = 0;
             *mv_seed  = 0;
@@ -589,9 +589,6 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
             s->nmin = 0;
     } else if (occ)
         s->pop_wc = now_us;                         /* pictures waiting: not dry */
-    else if (!*done && h0 != AV_NOPTS_VALUE && s->last_src != AV_NOPTS_VALUE &&
-             out - mv_tl_lag(s, s->last_src + s->cad) - (s->last_src + s->cad) > PTV_PIC_LATE_T * c->tick_dur_us)
-        atomic_store_explicit(&g_pic_late_wc[k], now_us, memory_order_relaxed);   /* 2.4 T-670: the next one is overdue */
     /* the buffer's MINIMUM depth over a window says what the lag must do; its average does not — bursty or jittery
      * arrival swings the depth by design (cor-3 Curiosity slot 1: 0.7..1.3 s every minute, re-locked +-300 ms each time;
      * an HLS-burst slot re-locked every few seconds). 10 s windows, the last 60 s: never below the primed

@@ -52,15 +52,13 @@ int g_afs;
 #define AFS_TAU_US    30000000.0    /* phase loop time constant (critically damped PI: Kp = 2/tau, Ki = 1/tau^2) */
 #define AFS_RATIO_MAX 0.01          /* +-1 % */
 #define AFS_META      64            /* fed frames whose start the output has not passed yet */
-#define AFS_WAIT_MAX  1400000       /* T-670: the reader reads at most this much later for sound that comes late (us): the
-                                     * output pauses as long when it starts to; a TS may keep them about 1 s apart */
+#define AFS_WAIT_MAX  3000000       /* T-670: the reader reads at most this much later for sound that comes late (us) */
+#define AFS_WAIT_STEP 1400000       /* ... at most this much more at once: the output pauses as long */
 #define AFS_WAIT_FALL 50000         /* ... for sound still as late as that when it is decided, within this (us) */
 #define AFS_WAIT_MARG 150000        /* ... beyond the latest it came (us): fewer steps, each costs the sound it is seen on */
 #define AFS_WAIT_EV0  100000        /* ... on as much late sound, over as much wall time, as it is late: at least this (us) */
 #define AFS_WAIT_EV   300000        /* ... at most this (us) ... */
 #define AFS_WAIT_WIN  5000000       /* ... within this (us) */
-#define AFS_WAIT_BACK 10000000      /* ... taken back when the program delay goes up within this (us) */
-#define AFS_WAIT_STEP 50000         /* ... by this much: a slot's lag wobbles by ms, its half-frame steps come and go (us) */
 #define AFS_CHUNK     64            /* samples fed to the resampler at a time (keeps its input buffer small) */
 
 typedef struct AfsItem {
@@ -143,9 +141,7 @@ typedef struct AfsState {
     int      base_ok;
     int64_t  lw_wc, lw_us, lw_max;  /* late sound: the window's start, how much, how late (its second latest arrival) */
     int64_t  lw_at, lw_cur, lw_top; /* ... this arrival's start, how late it is, those before */
-    int64_t  lw_d, lw_dwc;          /* ... the lowest program delay it saw in the last AFS_WAIT_BACK, when */
-    int64_t  wait0, wait_wc;        /* ... the wait before its latest growths, when they began */
-    int      lw_dset, lw_gen, lw_reop;       /* ... of one label edit and one decoder */
+    int      lw_gen, lw_reop;       /* ... of one label edit and one decoder */
 } AfsState;
 
 /* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
@@ -1220,53 +1216,32 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
 }
 
 /* T-670: sound that keeps coming after its place was read, by no more than AFS_WAIT_MAX: read that much later from here. Its
- * labels and its place do not change. A tail that comes at once (after an outage) is no evidence: it spans no wall time, and
- * how late it was does not count, only what a second arrival confirms. Sound counts only while the source's pictures are on
- * time (g_pic_late_wc): after a stall both are late until the source has caught up. Where the pictures' cushion hid the
- * stall, its sound is less late with every frame. What a lag step skips has no place: it is not late.
- * Sound late together with the pictures is the program delay's: once that steps up, the late sound seen before is that much
- * less late, and what the reader waits since less than AFS_WAIT_BACK for it goes again */
+ * labels and its place do not change. Only sound whose own picture was shown before it came counts (g_pic_lab): its place is
+ * final then (the program delay is the picture's), so it is late against its picture, whatever the pictures do — on a source
+ * slower than real time they are late all the time and the program delay takes that, never the sound's own distance behind
+ * them (T-672: 1.25 s muxed, silent for minutes). Sound late together with its picture (a stall) says nothing. A tail that
+ * comes at once (after an outage) is no evidence either: it spans no wall time, and how late it was does not count, only
+ * what a second arrival confirms. Sound less late with every frame is a backlog. What a lag step skips has no place */
 static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t hu, int64_t pt, int64_t td)
 {
-    int64_t plate = atomic_load_explicit(&g_pic_late_wc[a->dbg_in], memory_order_relaxed);
+    int64_t pic = atomic_load_explicit(&g_pic_lab[a->dbg_in], memory_order_relaxed);
     int i;
     for (i = st->q.n; i > 0 && !st->q.it[(st->q.head + i - 1) % AFS_CAP_ITEMS].seen; i--)
         ;
     for (; i < st->q.n; i++) {
         AfsItem *it  = &st->q.it[(st->q.head + i) % AFS_CAP_ITEMS];
-        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), need, ev, d;
+        int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), need, ev;
         int      step, skip;
         it->seen = 1;
-        if (!st->base_ok)
+        if (!st->base_ok || it->lab_us - it->off_us + dur > pic)
             continue;
         if (!a->tl_map)
             need = av_rescale(it->lab_us + afs_door_us(a, it->lab_us - it->off_us) + st->base, a->fg_in_rate, 1000000);
         else if (place_of(st, it, INT64_MIN / 4, st->base, a->fg_in_rate, &need, &step, &skip) >= it->f->nb_samples)
             continue;
-        d = av_rescale(need - (a->tl_map ? it->off : 0), 1000000, a->fg_in_rate) - st->base - it->lab_us;
-        if (d >= st->lw_d + AFS_WAIT_STEP && st->lw_dset) {  /* the program delay (the slot's lag) went up, at once or in steps */
-            int64_t up = d - st->lw_d, old = st->wait;
-            st->lw_max -= up; st->lw_cur -= up; st->lw_top -= up;
-            if (FFMAX(st->lw_cur, st->lw_top) <= 0)
-                st->lw_us = 0;
-            if (st->wait > st->wait0 && it->wc - st->wait_wc < AFS_WAIT_BACK)
-                st->wait = FFMAX(st->wait - up, st->wait0);
-            if (st->wait != old)
-                av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the pictures were late too and the program delay took it (+%.0f ms): "
-                       "the sound is read %.0f ms later (was %.0f ms)\n", a->dbg_k, a->dbg_in, up / 1000.0, st->wait / 1000.0, old / 1000.0);
-        }
-        if (!st->lw_dset || d <= st->lw_d || d >= st->lw_d + AFS_WAIT_STEP || it->wc - st->lw_dwc >= AFS_WAIT_BACK) {
-            st->lw_d    = d;
-            st->lw_dwc  = it->wc;
-            st->lw_dset = 1;
-        }
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
-        if (plate + AFS_WAIT_EV0 > st->lw_wc)            /* the pictures were late since the window began (sound or not) ... */
-            st->lw_us = 0;
-        if (it->wc - plate < AFS_WAIT_EV0)               /* ... or are now, as this sound is: no evidence */
-            continue;
         if (need <= st->wait || need > AFS_WAIT_MAX)
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
@@ -1285,15 +1260,12 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         st->lw_max  = FFMAX(st->lw_max, FFMIN(st->lw_top, st->lw_cur));   /* the second latest arrival's */
         ev = av_clip64(st->lw_max, AFS_WAIT_EV0, AFS_WAIT_EV);
         if (st->lw_max > st->wait && need >= st->lw_max - AFS_WAIT_FALL && st->lw_us >= ev && it->wc - st->lw_wc >= ev) {
+            int64_t old = st->wait;
+            st->wait  = FFMIN3(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX, old + AFS_WAIT_STEP);
+            st->lw_us = 0;
             av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) the source sends this sound late against its pictures: read %.0f ms "
                    "later from here (was %.0f ms; labels and lip sync stay, the output waits for it)\n", a->dbg_k, a->dbg_in,
-                   FFMIN(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX) / 1000.0, st->wait / 1000.0);
-            if (it->wc - st->wait_wc >= AFS_WAIT_BACK) { /* the first of these growths: all are taken back up to then */
-                st->wait0   = st->wait;
-                st->wait_wc = it->wc;
-            }
-            st->wait  = FFMIN(st->lw_max + AFS_WAIT_MARG, AFS_WAIT_MAX);
-            st->lw_us = 0;
+                   st->wait / 1000.0, old / 1000.0);
         }
     }
 }

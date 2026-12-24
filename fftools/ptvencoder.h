@@ -2070,10 +2070,8 @@ extern int     g_discardcorrupt;
 extern _Atomic int64_t g_muxed;
 extern int     g_stats;
 extern _Atomic int64_t g_ch_vsrc, g_ch_asrc, g_ch_vout_src, g_ch_aout_src;
-/* 2.4 T-670: wall time (us) of the last tick on which the input's picture was more than PTV_PIC_LATE_T ticks late, or the next
- * one was overdue by as much and had not arrived; 0 = never. Written on every such tick by the thread that picks its pictures */
-#define PTV_PIC_LATE_T 2
-extern _Atomic int64_t g_pic_late_wc[PTV_MAX_INPUT];
+/* 2.4 T-670: the source label (us) of the input's last picture shown, INT64_MIN = none yet (written by the thread that shows it) */
+extern _Atomic int64_t g_pic_lab[PTV_MAX_INPUT];
 extern _Atomic int64_t g_ch_vsrc_raw, g_ch_asrc_raw;
 extern int     g_genlock;
 extern int     g_genlock_ok;
