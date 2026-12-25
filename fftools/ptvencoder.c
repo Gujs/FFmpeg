@@ -921,7 +921,7 @@ _Atomic int64_t g_cc_a53, g_cc_caps, g_cc_erase, g_cc_keep, g_cc_err, g_cc_dropp
 _Atomic int64_t g_cc_caps_in[PTV_MAX_INPUT], g_cc_a53_in[PTV_MAX_INPUT];
 _Atomic int64_t g_cc_eskip;   /* distinct clears deferred by the minimum-display rule */
 _Atomic int64_t g_cc_elate;   /* of those, the ones the encoder actually put on the wire */
-_Atomic int64_t g_cc_mrect;   /* cc_dec subtitles carrying MORE THAN ONE rect (all processed) */
+_Atomic int64_t g_cc_mrect;   /* cc_dec subtitles carrying MORE THAN ONE screen (all processed) */
 _Atomic int64_t g_cc_mux;     /* teletext pkts the mux backward-dts guard dropped (wire truth
                                * past the encoder: caps= counts what we handed the muxer, this
                                * counts what the muxer refused) */
@@ -1586,6 +1586,138 @@ static int cc_rows_parse(CcRows *rows, const char *ass)
 }
 
 static void cc_rows_free(CcRows *rows) { av_freep(&rows->buf); }
+
+/* ---- T-678: one caption screen from what cc_dec returns ----
+ *
+ * Until December 2026 cc_dec returned a caption screen as ONE event, its rows joined by "\N". Since then every row is an
+ * event of its own (the \N at its end says that another row follows), each starts with the default style, an indent is
+ * no-break spaces instead of an x position, and there is more markup (transparency, flashing). The tap reads a screen, so
+ * the rows are put together again, in the form the rest of this file and the teletext encoder know: one line, the indent
+ * common to the rows in \pos, the rest of it as \h, a colour or italics announced when it changes. */
+typedef struct CcStyle { int i, u; char c[12], bg[12]; } CcStyle;
+
+/* the bytes of the blank at p (a no-break space or a plain one), 0 when p is no blank */
+static int cc_blank(const char *p)
+{
+    return !strncmp(p, "\xc2\xa0", 2) ? 2 : *p == ' ';
+}
+
+/* One override block, p at its '{': the style it sets; anything else in it is dropped. Returns its length. */
+static int cc_style_read(CcStyle *st, const char *p)
+{
+    const char *close = strchr(p, '}');
+    if (!close)
+        return 0;
+    if      (!strncmp(p, "{\\i1", 4) || !strncmp(p, "{\\i0", 4)) st->i = p[3] == '1';
+    else if (!strncmp(p, "{\\u1", 4) || !strncmp(p, "{\\u0", 4)) st->u = p[3] == '1';
+    else if (!strncmp(p, "{\\c&H", 5))                          av_strlcpy(st->c,  p + 5, 7);
+    else if (!strncmp(p, "{\\3c&H", 6))                         av_strlcpy(st->bg, p + 6, 7);
+    return close + 1 - p;
+}
+
+static void cc_style_write(AVBPrint *bp, CcStyle *was, const CcStyle *st)
+{
+    if (was->i != st->i || was->u != st->u) {
+        if (was->u) av_bprintf(bp, "{\\u0}");
+        if (was->i) av_bprintf(bp, "{\\i0}");
+        if (st->u)  av_bprintf(bp, "{\\u1}");
+        if (st->i)  av_bprintf(bp, "{\\i1}");
+    }
+    if (strcmp(was->c, st->c))
+        av_bprintf(bp, "{\\c&H%s&}", st->c);
+    if (strcmp(was->bg, st->bg))
+        av_bprintf(bp, "{\\3c&H%s&}", st->bg);
+    *was = *st;
+}
+
+static int cc_ends_row(const char *ass)
+{
+    size_t n = strlen(ass);
+    return n >= 2 && !strcmp(ass + n - 2, "\\N");
+}
+
+/* The next caption screen of `sub`, from rect *ri on (moved past it); the caller frees it. NULL at the end, or without
+ * memory. An event of the older form (a whole screen) is returned as it is. */
+static char *cc_next_screen(const AVSubtitle *sub, unsigned *ri)
+{
+    static const CcStyle dflt = { 0, 0, "FFFFFF", "000000" };
+    CcStyle was = dflt;
+    unsigned first, last, k;
+    const char *txt;
+    AVBPrint bp;
+    char *out = NULL;
+    int tab = 0;
+
+    while (*ri < sub->num_rects && !sub->rects[*ri]->ass)
+        (*ri)++;
+    if (*ri >= sub->num_rects)
+        return NULL;
+    first = last = *ri;
+    while (last + 1 < sub->num_rects && sub->rects[last + 1]->ass && cc_ends_row(sub->rects[last]->ass))
+        last++;
+    *ri = last + 1;
+    for (k = first; k <= last; k++) {
+        const char *a = sub->rects[k]->ass, *nl = strstr(a, "\\N");
+        if (!cc_ass_text(a) || strstr(a, "\\h") || (nl && nl[2]))
+            return av_strdup(sub->rects[first]->ass);
+    }
+    /* the indent: the rule cc_dec had for it */
+    for (k = first; k <= last; k++) {
+        int x, y, j = 0, b;
+        txt = cc_row_strip_pos((char *)cc_ass_text(sub->rects[k]->ass), &x, &y);
+        for (;; txt += b)
+            if (*txt == '{' && txt[1] == '\\' && strchr(txt, '}'))
+                b = strchr(txt, '}') + 1 - txt;
+            else if ((b = cc_blank(txt)))
+                j++;
+            else
+                break;
+        if (!tab || j < tab)
+            tab = j;
+    }
+    txt = sub->rects[first]->ass;
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprintf(&bp, "%.*s", (int)(cc_ass_text(txt) - txt), txt);
+    for (k = first; k <= last; k++) {
+        CcStyle st = dflt;
+        int x, y, j = 0, seen = 0, b;
+        const char *q;
+        txt = cc_row_strip_pos((char *)cc_ass_text(sub->rects[k]->ass), &x, &y);
+        /* the part of the indent that goes into the position */
+        for (q = txt; j < tab; q += b)
+            if (*q == '{' && q[1] == '\\' && strchr(q, '}'))
+                b = cc_style_read(&st, q);
+            else if ((b = cc_blank(q)))
+                j++;
+            else
+                break;
+        if (x >= 0)
+            av_bprintf(&bp, "{\\an7}{\\pos(%d,%d)}", j ? (int)(384 * (0.1 + 0.0250 * j)) : x, y);
+        while (*q && strcmp(q, "\\N")) {
+            if (*q == '{' && q[1] == '\\' && strchr(q, '}')) {
+                q += cc_style_read(&st, q);
+                continue;
+            }
+            if (!strncmp(q, "\xe2\x81\xa0", 3)) {       /* the joiner cc_dec puts behind a backslash */
+                q += 3;
+                continue;
+            }
+            cc_style_write(&bp, &was, &st);
+            if ((b = cc_blank(q))) {
+                av_bprintf(&bp, seen ? " " : "\\h");
+                q += b;
+            } else {
+                av_bprint_chars(&bp, *q++, 1);
+                seen = 1;
+            }
+        }
+        if (k < last)
+            av_bprintf(&bp, "\\N");
+    }
+    if (av_bprint_finalize(&bp, &out) < 0)
+        return NULL;
+    return out;
+}
 
 /* ---- 2.0.0 T-023(b): pop-on row re-wrap ----
  *
@@ -2768,9 +2900,20 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
         }
         atomic_fetch_add_explicit(&g_cc_a53, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_cc_a53_in[t->slot], 1, memory_order_relaxed);
+        /* T-678: only the pairs that carry data. Since December 2026 cc_dec takes a picture without one (cc_valid 0) for a
+         * loss of data: 45 blank the screen, and only 15 good ones in a row bring it back, which a source that sends its
+         * pairs on every other picture (59.94 fps) never has. A pair with a bad second byte was never read. */
         if (cc_pkt && av_new_packet(cc_pkt, sd->size) >= 0) {
+            int n = 0;
+            for (k = 0; k + 2 < sd->size; k += 3)
+                if ((sd->data[k] & 7) == 4 && (av_popcount(sd->data[k + 2]) & 1)) {
+                    memcpy(cc_pkt->data + n, sd->data + k, 3);
+                    n += 3;
+                }
+            av_shrink_packet(cc_pkt, n);
+        }
+        if (cc_pkt && cc_pkt->size) {
             int ret;
-            memcpy(cc_pkt->data, sd->data, sd->size);
             cc_pkt->pts = cur_us;                 /* cc_dec pkt_timebase is AV_TIME_BASE_Q */
             sub.pts     = cur_us;
             ret = avcodec_decode_subtitle2(t->dec, &sub, &got, cc_pkt);
@@ -2806,18 +2949,10 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
         int end_ms = (sub.end_display_time == UINT32_MAX ||
                       sub.end_display_time > PTV_CC_MAX_DISPLAY_MS)
                      ? PTV_CC_MAX_DISPLAY_MS : sub.end_display_time;
-        int settled = 0, ri;
+        int settled = 0, screens = 0;
+        unsigned ri = 0;
+        char *ass;
 
-        if (sub.num_rects > 1) {
-            atomic_fetch_add_explicit(&g_cc_mrect, 1, memory_order_relaxed);
-            if (!t->mrect_warned) {
-                t->mrect_warned = 1;
-                av_log(NULL, AV_LOG_INFO,
-                       "[PTV-CC]%s cc_dec emitted %d rects for one frame — all of them are "
-                       "processed in order (see mrect= on the done line)\n",
-                       cc_tap_tag(t, ttag, sizeof ttag), sub.num_rects);
-            }
-        }
         /* ANY rect settling settles the frame — `|=`, not `=`. Plain assignment made the
          * decision belong to whichever rect happened to come LAST, which is an accident, not a
          * rule: on the reachable [erase, text] pair the erase settled and the text then reset
@@ -2825,10 +2960,20 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
          * frame's rects have already been acted on, do not also run them" — so it must be
          * sticky. Behaviourally this only delays a debounce/erase check by one frame (~33ms)
          * in the mixed case; the pending text still flushes on the next frame's timers. */
-        for (ri = 0; ri < sub.num_rects; ri++) {
-            if (!sub.rects[ri]->ass)
-                continue;
-            settled |= cc_tap_rect(t, sub.rects[ri]->ass, end_ms, cur_us, ttag);
+        while ((ass = cc_next_screen(&sub, &ri))) {
+            settled |= cc_tap_rect(t, ass, end_ms, cur_us, ttag);
+            av_free(ass);
+            screens++;
+        }
+        if (screens > 1) {
+            atomic_fetch_add_explicit(&g_cc_mrect, 1, memory_order_relaxed);
+            if (!t->mrect_warned) {
+                t->mrect_warned = 1;
+                av_log(NULL, AV_LOG_INFO,
+                       "[PTV-CC]%s cc_dec emitted %d screens for one frame — all of them are "
+                       "processed in order (see mrect= on the done line)\n",
+                       cc_tap_tag(t, ttag, sizeof ttag), screens);
+            }
         }
         avsubtitle_free(&sub);
         if (settled)

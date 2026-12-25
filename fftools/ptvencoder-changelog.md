@@ -64,6 +64,15 @@ Known: a real change of the sound's clock within 30 s of a pause, on a source wh
 pictures, cannot be told from lost sound and goes out as sent. Sound more than 4 s late is not waited for during a fill.
 The `lipsync=` reading of the status line is wrong on a source below real time (T-674); the output is in sync.
 
+**T-678: closed captions lost rows, or all of their text, when built on FFmpeg newer than 2026-12-16** (2.3.0-pre10 to
+pre14 as built from upstream master; 2.2.7 as built on 2026-12-09 is not affected). FFmpeg reworked its EIA-608 decoder:
+- every row of a caption is now an event of its own, and the page showed only the last one: a caption of two rows lost
+  its first. The rows are put together again before anything reads them.
+- a picture without caption data now counts as lost data: 45 of them blank the captions, and only 15 good ones in a row
+  bring them back. At 59.94 fps every other picture has none, so the captions never came back. Only pairs that carry data
+  are given to the decoder.
+Key vt-t678 (kit t678key.sh): 367 finished rows of four sources, all as before the rework.
+
 ## 2.3.0-pre14 — 2.3.0-pre13 + sound never enters further ahead of the house than a picture may (T-664)
 
 **T-664: no sound for up to 46 minutes after a source returned on a clock far ahead.** When the returning sound came
