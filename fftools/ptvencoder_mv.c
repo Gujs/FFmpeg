@@ -115,6 +115,8 @@ typedef struct MvTlSlot {
     int64_t late;                                   /* 2.2.4 T-540: how much later than that mean the shown pictures
                                                      * land past the pick window (a 1/8 average; 0 inside it) */
     int64_t late_seed;                              /* ... where it stood when the sensor's video side was last seeded */
+    int64_t out, wall;                              /* 2.4 T-643: this tick's output time and when it was due (wall) */
+    int     behind;                                 /* ... the step being made is a late re-lock's */
 } MvTlSlot;
 
 /* TEST-ONLY (PTV_TEST_MVSTEP_AT=K:FILE[:MS], 2.2.3 T-523): slot K's lag steps take their boundary at the first flash of the
@@ -166,10 +168,91 @@ static int64_t mv_test_step_at(int k, int64_t nat, int64_t h0)
  * pictures without their sound for 8 s). The boundary is just past the newest content the sound has been placed for:
  * before it both keep the old lag, from it on both the new one — a step down skips the same content on both, a step up
  * holds the picture and pads the sound at the same point. */
+static void mv_tl_commit(CompositorCtx *c, int k, MvTlSlot *s);
+
+/* 2.4 T-643 (a slot with a lag map): the label (us) a reader is at by output time T (+ h0); n = how many steps it has taken. A step up
+ * holds it at the boundary (its silence) */
+static int64_t mv_map_front(const struct PtvLagTab *t, int64_t T, int *n)
+{
+    int64_t lab = T - t->lag0;
+    for (*n = 0; *n < t->n && lab >= FFMIN(t->seg[*n].skip, t->seg[*n].at); ++*n)
+        lab = FFMAX(t->seg[*n].at, T - t->seg[*n].lag);
+    return lab;
+}
+
+/* ... the slot's lag step into its map (PtvLagMap, ptvencoder.h): sets the step's boundary (nat) and where its skip starts
+ * (skip_from), for the picture and the sound alike. What a reader may have on air by the time it reads this is not touched:
+ * the readers run on the wall clock, also while this thread is late, a tick behind the output time due now and up to a frame
+ * and a half past it. The clock is read with the lock held, a reader copies the map under it: however long this thread is
+ * held up in between, no reader is further than what was read here. The boundary goes up as a whole when the skip would
+ * start before that. A pending step they may have reached stands, committed as it is, and this one follows it.
+ * Pictures that are late are shown past their time already, their sound with them or not at all: the boundary is just past
+ * them then (nothing is skipped), a reader further on takes the new lag where it is. */
+static void mv_map_step(CompositorCtx *c, int k, MvTlSlot *s, int64_t lag, int64_t h0, int64_t at)
+{
+    PtvLagMap *m = &c->inputs[k].tl_map;
+    struct PtvLagTab *t = &m->t;
+    int64_t T, F, b, d, ds;
+    PtvLagSeg *g;
+    int taken;
+    pthread_mutex_lock(&m->lock);
+    T = h0 + s->out + FFMAX(av_gettime_relative() - s->wall, 0) + c->tick_dur_us + m->span * 3 / 2;
+    if (s->stepping && t->n) {
+        g = &t->seg[t->n - 1];
+        mv_map_front(t, T, &taken);
+        if (taken == t->n) {
+            mv_tl_commit(c, k, s);
+            g->lag = s->real;
+        } else
+            t->n--;
+    }
+    F  = mv_map_front(t, T, &taken) + 1000;         /* (past the sample a reader waits at) */
+    d  = s->lag - lag;                              /* what the pictures skip */
+    ds = d + s->late;                               /* ... the sound: the step takes in how late they were (T-540) */
+    b  = s->stepping ? (at != AV_NOPTS_VALUE ? FFMIN(s->nat, at) : s->nat) : at != AV_NOPTS_VALUE ? at : s->shown_src + s->cad;
+    b += h0;
+    if (d > 0 || ds > 0 || !s->behind)
+        b = FFMAX(b, F + FFMAX3(d, ds, 0));
+    if (t->n)
+        b = FFMAX(b, t->seg[t->n - 1].at + 1000 + FFMAX3(d, ds, 0));
+    if (at == AV_NOPTS_VALUE && !s->stepping)
+        b = mv_test_step_at(k, b - h0, h0) + h0;
+    if (t->n == PTV_LAG_SEGS) {
+        t->gone++;
+        t->lag0 = t->seg[0].lag;
+        memmove(t->seg, t->seg + 1, --t->n * sizeof(*t->seg));
+    }
+    g = &t->seg[t->n++];
+    g->skip = ds > 0 ? b - ds : INT64_MAX;
+    g->at   = b;
+    g->lag  = s->real - ds;
+    pthread_mutex_unlock(&m->lock);
+    s->nat       = b - h0;
+    s->skip_from = s->nat - FFMAX(d, 0);
+    s->stepping  = s->gapstep = 1;
+}
+
+/* ... the lag of the pictures shown now; back = the content went back: the steps of the content before it are void */
+static void mv_map_lag(CompositorCtx *c, int k, const MvTlSlot *s, int back)
+{
+    PtvLagMap *m = &c->inputs[k].tl_map;
+    struct PtvLagTab *t = &m->t;
+    pthread_mutex_lock(&m->lock);
+    if (back) {
+        t->gone += t->n + 1;
+        t->back  = t->gone;
+        t->n     = 0;
+    }
+    *(t->n > s->stepping ? &t->seg[t->n - 1 - s->stepping].lag : &t->lag0) = s->real;
+    pthread_mutex_unlock(&m->lock);
+}
+
 static void mv_tl_step(CompositorCtx *c, int k, MvTlSlot *s, int64_t lag, int64_t h0, int64_t now_us, int64_t at)
 {
     int64_t ah = atomic_load_explicit(&c->inputs[k].tl_ahead_us, memory_order_relaxed);
-    if (at != AV_NOPTS_VALUE) {                     /* a boundary given: the picture waiting there (an overflow left
+    if (c->inputs[k].tl_map.on && h0 != AV_NOPTS_VALUE)   /* 2.4 T-643: the audio frame sync readers' map decides */
+        mv_map_step(c, k, s, lag, h0, at);
+    else if (at != AV_NOPTS_VALUE) {                /* a boundary given: the picture waiting there (an overflow left
                                                      * the pictures before it behind — nothing to wait for) */
         s->nat       = s->stepping ? FFMIN(s->nat, at) : at;
         s->stepping  = 1;
@@ -280,6 +363,13 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
             s->nmin   = 0;
             s->win_wc = 0;
         }
+        if (c->inputs[k].tl_map.on && s->last_src != AV_NOPTS_VALUE && fs < s->last_src - 1000000) {
+            /* 2.4 T-643: the content went back: the map collapses to the lag now. A step still pending has its boundary
+             * on the old timeline, never reached on this one: all that comes now is past it, the step is taken */
+            if (s->stepping)
+                mv_tl_commit(c, k, s);
+            mv_map_lag(c, k, s, 1);
+        }
         s->last_src = fs;
         /* the picture nearest the tick: due half a picture ahead of it — half a tick, or half the slot's own period
          * when it is faster than the house. A 59.94 slot in 29.97 put every second picture ON the half-tick line,
@@ -317,6 +407,11 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
                 s->ph_n = 0;                        /* a new phase (T-536) */
                 s->ovf_wc = now_us;
                 gap = 0;
+                if (c->inputs[k].tl_map.on) {       /* 2.4 T-643: the boundary may be past tgt: look at it again */
+                    *pending    = nx;
+                    s->pend_gap = 0;
+                    continue;
+                }
                 if (fs < tgt) {                     /* this one is inside the skip too */
                     av_frame_free(&nx);
                     continue;
@@ -388,7 +483,9 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
             av_log(NULL, AV_LOG_WARNING, "[PTV-MV] in%d re-locked: picture %+"PRId64" ms (late for 1 s)\n", k,
                    (relock - s->lag) / 1000);
             s->late_wc = 0;
+            s->behind  = 1;
             mv_tl_step(c, k, s, relock, h0, now_us, AV_NOPTS_VALUE);
+            s->behind  = 0;
             s->ph_n = 0;                            /* a new phase (T-536) */
         } else
             relock = AV_NOPTS_VALUE;
@@ -474,8 +571,10 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
                 }
             }
         }
-        if (src != AV_NOPTS_VALUE)
+        if (src != AV_NOPTS_VALUE) {
             s->shown_src = src;
+            atomic_store_explicit(&g_pic_lab[k], src, memory_order_relaxed);   /* 2.4 T-670 */
+        }
         if (s->reseed && !s->stepping) {
             s->reseed = 0;
             *mv_seed  = 0;
@@ -576,6 +675,8 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
         s->cad_wc  = now_us;
     }
     atomic_store_explicit(&c->inputs[k].tl_lag_us, s->real, memory_order_relaxed);
+    if (c->inputs[k].tl_map.on)
+        mv_map_lag(c, k, s, 0);
     return cand;
 }
 
@@ -727,7 +828,7 @@ void *compositor_thread(void *arg)
 
     for (;;) {
         int all_eof = 1, any_fresh = 0;
-        int64_t now_us;
+        int64_t now_us, afs_wall;
         PTV_HB_OUT(PTV_HB_OUT_LOOP);   /* 1.0.1-pre21 heartbeat: on mv the compositor IS the
                                         * house clock / stats owner — it stamps the OUT beat
                                         * (single-input: the master output thread stamps it) */
@@ -737,8 +838,13 @@ void *compositor_thread(void *arg)
             int64_t target = wall0 + mv_tick_us(c, tick);
             int64_t now = av_gettime_relative();
             if (now < target) av_usleep((unsigned)(target - now));
+            afs_wall = target;
         }
         now_us = av_gettime_relative();
+        for (k = 0; g_afs && k < n; k++) {           /* 2.4 T-643: when this tick was due (mv_map_step) */
+            tl_slot[k].out  = mv_tick_us(c, tick);
+            tl_slot[k].wall = afs_wall;
+        }
         /* 2.0.2 T-386: a slot not live at the start has an audio track from the first tick: its audio thread encodes
          * silence up to this tick's output time (the same axis a live slot's audio is anchored on), every 100 ms */
         atomic_store_explicit(&g_mv_house_us, mv_tick_us(c, tick), memory_order_relaxed);
@@ -1111,6 +1217,10 @@ void *compositor_thread(void *arg)
              * sync_check restarts). On failure the frame is untouched; free releases the ref. */
             { int fr = av_buffersrc_add_frame(c->fsrc[k], st); (void)fr; }
             av_frame_free(&st);
+        }
+        if (g_afs) {                                 /* 2.4 T-643: every slot picked for this tick — the audio readers' clock */
+            int64_t td = mv_tick_us(c, tick + 1) - mv_tick_us(c, tick);
+            afs_anchor_publish(afs_wall, mv_tick_us(c, tick), td, td);
         }
 
         for (r = 0; r < R; r++) {                    /* pull each rung's composited frame */

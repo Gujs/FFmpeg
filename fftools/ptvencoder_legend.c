@@ -295,7 +295,13 @@ void ptv_print_log_legend(void)
         "             Soak-CERTIFIED vs the external oracle 2026-07-16 (Δ12-21ms on real excursions,\n"
         "             both signs human-verified, NTSC 24h flat) — the corrector's gate condition.\n"
         "             PTV_RSYNC_SENSE=0 disables the sensor AND the pre15 realization tripwire\n"
-        "             (both modes). Components: [PTV-RSYNC] under PTV_DIAG.\n"
+        "             (both modes). Components: [PTV-RSYNC] under PTV_DIAG.\n");
+    if (getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1)       /* 2.4 T-656 (printed before g_afs is set) */
+        av_log(NULL, AV_LOG_INFO,
+            "             PTV_AFS=1: `--` also for sound with a step of its own labels not answered ([PTV-TL] 'to be\n"
+            "             checked' .. 'was a relabel' / 'was sound sent twice' / 'was taken back'; after 'is not\n"
+            "             answered' it stays until the source is opened again, the sound may be off)\n");
+    av_log(NULL, AV_LOG_INFO,
         "  corr       (1.0.1-pre14, only when nonzero/engaged) residual-sync\n"
         "             CORRECTOR cumulative resampler trim (ms; `*` = actively integrating). The\n"
         "             actuation half of the supervisor: when the sensor's R dwells outside ±40ms\n"
@@ -391,7 +397,8 @@ void ptv_print_log_legend(void)
         "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s (5 s at 25-60 ms) of\n"
         "                 agreeing readings: the A/V offset (ledger + vring, + = audio early) — in sync (within 25 ms)\n"
         "                 | STEPPED (25 ms .. 5 s stepped out of the audio labels once) | would step ... not\n"
-        "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1) | beyond the 5 s\n");
+        "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1, PTV_AFS=1)\n"
+        "                 | beyond the 5 s\n");
     av_log(NULL, AV_LOG_INFO,
         "                 cap | no steady reading | gave up N s after it (2.3.0-pre6 T-593: no decision 60 s after\n"
         "                 the event — said with the reason, not stepped; re-opened ONCE as 'clean again after a\n"
@@ -523,6 +530,19 @@ void ptv_print_log_legend(void)
         "  [PTV-ATRIM]    'input stepped back N ms — the overlap is dropped at the graph door (labels kept)': the\n"
         "                 sound's labels went back up to 5 s (after a change of D or a hold fill); what was already\n"
         "                 sent is not sent twice. Followed by 'N ms dropped in all'. Normal after an event\n"
+        "  [PTV-AFS]      2.4 audio frame sync (PTV_AFS=1, development): start line per track; 'cannot use the\n"
+        "                 audio frame sync' = that track (and in a mosaic every track of its slot) runs on the\n"
+        "                 classic path, reason in brackets (once at start); 'cannot start' = no memory or resampler\n"
+        "                 at start, the encoder exits; 'failed ... exiting\n"
+        "                 4' = no memory or a filter failed while running, the supervisor restarts the channel (at\n"
+        "                 the end of the run only 'this audio track ends'); 'sound came after its\n"
+        "                 place on air \xe2\x80\x94 dropped' = late sound (10 s count); 'the source sends this sound\n"
+        "                 late' = it keeps coming after its pictures: the track is read that much later (at most\n"
+        "                 3 s), the output waits for it, lip sync stays; 'the sound moved to its place in one\n"
+        "                 faded step' = the program delay or the slot's lag stepped, or the sound was off its place by\n"
+        "                 more than the labels' jitter (N so far; at most one line per 10 s); 'too much sound waited\n"
+        "                 for its place' (60 s or 8192 frames) = the oldest is dropped; 'a frame not in the graph's input format' =\n"
+        "                 dropped (first one only), a bug; 'end:' = totals at exit\n"
         "  [PTV-ADEC]     'decode error ... dropped, track continues' (first one, then a 10 s count) = damaged\n"
         "                 audio packets; 'impossible samples ... muted as damage' = a decoder output far over full\n"
         "                 scale replaced by silence. A few at a loss are normal, a steady stream is a bad source\n"
@@ -540,6 +560,7 @@ void ptv_print_log_legend(void)
         "                 RELABEL' (the sound did not repeat: the repair stands) | 'the audio REPEATS' (a real step\n"
         "                 back: left to the sync check / corrector) | 'no verdict' (tone, silence, a splice) |\n"
         "                 'erase UNDONE' (silent on both sides, no evidence). Decides what the lipsync sensor reads after it\n"
+        "                 'step, labels as sent: ...' (PTV_AFS=1): nothing was repaired yet; REPEATS answers the question\n"
         "  [PTV-WALLEV]   measurement only: more real audio than video (or the reverse) was deleted without wall-\n"
         "                 time evidence, by more than 0.5 s — pressure towards a lasting offset; watch the lipsync sensor\n");
     av_log(NULL, AV_LOG_INFO,
@@ -758,7 +779,7 @@ void ptv_print_log_legend(void)
         "                 last sync check verdict, rc10). PASSIVE — nothing consumes R\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CHAIN]    A/V trace demux→output (rawA-V / srcA-V / unwrap_inj / outA-V) to localize\n"
-        "                 where an A/V offset enters\n"
+        "                 where an A/V offset enters (not with PTV_AFS=1, nor [PTV-AFLOW])\n"
         "  [PTV-LIPSYNC]  (single input) per-track err = the ring-paired offset (picture vs sound, + = audio late);\n"
         "                 a mosaic slot's lip sync is its inK:lipsync on the mv stats line\n"
         "  [PTV-ASTEP]    audio label steps > 5 ms: 'in-pts step' before the graph, 'sink-pts step' after it\n"
@@ -819,7 +840,8 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
          * track being FILLED (afill=: no source audio, silence) has no audio content (live-transcoder Grid_2x2
          * slot 2 2026-10-18: the source dropped its audio PID, the filled track read a flat −237 ms) */
         if ((g_src_watch && atomic_load_explicit(&g_src_state, memory_order_relaxed)) ||
-            atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) > 0)
+            atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) > 0 ||
+            atomic_load_explicit(&g_rsx.chk_air[ki], memory_order_relaxed))      /* 2.4 T-656: an unanswered step */
             fresh = 0;
         if (force_idx || g_rsx.n_a > 1)
             nn += snprintf(buf + nn, size - nn, "%sa%d:", ki ? "," : "", ki);
@@ -859,7 +881,8 @@ void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in)
         mvw   = atomic_load_explicit(&g_rsx.mv_wall[in], memory_order_relaxed);
         maw   = atomic_load_explicit(&g_rsx.ma_wall[ki], memory_order_relaxed);
         fresh = mvw && maw && now_us - mvw < 3000000 && now_us - maw < 3000000 &&
-                atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) <= 0;   /* 2.0.2: a filled track (above) */
+                atomic_load_explicit(&g_afill_us[ki], memory_order_relaxed) <= 0 &&   /* 2.0.2: a filled track (above) */
+                !atomic_load_explicit(&g_rsx.chk_air[ki], memory_order_relaxed);          /* 2.4 T-656 */
         if (!first)
             nn += snprintf(buf + nn, size - nn, "|");
         first = 0;

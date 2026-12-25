@@ -270,6 +270,10 @@ typedef struct DlvGate {
 #define PTV_PKT_FLAG_SLOT_BIND (1 << 20)  /* 2.0.2 T-386: a deferred slot bound — pkt->opaque = PtvSlotBind (receiver frees) */
 #define PTV_PKT_FLAG_CC_ONLY (1 << 21)    /* 2.1 T-326: the EIA-608 data of a corrupt-discarded video packet (A53 side data);
                                            * dts = its dts step after the previous video packet, pts = its pts - dts */
+#define PTV_PKT_FLAG_STEP (1 << 22)       /* 2.4 T-656 (AFS): a step of this audio packet's labels is not answered */
+#define PTV_PKT_FLAG_ASK (1 << 23)        /* 2.4 T-663 (AFS): the first packet after a step back that goes out as sent: does the
+                                           * sound repeat? pkt->opaque = PTV_ASK(question, the step back in us) */
+#define PTV_ASK(id, us) ((void *)(intptr_t)((id) << 24 | (us)))     /* us < 16 s */
 #define PTV_CC_PEND       8               /* T-326: such captions waiting for their place in display order */
 #define PTV_CC_PEND_BYTES 96              /* ... cc_data of one picture: up to 31 triplets */
 typedef struct PtvSlotBind { AVCodecParameters *par; AVRational tb, avg; } PtvSlotBind;
@@ -359,6 +363,9 @@ typedef struct RsyncSense {
      * own (the timeline's rep_big: placed by design, no desync), and the input's [PTV-TL] event number. The slot's
      * demux thread writes both (ptv_tl_ingest) */
     _Atomic int64_t eo_us[PTV_MAX_AUDIO];
+    int             afs_on[PTV_MAX_AUDIO];  /* 2.4 T-656: the track runs the audio frame sync (set before any thread) */
+    _Atomic int     chk_air[PTV_MAX_AUDIO]; /* 2.4 T-656 (AFS): a step of the labels of the sound leaving the graph (the
+                                             * track's reader) is not answered: no lipsync= */
     _Atomic int64_t tl_ev[PTV_MAX_INPUT];
     /* 2.2.1 T-488: the averaged sensor's calibration — set at every post-event sync check verdict (single input) to the
      * difference between it and the verdict, so the corrector and lipsync= start each event where the verdict left the
@@ -436,8 +443,30 @@ typedef struct CorrState {          /* all owned by that track's audio thread (�
                                      * walk the same doomed staircase); logged once at the cap */
 } CorrState;
 
+/* 2.4 T-643 (PTV_AFS=1): the sync check's inputs when a frame was decoded; they travel with its sound */
+typedef struct AfsMon {
+    int64_t dmg;                    /* wall time of the last damage on the track */
+    int64_t led, own;               /* the demux ledgers: ev - ea + eo, eo */
+    int64_t rln;                    /* the erases judged relabels so far (rl_neutral_us) */
+    int64_t tlev, epoch;            /* the input's timeline events, windows opened */
+    int     nov;                    /* erases without a relabel verdict so far */
+    int     rlp;                    /* a relabel verdict is pending */
+    int     chk;                    /* T-656: a step of its labels is not answered */
+} AfsMon;
+
+/* ... and the reader's record of one output frame, silent ones too (the values of the last sound on air then): with a
+ * filter that holds sound, the check sees every one of them when the frame leaves the graph, not when it was placed */
+typedef struct AfsTag {
+    int64_t off;                    /* the writer's label edit (glue_off) */
+    int64_t door;                   /* the door it was placed with: D or L */
+    int     gen, afmt, reop;        /* the label-edit generation, the format-switch / decoder-reopen counts */
+    int     filled;                 /* the track is filled with silence */
+    int     vmv;                    /* the sound is following a picture phase move */
+    AfsMon  mon;
+} AfsTag;
+
 /* 2.2.1 T-480 step 4 — the post-event sync check (B2), OBSERVE ONLY: see synchk_update() in ptvencoder_audio.c.
- * One per transcoded track, owned by its audio thread. */
+ * One per transcoded track, owned by its audio thread (2.4 T-643, PTV_AFS=1: by its reader). */
 typedef struct SyncChk {
     int         init;               /* the feeds are snapshotted (the first frame = event "start") */
     int         watch;              /* an event is waiting for its decision */
@@ -449,6 +478,8 @@ typedef struct SyncChk {
     int         glue_snap, afmt_snap, reopen_snap, fill_snap, slate_snap;
     int64_t     hs_last, hs_wc;     /* single input: house_skew at the last frame, wall time of its last step */
     int64_t     dirty_wc;           /* the source is clean since here (the last event, damage, hold, fill ...) */
+    int64_t     dmg_snap;           /* 2.4 T-643: the newest damage stamp seen on air (AFS) */
+    int         nov_snap;           /* ... the erases without a verdict seen on air */
     int64_t     agree_wc, lo, hi;   /* the readings agree since here, within [lo, hi] */
     int         n;                  /* ... this many of them */
     int64_t     led, own, last;     /* the last reading: its ledger part, the exempt own-clock offset, the sum */
@@ -928,7 +959,7 @@ typedef struct VideoCtx {
     AVRational       out_tb;         /* time_base of frames at this rung's sink (or ist_tb) */
     int64_t         *h0;             /* shared A/V input anchor (us) */
     pthread_mutex_t *h0_lock;
-    int64_t         *house_skew;     /* master publishes house-vs-content skew (us) here */
+    _Atomic int64_t *house_skew;     /* master publishes house-vs-content skew (us) here */
     AVThreadMessageQueue *hold_aq[PTV_MAX_AUDIO];   /* 2.0.0-pre6: transcoded audio queues the master
                                                      * output thread fills while input 0 holds */
     int              n_hold_aq;
@@ -1053,6 +1084,30 @@ typedef struct CcCtx {
                                                * fixed at the start) */
 } CcCtx;
 
+/* 2.4 T-643 (PTV_AFS=1, mosaic): a slot's lag as a function of the CONTENT LABEL, for its audio frame sync readers — the
+ * only way they learn it. lag0, then one segment per lag step in label order: the content before min(skip, at) keeps the
+ * lag before it, [skip, at) is skipped as the picture skips it, from at on it is lag. The compositor is the only writer;
+ * a reader copies the map once per tick. A step the pictures have not reached (the last segment) may be rewritten, a new
+ * one appended, but never below what a reader may have on air by then (mv_map_step), so every reader cuts the same content
+ * without telling anyone what it took. The oldest segment goes when a new one needs its place; the content going back
+ * collapses the map to the lag now. A slot has one only when all its tracks run the audio frame sync (on) */
+#define PTV_LAG_SEGS 16
+typedef struct PtvLagSeg {
+    int64_t skip, at, lag;          /* skip from (INT64_MAX = none), boundary (labels, us), the lag from it on (us) */
+} PtvLagSeg;
+typedef struct PtvLagMap {
+    pthread_mutex_t lock;
+    int       on;                   /* the slot has a map (set before any thread starts) */
+    int64_t   span;                 /* the longest audio frame of its readers (us) */
+    struct PtvLagTab {
+        int64_t   lag0;
+        int64_t   gone;             /* the steps that went from it (a collapse counts one more: every run sees it) ... */
+        int64_t   back;             /* ... at the last collapse */
+        int       n;
+        PtvLagSeg seg[PTV_LAG_SEGS];
+    } t;
+} PtvLagMap;
+
 typedef struct AudioState {
     AVThreadMessageQueue *audio_q;
     AVThreadMessageQueue *mux_q[PTV_MAX_RUNG];   /* one per output muxer (fan-out) */
@@ -1125,8 +1180,8 @@ typedef struct AudioState {
     AVChannelLayout  out_chl;
     int64_t         *h0;
     pthread_mutex_t *h0_lock;
-    int64_t         *house_skew;    /* video's house-vs-content skew (us); -af audio rides it */
-    int64_t         *house_lag_true;/* PTV_DIAG: uncapped true video lag for the lip-sync err (NULL single-input → use house_skew) */
+    _Atomic int64_t *house_skew;    /* video's house-vs-content skew (us); -af audio rides it */
+    _Atomic int64_t *house_lag_true;/* PTV_DIAG: uncapped true video lag for the lip-sync err (NULL single-input → use house_skew) */
     int              pts_set;
     int64_t          next_pts;
     int64_t          in_frames, out_frames;
@@ -1273,8 +1328,10 @@ typedef struct AudioState {
     int64_t          rl_n;                            /* bins written so far */
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
+    int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded */
     int              rl_armed;                        /* a flagged packet was sent: the next frame starts the seam */
     int              rl_pend;                         /* 1 = demux erase pending, 2 = graph-door (AGLUE) erase pending */
+    int64_t          rl_ask_new, rl_ask;              /* 2.4 T-663: PTV_ASK of a packet sent / of the pending seam; 0 = none */
     int64_t          rl_pos, rl_S_us, rl_wc, rl_seq;  /* seam bin, erased step, wall time, demux sequence */
     int64_t          rl_ev_last, rl_ev_chg_wc;        /* this slot's video edit ledger: last value, wall µs of its last change */
     int              rl_ch;                           /* T-087: channel count of the last decoded frame */
@@ -1438,9 +1495,23 @@ typedef struct AudioState {
     _Atomic int64_t *tl_nlag, *tl_at, *tl_ahead;  /* the lag after a boundary, the boundary, the sound's head */
     _Atomic int64_t *tl_alim;                     /* ... the sound's content bound (mosaic): decoded frames past it park */
     _Atomic int64_t *tl_skip;                     /* ... content the picture skipped before the boundary (dropped) */
+    PtvLagMap       *tl_map;                      /* 2.4 T-643: its slot's lag map (AFS readers, mosaic) */
     AVFrame         *apark[PTV_APARK];            /* ... the parked frames (FIFO ring), oldest at apark_h */
     int              apark_h, apark_n;
     int64_t          apark_drop_us, apark_log_wc;   /* 2.1 T-411 pre6: sound dropped from the full line; last log */
+    /* 2.4 T-643 slice 1 (PTV_AFS=1): audio frame sync. The audio thread decodes into a ring; a reader thread places one
+     * frame per house tick and feeds the graph and encoders (ptvencoder_afs.c). 0 = the classic path */
+    int              afs;
+    struct AfsState *afs_st;
+    int64_t          afs_base_samp;               /* the reader's graph stamps = this + the output sample position */
+    _Atomic int      afs_gen;                     /* writer: label edits (relabel undo) so far, carried per ring item */
+    int              afs_seen_gen;                /* reader: the generation its sensor is seeded on */
+    AfsTag           afs_tag;                     /* reader: of the last frame out */
+    _Atomic int64_t  afs_rl_pend;                 /* writer -> reader: relabel verdicts the sensor follows (us) */
+    int64_t          afs_rln;                     /* writer: the relabel verdicts so far, and the erases without one */
+    int              afs_nov;                     /* ... (AfsMon) */
+    _Atomic int      afs_failed;                  /* reader -> writer: the reader failed, the track ends */
+    int              afs_afmt, afs_reop;          /* reader: the format-switch / decoder-reopen counts of the frame placed */
 } AudioState;
 
 /* ---- demux + mux ---- */
@@ -1555,7 +1626,7 @@ typedef struct DemuxArgs {
     int                   n_pass;
     int64_t              *h0;             /* house origin (us); copy ts rebased onto it */
     pthread_mutex_t      *h0_lock;
-    int64_t              *house_skew;     /* video's house-vs-content skew (us); copy rides it */
+    _Atomic int64_t      *house_skew;     /* video's house-vs-content skew (us); copy rides it */
     _Atomic int_least64_t *disturb_epoch; /* B3: bump this input's disturbance epoch when the discont absorber fires */
     RateEstimator        *est;            /* this input's rate sensor (0.9.18 R4; demux thread is the sole feeder) */
     int64_t              *wrap_off;       /* per input stream: cumulative 33-bit wrap offset (stream tb) */
@@ -1774,8 +1845,8 @@ typedef struct Input {
     AVThreadMessageQueue *video_q;           /* demux -> decode */
     int64_t               h0;                /* this input's A/V anchor (us); decode sets it */
     pthread_mutex_t       h0_lock;
-    int64_t               house_skew;        /* compositor publishes; this input's audio/copy ride it */
-    int64_t               house_lag_true;     /* PTV_DIAG: compositor publishes the UNCAPPED signed video lag
+    _Atomic int64_t        house_skew;        /* compositor publishes; this input's audio/copy ride it */
+    _Atomic int64_t        house_lag_true;     /* PTV_DIAG: compositor publishes the UNCAPPED signed video lag
                                                * (output−content) for the lip-sync probe; = house_skew unless the
                                                * 250ms cap / non-decreasing floor clips it (multiview only) */
     VOutRing              vring;             /* A/V probe: this input's (displayed content → out_v) ring */
@@ -1823,6 +1894,7 @@ typedef struct Input {
                                               * from the picture (us; INT64_MAX = none) — the sound drops it too */
     _Atomic int64_t       tl_alim_us;        /* ... the newest content the sound MAY place (us; INT64_MAX = no bound):
                                               * the shown picture + the primed margin + 1 s while the cell advances */
+    PtvLagMap             tl_map;            /* 2.4 T-643: the slot's lag map for the AFS readers */
     int                   deferred;          /* 2.0.2 T-386: not live at the mosaic start — placeholder cell, silent
                                               * audio track, binds when its source arrives */
     int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (the first live sibling's) */
@@ -2002,6 +2074,8 @@ extern int     g_discardcorrupt;
 extern _Atomic int64_t g_muxed;
 extern int     g_stats;
 extern _Atomic int64_t g_ch_vsrc, g_ch_asrc, g_ch_vout_src, g_ch_aout_src;
+/* 2.4 T-670: the source label (us) of the input's last picture shown, INT64_MIN = none yet (written by the thread that shows it) */
+extern _Atomic int64_t g_pic_lab[PTV_MAX_INPUT];
 extern _Atomic int64_t g_ch_vsrc_raw, g_ch_asrc_raw;
 extern int     g_genlock;
 extern int     g_genlock_ok;
@@ -2225,6 +2299,8 @@ extern _Atomic int64_t g_acorrupt;                        /* total corrupt-disca
 extern _Atomic int64_t g_rl_step_us[PTV_MAX_AUDIO];      /* 2.0.1 T-087: per global track, the edit the demux posted with its
                                                            * last audio-first backward erase (+ = labels moved later) */
 extern _Atomic int64_t g_rl_wc[PTV_MAX_AUDIO], g_rl_seq[PTV_MAX_AUDIO], g_rl_undone[PTV_MAX_AUDIO];
+extern _Atomic int64_t g_rl_twice[PTV_MAX_AUDIO], g_rl_judged[PTV_MAX_AUDIO];   /* 2.4 T-663: per global track, the last question
+                                                           * (PTV_ASK) whose sound repeats / that was judged, whatever the verdict */
 extern _Atomic int64_t g_rl_force_us[PTV_MAX_AUDIO];     /* 2.2.1 rc8: per-stream erases of a joint relabel — sensor-neutral by construction */
 extern _Atomic int64_t g_adamage_wc[PTV_MAX_AUDIO];      /* 2.0.0-pre9.3 (T-080 A2): per global track, wall us of the
                                                            * last corrupt-discarded packet (demux → audio thread) */
@@ -2313,6 +2389,23 @@ void *output_thread(void *arg);
 void *cc_thread(void *arg);   /* -cc_extract emitter: lives here for content_index() */
 /* ptvencoder_audio.c */
 void *audio_thread(void *arg);
+/* 2.4 T-643 slice 1: audio frame sync (ptvencoder_afs.c) */
+extern int g_afs;                                   /* PTV_AFS=1 */
+int     afs_init(AudioState *a);                    /* all of the reader's allocations; < 0 = it cannot start */
+void    afs_free(AudioState *a);
+int     afs_put(AudioState *a, const AVFrame *f);   /* writer: one decoded frame in the graph's input format */
+void    afs_eof(AudioState *a);                     /* writer: no more frames */
+void afs_put_failed(AudioState *a, int err);
+void   *afs_reader_thread(void *arg);
+/* reader: what was put at out_samp — its label and the frame's record; 0 = a record without a reading (silence, a
+ * junction: the label is not set), -1 = no record of it (neither is set) */
+int     afs_content_at(AudioState *a, int64_t out_samp, int64_t *content_us, AfsTag *tag);
+void    afs_anchor_publish(int64_t wall, int64_t house_us, int64_t per_tick, int64_t tick_dur);
+void    afs_anchor_end(void);                       /* the house clock stopped for good (its threads joined) */
+int64_t afs_door_us(AudioState *a, int64_t lab_us); /* where a label goes: D (single input) */
+int64_t afs_vph_us(AudioState *a, const AVFrame *f);   /* + the shown picture's phase (single input) */
+int     audio_drain_fg_afs(AudioState *a);          /* the reader's graph drain (the classic drain, AFS branches) */
+int     audio_encode_push_afs(AudioState *a, AVFrame *frame);
 void ptv_adec_opts(AVCodecContext *dec);   /* 1.0.1-pre19 #38: opt-in tolerant AAC decode (by name, missing-option tolerant) */
 int  ptv_find_stream_info(AVFormatContext *ic);   /* 1.0.1-pre19.1: find_stream_info with the #38 tolerance on the AUDIO probe decoders */
 void ptv_graph_in_params(AudioState *a);
@@ -2331,6 +2424,7 @@ int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs)
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);
+int  ptv_tl_in_question(const DemuxArgs *d, int si);
 int  ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt);
 void ptv_rsync_post_edit(DemuxArgs *d, int s, int64_t delta_us);
 void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t open_wc, int64_t open_pos,

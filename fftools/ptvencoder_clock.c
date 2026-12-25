@@ -1368,6 +1368,7 @@ void *output_thread(void *arg)
     AVFrame *f;
     int have = 0, ret = 0;
     int64_t tick = 0, wall0 = 0, last_vpts = -1, gl_phase = 0;   /* gl_phase: v0.9.0 genlock-scaled cumulative wall span */
+    int64_t afs_wall = 0, afs_pt = 0;                             /* 2.4 T-643: this tick's wall target and span */
     int64_t last_content_vpts = PTV_NO_CI;  /* v0.9.15.3: content index of the last REAL frame emitted. Decimation must
                                       * compare against PLAYED CONTENT, not last_vpts: each dup bumps last_vpts one
                                       * tick past content (monotonic guard), so after a delivery stall last_vpts sits
@@ -1827,6 +1828,9 @@ void *output_thread(void *arg)
             av_usleep(2000); continue;
         }
 
+        if (v->is_master && !v->passthrough && fresh && held->opaque != &ptv_hold_tag && held_src_pts != AV_NOPTS_VALUE)
+            atomic_store_explicit(&g_pic_lab[0], av_rescale_q(held_src_pts, v->out_tb, AV_TIME_BASE_Q), memory_order_relaxed);   /* 2.4 T-670 */
+
         if (fresh && g_pulldown) {                  /* film-mode detector: progressive frames with rff==1 only
                                                      * (==1 excludes doubling/tripling 2/4 — the bogus pic_struct=7
                                                      * class; interlaced-flagged rff never arms) */
@@ -2193,6 +2197,8 @@ void *output_thread(void *arg)
             int64_t now = av_gettime_relative();
             if (now < target) av_usleep((unsigned)(target - now));
             gl_phase += per_tick;
+            afs_wall = target;
+            afs_pt   = per_tick;
         }
         /* Stamp output PTS from the frame's SOURCE time on the shared house
          * anchor (h0) — the SAME mapping audio uses — so dropped/duped frames
@@ -2312,6 +2318,9 @@ void *output_thread(void *arg)
                                       ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                                       : vpts * v->tick_dur_us, memory_order_relaxed);
                 atomic_store_explicit(&g_house_tick_us, v->tick_dur_us, memory_order_relaxed);
+                if (g_afs && !v->passthrough && afs_wall)   /* 2.4 T-643: the audio readers' clock */
+                    afs_anchor_publish(afs_wall, atomic_load_explicit(&g_house_out_us, memory_order_relaxed),
+                                       afs_pt, v->tick_dur_us);
                 /* 2.2.1 T-472: the base cushion in house time */
                 atomic_store_explicit(&g_rj_prime_us, (int64_t)sp_cap(v, base_sp) * v->tick_dur_us, memory_order_relaxed);
             }

@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.3.0-pre15"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.0-pre1"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -615,6 +615,7 @@ static _Atomic int64_t g_muxed_bytes;
  * separates source-inherent A/V drift (raw grows) from demux_unwrap per-stream rebase
  * divergence (unwrap_inj grows) from ptvencoder restamp (introduced). Coarse 10s, relaxed atomics. */
 _Atomic int64_t g_ch_vsrc, g_ch_asrc, g_ch_vout_src, g_ch_aout_src;
+_Atomic int64_t g_pic_lab[PTV_MAX_INPUT] = { [0 ... PTV_MAX_INPUT - 1] = INT64_MIN };   /* 2.4 T-670 (see ptvencoder.h) */
 int64_t g_t_start_us, g_t_setup_us;           /* 2.0.0 [PTV-START] start-up timing (see ptvencoder.h) */
 _Atomic int64_t g_t_live_us, g_t_dec_us;
 _Atomic int64_t g_ch_vsrc_raw, g_ch_asrc_raw;   /* [PTV-CHAIN] PRE-unwrap raw source ts (us) */
@@ -867,6 +868,7 @@ int64_t g_born_silent_us = 3000000;            /* 2.2.1 T-470: a planned track n
 _Atomic int64_t g_acorrupt;
 _Atomic int64_t g_adamage_wc[PTV_MAX_AUDIO];   /* 2.0.0-pre9.3 (T-080 A2) */
 _Atomic int64_t g_rl_step_us[PTV_MAX_AUDIO], g_rl_wc[PTV_MAX_AUDIO], g_rl_seq[PTV_MAX_AUDIO], g_rl_undone[PTV_MAX_AUDIO];   /* 2.0.1 T-087 */
+_Atomic int64_t g_rl_twice[PTV_MAX_AUDIO], g_rl_judged[PTV_MAX_AUDIO];   /* 2.4 T-663 */
 _Atomic int64_t g_rl_force_us[PTV_MAX_AUDIO];   /* 2.2.1 rc8: per global track, erases known to be relabels (the audio thread folds them into rl_neutral_us) */
 _Atomic int64_t g_mv_vdmg_wc[PTV_MAX_INPUT];   /* T-350 */
 _Atomic int64_t g_adec_frame_wc[PTV_MAX_AUDIO];
@@ -5761,9 +5763,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     Sel              sel[PTV_MAX_RUNG];
     CompositorCtx    comp;
     HouseRateState   house_rate;               /* 0.9.18 R4: one per house clock, shared by the rung set (via VideoCtx.hr) */
-    pthread_t        th_compositor, th_audio[PTV_MAX_AUDIO];
+    pthread_t        th_compositor, th_audio[PTV_MAX_AUDIO], th_afs[PTV_MAX_AUDIO];
     int              started_compositor = 0;
     int              started_audio[PTV_MAX_AUDIO] = {0};
+    int              started_afs[PTV_MAX_AUDIO] = {0};   /* 2.4 T-643: the audio frame sync readers */
     int eowner[PTV_MAX_RUNG];                  /* audio encoder sharing: owning rung per rung */
     int ret = 0, live, net_input, have_audio = 0, hw_cuda = 0;
     int aborted = 0, r, si, k, kk, n_copy_inputs = 0;
@@ -6814,6 +6817,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     net_input = is_net_url(inputs[0].url);
     live = mode < 0 ? net_input : mode;
+    g_afs = live && getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1;   /* 2.4 T-643 slice 1 (off by default) */
     g_src_watch = live && n_input == 1 && !multiview && !getenv("PTV_NO_HOLD");   /* 2.0.0-pre3 */
     g_src_hold_act = g_src_watch && !getenv("PTV_HOLD_OBSERVE");                 /* 2.0.0-pre4 */
     g_hold_render  = !getenv("PTV_NO_HOLD_RENDER");                             /* 2.0.0-pre9 */
@@ -7037,6 +7041,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         as[k].tl_ahead   = n_input > 1 ? &inputs[asrc_in[k]].tl_ahead_us : NULL;
         as[k].tl_alim    = n_input > 1 ? &inputs[asrc_in[k]].tl_alim_us : NULL;
         as[k].tl_skip    = n_input > 1 ? &inputs[asrc_in[k]].tl_skip_us : NULL;
+        as[k].tl_map     = n_input > 1 ? &inputs[asrc_in[k]].tl_map : NULL;   /* 2.4 T-643 */
         if (n_input > 1)
             atomic_store_explicit(&inputs[asrc_in[k]].tl_at_us, INT64_MAX, memory_order_relaxed);
         as[k].house_lag_true = (n_input > 1) ? &inputs[asrc_in[k]].house_lag_true : NULL;  /* multiview: true lag; single: NULL→house_skew */
@@ -7127,6 +7132,29 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         av_log(NULL, AV_LOG_INFO, "  rung%d: %dx%d -> %s [%s]\n",
                r, rung[r].fw, rung[r].fh, outs->groups[r].arg, rung[r].ofmt->oformat->name);
 
+    /* 2.4 T-643: which tracks run the audio frame sync. A mosaic slot's tracks share its lag and its steps: all of them or
+     * none */
+    for (k = 0; k < n_audio; k++)
+        as[k].afs = g_afs && as[k].use_fg && as[k].afg && as[k].afsrc && as[k].fg_in_rate == as[k].out_rate;
+    for (k = 0; g_afs && k < n_audio; k++) {
+        int j;
+        for (j = 0; j < n_audio && (as[j].afs || (multiview ? asrc_in[j] != asrc_in[k] : j != k)); j++)
+            ;                                       /* the first track that keeps this one from it */
+        if (j == k)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) cannot use the audio frame sync (%s) — %s on the classic "
+                   "path\n", k, asrc_in[k], as[k].use_fg ? "its filter graph is not at the output rate" :
+                   "it has no audio filter graph", multiview ? "all tracks of this slot stay" : "this track stays");
+        if (j == n_audio && multiview && !inputs[asrc_in[k]].tl_map.on) {
+            if ((ret = AVERROR(pthread_mutex_init(&inputs[asrc_in[k]].tl_map.lock, NULL))) < 0) goto end;
+            inputs[asrc_in[k]].tl_map.on = 1;
+        }
+    }
+    for (k = 0; k < n_audio; k++) {
+        as[k].afs &= !multiview || inputs[asrc_in[k]].tl_map.on;
+        g_rsx.afs_on[k] = as[k].afs;
+        if (as[k].afs && (ret = afs_init(&as[k])) < 0) goto end;
+    }
+
     /* spawn: N mux + N output + N watchdog + (per input) decode + demux + 1 audio
      * per track + (multiview) 1 compositor. */
     for (r = 0; r < n_rung; r++) {
@@ -7172,8 +7200,18 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         inputs[k].started_decode = 1;
     }
     for (k = 0; k < n_audio; k++) {
+        if (as[k].afs) {
+            int pe = pthread_create(&th_afs[k], NULL, afs_reader_thread, &as[k]);
+            if (pe) { ret = AVERROR(pe); aborted = 1; goto shutdown; }
+            started_afs[k] = 1;
+        }
         if (!pthread_create(&th_audio[k], NULL, audio_thread, &as[k])) started_audio[k] = 1;
-        else {                                      /* this track produces nothing: send its mux EOF */
+        else if (started_afs[k]) {                  /* the reader sends this track's mux EOF */
+            av_log(NULL, AV_LOG_WARNING, "audio thread %d create failed\n", k);
+            av_thread_message_queue_set_err_send(as[k].audio_q, AVERROR_EOF);   /* no consumer: unblock demux */
+            afs_eof(&as[k]);
+        } else {
+            av_thread_message_queue_set_err_send(as[k].audio_q, AVERROR_EOF);                                      /* this track produces nothing: send its mux EOF */
             av_log(NULL, AV_LOG_WARNING, "audio thread %d create failed\n", k);
             for (r = 0; r < n_rung; r++) { AVPacket *eof = NULL; av_thread_message_queue_send(rung[r].mux_q, &eof, 0); }
         }
@@ -7221,7 +7259,10 @@ shutdown:
         if (started_cc[k]) pthread_join(th_cc[k], NULL);
     if (started_compositor) pthread_join(th_compositor, NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_output) pthread_join(rung[r].th_output, NULL);
+    if (g_afs)
+        afs_anchor_end();                        /* 2.4 T-643: the audio readers drain to the last house position */
     for (k = 0; k < n_audio; k++) if (started_audio[k]) pthread_join(th_audio[k], NULL);
+    for (k = 0; k < n_audio; k++) if (started_afs[k]) pthread_join(th_afs[k], NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_wd) pthread_join(rung[r].th_wd, NULL);
     for (r = 0; r < n_rung; r++) if (rung[r].started_mux) {
         if (!ret && rung[r].ma.err < 0) ret = rung[r].ma.err;
@@ -7278,6 +7319,7 @@ end:
         if (as[k].fifo) av_audio_fifo_free(as[k].fifo);
         if (as[k].af_fifo) av_audio_fifo_free(as[k].af_fifo);   /* 2.1 T-420 */
         avfilter_graph_free(&as[k].afg);
+        afs_free(&as[k]);
         for (r = 0; r < n_rung; r++)             /* shared encoders are aliased: free once */
             if (as[k].enc_owner[r] == r) avcodec_free_context(&as[k].enc[r]);
         avcodec_free_context(&as[k].dec);
@@ -7304,6 +7346,8 @@ end:
         pthread_mutex_destroy(&inputs[k].h0_lock);
         pthread_mutex_destroy(&inputs[k].hold.lock);
         pthread_mutex_destroy(&inputs[k].vring.lock);
+        if (inputs[k].tl_map.on)
+            pthread_mutex_destroy(&inputs[k].tl_map.lock);
     }
     av_buffer_unref(&hw_device);
     cuda_dev_join();                                     /* 2.2 T-435: made but not taken (no CUDA filter, early exit) */

@@ -5,6 +5,41 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.0-pre1 — 2.3.0 + the audio frame sync (T-643, `PTV_AFS=1`, off by default)
+
+**T-643: one rule for the sound: every frame is played at its place, whatever the input did.** The classic path keeps
+the sound continuous with fills, trims and a corrector, each with its own cases. With `PTV_AFS=1` the audio thread only
+decodes into a ring; a reader per track runs on the house clock and builds one audio frame per tick from what belongs
+there: `label + program delay` on a single input, `label + the slot's lag` on a mosaic.
+- missing sound is silence for exactly as long as it is missing; the track never stops
+- a phase loop (at most 1 %, 30 s) keeps a run on its place, a larger error is one faded step; the fills at the door and
+  the corrector are off, the post-event sync check only observes
+- a track without an audio filter graph at the output rate stays on the classic path (in a mosaic with its whole slot),
+  said once at start: `[PTV-AFS] ... cannot use the audio frame sync`
+- a failure of a track (no memory, a filter) while running ends the process with code 4, so that the supervisor restarts it (T-657)
+
+**Steps of the audio labels alone (T-656, T-658, T-659, T-662, T-663, T-667).** A step back of only the sound's labels is
+either a relabel or sound sent twice, and the labels do not tell which. It is first played as sent; it is repaired once,
+and only on lasting evidence against the pictures. Without that evidence the labels stay as they are and `lipsync=`
+shows `--`. A return of the labels takes the repair back.
+
+**T-670: sound that a source sends late against its pictures is not lost.** When it keeps coming after its place was
+read, the reader reads that much later (at most 3 s; sound later than that is dropped). Only sound whose own picture was
+already shown when it came counts: sound late together with its picture (a stall, a source slower than real time) is the
+program delay's. In a mosaic the slot's delay does not move for pictures a little late, so there sound up to 150 ms late
+counts either way. Labels and lip sync do not change; the output waits for it, so the output delay of such a source grows. It stays so until the
+channel is restarted: giving it back on air would be another disturbance.
+
+**T-511: label jitter below 3/4 of a frame (at most 20 ms) no longer cuts the sound** (WildTV, a join every few
+seconds); the phase loop centres it.
+
+**With and without the switch:** `house_skew` and `house_lag_true` are atomic (T-652); in a program with several audio
+tracks each one marks itself past an erased span, the first no longer ends it for the others (T-661); an audio thread that
+cannot be created no longer blocks the demuxer.
+
+**Known limits (`PTV_AFS=1`):** each time a source's lateness is learned a short piece of sound is lost, mostly well
+under 1 s; a bursty input can leave +-25 ms for single flashes (T-651).
+
 ## 2.3.0-pre15 — 2.3.0-pre14 + sound that comes late next to its pictures is played, not silenced (T-672, T-673)
 
 **T-672: silent with live pictures on a slow source.** The silence fill of a hold ran 200 ms behind the picture on air. On
