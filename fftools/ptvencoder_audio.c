@@ -2284,6 +2284,50 @@ static int vonly_outage(int64_t now)
     return vr && ar && now - vr >= 500000 && now - ar < 1000000;
 }
 
+/* 2.3 T-672: how far behind the picture on air this track's real sound comes, per 1 s of sound (what the door drops counts
+ * too, a pause does not): the hold fill stays behind it. A source slower than real time whose sound is muxed 1.2 s behind
+ * its pictures: the fill, 200 ms behind the picture, ran past sound still to come; every frame then landed 1.0-1.4 s behind
+ * the fill and was dropped, and the fill never ended (glo-8 ForwardOps_TV 2026-12-23: 20 min silent). It grows only to what
+ * two seconds in a row confirm (not for one stale frame) and goes down with the first; sound that comes nearer by 80 ms and
+ * more per second is a backlog after a stall: it reaches the fill by itself. At most PTV_ALAG_MAX_US: the pictures wait for
+ * it in the early-video hold, which gives up after 6 s without sound (or 1.5 x the lateness it measured) */
+#define PTV_ALAG_MAX_US 4000000
+static void alag_track(AudioState *a, const AVFrame *frame)
+{
+    int64_t pos = atomic_load_explicit(&g_house_out_us, memory_order_relaxed), h0, lag;
+    if (pos <= 0 || frame->sample_rate <= 0)
+        return;
+    pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
+    if (h0 == AV_NOPTS_VALUE)
+        return;
+    lag = pos + h0 + a->corr.corr_us + a->sstep_us - av_rescale_q(frame->pts, a->ist_tb, AV_TIME_BASE_Q);
+    a->alag_lo   = a->alag_dur ? FFMIN(a->alag_lo, lag) : lag;
+    a->alag_hi   = a->alag_dur ? FFMAX(a->alag_hi, lag) : lag;
+    a->alag_dur += av_rescale(frame->nb_samples, 1000000, frame->sample_rate);
+    if (a->alag_dur < 1000000)
+        return;
+    if (a->alag_hi < a->alag_us)
+        a->alag_us = FFMAX(a->alag_hi, 0);
+    else if (a->alag_n && a->alag_lo >= a->alag_plo - 80000)
+        a->alag_us = av_clip64(FFMIN(a->alag_hi, a->alag_phi), a->alag_us, PTV_ALAG_MAX_US);
+    a->alag_plo = a->alag_lo;
+    a->alag_phi = a->alag_hi;
+    a->alag_n   = 1;
+    a->alag_dur = 0;
+}
+
+/* 2.3 T-673: how far this track's silence may go now, at the graph's door: 200 ms behind the picture on air, or as far as
+ * its real sound comes (T-672): never past the sound still to come. INT64_MAX: no picture on air yet */
+static int64_t fill_front(AudioState *a)
+{
+    int64_t pos = atomic_load_explicit(&g_house_out_us, memory_order_relaxed), h0;
+    pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
+    if (h0 == AV_NOPTS_VALUE || pos <= 0)
+        return INT64_MAX;
+    return pos + h0 + a->corr.corr_us + a->sstep_us       /* T-488: + the sync-check steps */
+           - FFMAX(200000, a->alag_us);
+}
+
 /* convert one source frame to the graph's input and feed it. Its label = the source label minus what the converter
  * still holds (the output starts that much earlier in source time). */
 static int cv_feed(AudioState *a, const AVFrame *in)
@@ -3041,6 +3085,8 @@ graph_in:
          * corr (on air) and the audio walked ~0.5 s an hour away from the source (TruBLU sandbox rc6-rc9: -4 s in 8 h) */
         if (a->sstep_us && frame->pts != AV_NOPTS_VALUE && !a->hold_feeding)
             frame->pts += av_rescale_q(a->sstep_us, AV_TIME_BASE_Q, a->ist_tb);
+        if (pm_on(a) && !a->hold_feeding && !a->nbs_feeding && !a->hring_dset && frame->pts != AV_NOPTS_VALUE)
+            alag_track(a, frame);
         /* 2.0.0 T-093 part 2: the door span of a multiview fill phase — its silence plus the pad up to the first real
          * frame. The PLL's pairing skips frames of that span when they leave the graph (loudnorm holds ~3 s, so they
          * leave after the slot is back): paired against the returning picture's ring they read +19 s, the noise floor
@@ -3100,7 +3146,15 @@ graph_in:
                     if (a->gs_ok) {             /* T-478: not played — not the track's last arrival */
                         a->glue_raw_last_us = a->gs_raw; a->glue_raw_dur_us = a->gs_dur; a->glue_wall_last_us = a->gs_wall;
                     }
-                    nbs_fill_quantum(a);
+                    /* T-673: the track already played (or sent ahead) beyond the picture on air: no silence is due
+                     * yet. Going on at the speed of the returning sound, the fill was never reached (labels 6 s ahead
+                     * for a while, then back: silent for good) */
+                    if (!pm_on(a) || a->acomp_exp_us < fill_front(a))
+                        nbs_fill_quantum(a);
+                    else {
+                        a->nbs_last_house_us = atomic_load_explicit(&g_house_out_us, memory_order_relaxed);
+                        a->nbs_last_wall_us  = av_gettime_relative();
+                    }
                     return 0;
                 }
                 if (a->nbs_cu_n)
@@ -4145,8 +4199,8 @@ static void nbs_fill_quantum(AudioState *a)
 
 /* 2.0.0-pre6 (T-056 §5.1/§5.2): silence while input 0 holds. This track's door position is
  * label + glue_off + corr + D(label) (2.3 v2: the program map); the fill follows where the video is on air (house
- * output + h0, the door's own domain) 200 ms behind. Frames are stamped AT the door (hold_feeding: AGLUE and the door
- * additions are skipped) and raw labels stay untouched; the returning sound is placed at its label + D and what the
+ * output + h0, the door's own domain) 200 ms behind, or as far as the track's sound comes (T-672). Frames are stamped AT
+ * the door (hold_feeding: AGLUE and the door additions are skipped) and raw labels stay untouched; the returning sound is placed at its label + D and what the
  * fill already played is trimmed at the door. Only while the track itself is silent (no real frame for
  * max(150 ms, 3 x its arrival cadence)):
  * a PSI-only hold keeps its real audio, and real frames arriving before the hold ends stop the fill.
@@ -4155,7 +4209,6 @@ static void nbs_fill_quantum(AudioState *a)
 static void hold_fill_quantum(AudioState *a)
 {
     int64_t dur_us, door, target, now = av_gettime_relative();
-    int64_t h0, pos;
     int n, i, ret = 0;
 
     /* 2.3 v2: the fill follows WHERE THE VIDEO IS ON AIR (house output + h0, the door's own domain) 200 ms behind, and
@@ -4163,12 +4216,12 @@ static void hold_fill_quantum(AudioState *a)
     if (!pm_on(a) || !a->pts_set || !a->use_fg || a->fg_in_rate <= 0 || a->acomp_exp_us == AV_NOPTS_VALUE ||
         !(a->glue_raw_last_us == AV_NOPTS_VALUE || now - a->glue_wall_last_us >= FFMAX(150000, 3 * a->glue_cad_us)))
         return;
-    pos = atomic_load_explicit(&g_house_out_us, memory_order_relaxed);
-    pthread_mutex_lock(a->h0_lock); h0 = *a->h0; pthread_mutex_unlock(a->h0_lock);
-    if (h0 == AV_NOPTS_VALUE || pos <= 0)
-        return;
+    if (!a->hold_fill_us && a->alag_dur >= 200000 && a->alag_hi < a->alag_us)   /* T-672: it came nearer just before it stopped */
+        a->alag_us = FFMAX(a->alag_hi, 0);
     dur_us = av_rescale(1024, 1000000, a->fg_in_rate);
-    target = pos + h0 + a->corr.corr_us + a->sstep_us - 200000;   /* T-488: + the sync-check steps */
+    target = fill_front(a);
+    if (target == INT64_MAX)
+        return;
     door   = a->acomp_exp_us;
     if (target - door > 2000000)
         target = door + 2000000;

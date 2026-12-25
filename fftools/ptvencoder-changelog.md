@@ -5,6 +5,39 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0-pre15 — 2.3.0-pre14 + sound that comes late next to its pictures is played, not silenced (T-672, T-673)
+
+**T-672: silent with live pictures on a slow source.** The silence fill of a hold ran 200 ms behind the picture on air. On
+a source below real time whose sound is sent ~1.2 s behind its pictures, that is past sound still to come: every real frame
+then landed behind the fill and was dropped, and the fill never ended (glo-8 ForwardOps_TV 2026-12-23: 20 minutes silent).
+- the track measures how late its sound comes next to the pictures, and the fill stays that far behind (at most 4 s,
+  inside the 6 s an early picture may be held)
+- the silence a returning sound is padded with goes no further than the same limit
+Keys vt-t672 short / long / stall / flap. pre14: short + stall silent to the end; 2.2.7: the sound up to 480 ms late there.
+
+**T-673: silent for good on a source whose sound pauses and then comes in one piece.** After 9-15 s without sound the
+backlog arrives at once, a part of it missing. The step in its labels over the missing part was read as a clock change:
+MUTED, then the offset adopted, again at every hole (glo-8 Fe_TV: half the sound was on time, the output silent).
+- a delay only makes sound look further behind. The timeline keeps where a stream's sound lies when it is on time; a
+  forward step that ends no further ahead than that is late sound with a part lost: labels as sent, never MUTED
+  (`[PTV-TL] ... late sound`, `... not ahead of the pictures (late sound, a part of it lost), labels as sent`)
+- an offset adopted from late sound is dropped once the sound is on time by its own labels for 2 s (`audio on time by its
+  own labels, labels as sent`)
+Keys vt-t673 fetv (the real source; pre14 142 s of 190 silent, pre15 its own longest gap, 14 s), steps / back / dip (label
+steps on top), vt-t672 clock (a real clock change of late sound is still repaired).
+Known: a real change of the sound's clock within 30 s of a pause, on a source whose sound is always seconds behind its
+pictures, cannot be told from lost sound and goes out as sent. Sound more than 4 s late is not waited for during a fill.
+The `lipsync=` reading of the status line is wrong on a source below real time (T-674); the output is in sync.
+
+**T-678: closed captions lost rows, or all of their text, when built on FFmpeg newer than 2026-12-16** (2.3.0-pre10 to
+pre14 as built from upstream master; 2.2.7 as built on 2026-12-09 is not affected). FFmpeg reworked its EIA-608 decoder:
+- every row of a caption is now an event of its own, and the page showed only the last one: a caption of two rows lost
+  its first. The rows are put together again before anything reads them.
+- a picture without caption data now counts as lost data: 45 of them blank the captions, and only 15 good ones in a row
+  bring them back. At 59.94 fps every other picture has none, so the captions never came back. Only pairs that carry data
+  are given to the decoder.
+Key vt-t678 (kit t678key.sh): 367 finished rows of four sources, all as before the rework.
+
 ## 2.3.0-pre14 — 2.3.0-pre13 + sound never enters further ahead of the house than a picture may (T-664)
 
 **T-664: no sound for up to 46 minutes after a source returned on a clock far ahead.** When the returning sound came
