@@ -1696,14 +1696,16 @@ static char *cc_next_screen(const AVSubtitle *sub, unsigned *ri)
                 q += cc_style_read(&st, q);
                 continue;
             }
-            if (!strncmp(q, "\xe2\x81\xa0", 3)) {       /* the joiner cc_dec puts behind a backslash */
-                q += 3;
-                continue;
-            }
             cc_style_write(&bp, &was, &st);
             if ((b = cc_blank(q))) {
                 av_bprintf(&bp, seen ? " " : "\\h");
                 q += b;
+            } else if (*q == '\\' && (q[1] == '{' || q[1] == '}' || !strncmp(q + 1, "\xe2\x81\xa0", 3))) {
+                /* a brace or a backslash of the text itself: what the teletext encoder shows for it (no G0 has them),
+                 * so that it cannot be read as markup on the way */
+                av_bprint_chars(&bp, q[1] == '{' ? '(' : q[1] == '}' ? ')' : '/', 1);
+                q += q[1] == '{' || q[1] == '}' ? 2 : 4;
+                seen = 1;
             } else {
                 av_bprint_chars(&bp, *q++, 1);
                 seen = 1;
@@ -1712,8 +1714,11 @@ static char *cc_next_screen(const AVSubtitle *sub, unsigned *ri)
         if (k < last)
             av_bprintf(&bp, "\\N");
     }
-    if (av_bprint_finalize(&bp, &out) < 0)
+    if (!av_bprint_is_complete(&bp)) {
+        av_bprint_finalize(&bp, NULL);
         return NULL;
+    }
+    av_bprint_finalize(&bp, &out);
     return out;
 }
 
@@ -2883,18 +2888,18 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
         AVPacket *cc_pkt = av_packet_alloc();
         int k;
         /* 2.0.0 T-023(b): follow the caption mode exactly as cc_dec reads it (field 1, valid 608 pair, low byte odd
-         * parity, control codes 0x14/0x15/0x1c + RCL / RU2-4 / RDC / RTD) — the re-wrap applies to pop-on only */
+         * parity, control codes 0x14/0x15 + RCL / RU2-4 / RDC / TR, RTD) — the re-wrap applies to pop-on only */
         for (k = 0; k + 2 < sd->size; k += 3) {
             const uint8_t *c3 = sd->data + k;
             int hi = c3[1] & 0x7f, lo = c3[2] & 0x7f;
             if (!(c3[0] & 4) || (c3[0] & 3) != 0 || !(av_popcount(c3[2]) & 1) || !(av_popcount(c3[1]) & 1))
                 continue;
-            if (hi != 0x14 && hi != 0x15 && hi != 0x1c)
+            if (hi != 0x14 && hi != 0x15)          /* 0x1c = the second channel (CC2): cc_dec shows the first */
                 continue;
             if (lo == 0x20)                        t->mode608 = 1;   /* RCL: pop-on */
             else if (lo >= 0x25 && lo <= 0x27)     t->mode608 = 2;   /* RU2-4: roll-up */
             else if (lo == 0x29)                   t->mode608 = 3;   /* RDC: paint-on */
-            else if (lo == 0x2b)                   t->mode608 = 4;   /* RTD: text */
+            else if (lo == 0x2a || lo == 0x2b)     t->mode608 = 4;   /* RTD: text */
         }
         atomic_fetch_add_explicit(&g_cc_a53, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_cc_a53_in[t->slot], 1, memory_order_relaxed);
