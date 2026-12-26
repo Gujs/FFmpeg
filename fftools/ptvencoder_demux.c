@@ -337,9 +337,10 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
             ps->dup_real = atomic_load_explicit(&g_dup_out_us, memory_order_relaxed);
         }
         if (out->dts != AV_NOPTS_VALUE) {
-            if (d->pass[pi].last_dts != AV_NOPTS_VALUE && out->dts <= d->pass[pi].last_dts && vm_out_us != AV_NOPTS_VALUE &&
-                !d->pass[pi].is_scte) {
-                /* SCTE-35 is always sent (T-335: two cues released on the same frame shared its stamp) */
+            if (d->pass[pi].last_dts != AV_NOPTS_VALUE && vm_out_us != AV_NOPTS_VALUE && !d->pass[pi].is_scte &&
+                out->dts < d->pass[pi].last_dts - av_rescale_q(1000, AV_TIME_BASE_Q, d->pass[pi].in_tb)) {
+                /* SCTE-35 is always sent (T-335: two cues released on the same frame shared its stamp). T-687: nor is a
+                 * packet on the same picture as the last one late (a subtitle and its clear): just behind it, below */
                 d->vm_late++;                    /* 2.0.0 T-100: stamped behind what is on the wire: its moment passed */
                 if (d->pass[pi].sil)
                     pass_lock_give(d);
