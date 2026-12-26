@@ -138,7 +138,7 @@ typedef struct TlStream {
     int64_t chk_moved, chk_moved_v;           /* T-667: its steps against the pictures since that place, no question: 0 or >= 150 ms; the last such step */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
     int64_t chk_v, chk_from;                  /* v_run at the last event; ... when its 20 s began */
-    int64_t chk_open;                         /* T-686: v_run at the question's first step */
+    int64_t chk_open;                         /* T-686: when the question's first step came (wall) */
     int64_t chk_clk;                          /* clk_ref before it */
     int     chk_wall;                         /* T-686: the open question is read against the arrival, reference chk_wref ... */
     int64_t chk_wref, chk_k, chk_dev;         /* ... while the program offset is chk_k; chk_ref is this steady */
@@ -668,7 +668,7 @@ int ptv_tl_in_question(const DemuxArgs *d, int si)
     const TlStream *s = d->tl && si < d->tl->nst ? &d->tl->st[si] : NULL;
     if (!s || s->chk == TL_CHK_NONE)
         return 0;
-    return s->chk == TL_CHK_OPEN && d->tl->v_run - s->chk_open < TL_CHK_WAIT ? 2 : 1;
+    return s->chk == TL_CHK_OPEN && av_gettime_relative() - s->chk_open < TL_CHK_WAIT ? 2 : 1;
 }
 
 /* a repair by us that is the stream's own relabel, or the taking back of one: the sync check follows it (as T-476) */
@@ -784,6 +784,8 @@ static void chk_wall_off(const DemuxArgs *d, PtvTimeline *t, int si)
 static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int64_t jv, int64_t end)
 {
     TlStream *s = &t->st[si];
+    if (s->chk == TL_CHK_OPEN && s->chk_wall && jv)
+        chk_wall_off(d, t, si);                /* also where the sound stepped with them (js 0) */
     if (!js || s->chk == TL_CHK_UNANSWERED || (s->chk == TL_CHK_NONE && llabs(js) < TL_CHK_MIN))
         return;
     chk_settled(t, s);
@@ -791,11 +793,6 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         s->chk_s += js;
         av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d stream %d: another step %+.3f s against the pictures before the last was "
                "answered — %+.3f s in question\n", d->rsync_slot, si, js / 1e6, s->chk_s / 1e6);
-        if (s->chk_wall && jv) {
-            chk_wall_off(d, t, si);
-            if (s->chk == TL_CHK_UNANSWERED)
-                return;
-        }
     } else if (end != AV_NOPTS_VALUE) {
         /* T-667: the pictures stepped back without it (a restart), it steps back seconds later: on its way back to its place
          * from before, no relabel, however steady it was between the two */
@@ -819,7 +816,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         if (back)
             s->chk_ref = s->chk_keep;
         s->chk = TL_CHK_OPEN;
-        s->chk_open = t->v_run;
+        s->chk_open = av_gettime_relative();
         s->ask0 = 0;
     } else {
         int64_t m = s->chk_moved + js;
@@ -880,16 +877,16 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
         return 0;
     if (!stay && !(skew_at(m, TL_BLK_ANS, ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
         return 0;
-    /* T-686: an input that went on later by just S after a stall moves the arrival, not the pictures: they are rough here, but
-     * must lie nearer to the relabel's place too */
-    if (!stay && s->chk_wall) {
+    /* T-686: a stall or a drained backlog of just S moves the arrival, not the pictures: they are rough here, but must lie
+     * nearer to the same place; else no answer */
+    if (s->chk_wall && llabs(S) >= TL_CHK_MIN) {
         int64_t a = 0;
         int j;
         if (!skew_blocks(s, t->v_run, TL_BLK_ANS, 0, p))
             return 0;
         for (j = 0; j < TL_BLK_ANS; j++)
             a += (p[j] - s->chk_ref) / TL_BLK_ANS;
-        if (llabs(a - S) >= llabs(a))
+        if (stay ? llabs(a) >= llabs(a - S) : llabs(a - S) >= llabs(a))
             return 0;
     }
     s->chk = TL_CHK_NONE;
