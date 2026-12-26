@@ -405,9 +405,9 @@ static void park_drain(DemuxArgs *d, int force)
 /* where the video showed content c_us: the single-input record, or (2.0.0 T-342) this multiview slot's own ring. 2.3 v2:
  * only the sparse copies wait here on a single input (subtitles, teletext, SCTE-35: they belong to a picture, and the
  * frame sync moves D at the picture — a slip, a resync — after their read); the dense copies ride the program map */
-static int copy_shown(DemuxArgs *d, int64_t c_us, int64_t *out_us, int64_t *gap_us)
+static int copy_shown(DemuxArgs *d, int64_t c_us, int64_t *out_us, int64_t *gap_us, int sub)
 {
-    return d->mv_vring ? vring_shown(d->mv_vring, c_us, out_us, gap_us) : ptv_vmap_lookup(c_us, out_us, gap_us);
+    return d->mv_vring ? vring_shown(d->mv_vring, c_us, out_us, gap_us, sub ? out_us : NULL) : ptv_vmap_lookup(c_us, out_us, gap_us);
 }
 
 static void vwait_drain(DemuxArgs *d, int force)
@@ -422,7 +422,7 @@ static void vwait_drain(DemuxArgs *d, int force)
         while (k < ps->nvwait) {
             AVPacket *p = ps->vwait[k];
             int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts, o = AV_NOPTS_VALUE, gap = 0;
-            int r = ts == AV_NOPTS_VALUE ? -1 : copy_shown(d, av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q), &o, &gap);
+            int r = ts == AV_NOPTS_VALUE ? -1 : copy_shown(d, av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q), &o, &gap, !scte && !ps->gated);
             if (r == 0 && !force && !scte && !d->mv_vring && !ps->gated) {
                 /* 2.0.0 T-378: a copy stamped far past the newest video the demux has READ is a corrupt timestamp — one
                  * bit-flipped DVB sub PTS (+1491 s, rich50b bitflip) waited for content that never came, and every

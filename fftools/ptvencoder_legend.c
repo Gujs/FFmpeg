@@ -536,7 +536,7 @@ void ptv_print_log_legend(void)
         "                 at start, the encoder exits; 'failed ... exiting\n"
         "                 4' = no memory or a filter failed while running, the supervisor restarts the channel (at\n"
         "                 the end of the run only 'this audio track ends'); 'sound came after its\n"
-        "                 place on air \xe2\x80\x94 dropped' = late sound (10 s count); 'the source sends this sound\n"
+        "                 place on air \xe2\x80\x94 dropped' = late sound (10 s count, 10 min while SILENT ON AIR); 'the source sends this sound\n"
         "                 late' = it keeps coming after its pictures: the track is read that much later (at most\n"
         "                 3 s), the output waits for it, lip sync stays; 'SILENT ON AIR' = over 80 %% of a minute's\n"
         "                 sound came too late and under 10 %% was played (one line; 'no longer silent' ends it): the\n"

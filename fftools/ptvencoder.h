@@ -2455,7 +2455,7 @@ void ptv_stats_conv(char *buf, size_t size, int64_t now_us, int force_idx);
 void rscorr_stale_watchdog(int64_t now);
 /* ptvencoder.c */
 void vring_put(VOutRing *r, int64_t src_us, int64_t out_us);
-int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us);
+int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t *pic_us);
 int vring_lookup(VOutRing *r, int64_t want_src, int64_t out_hint, int64_t *out_v, int64_t *matched_src);   /* out_hint: AV_NOPTS_VALUE = none (T-486) */
 
 #endif /* FFTOOLS_PTVENCODER_H */

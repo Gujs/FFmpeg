@@ -825,7 +825,7 @@ static int cc_vq_release(CcCtx *c, int force)
     while (k < c->nvq) {
         CcEvent *ev = &c->vq[k];
         int64_t o = AV_NOPTS_VALUE, gap = 0;
-        int r = c->vring ? vring_shown(c->vring, ev->src_us - ev->vm_delay_us, &o, &gap)   /* T-396: the slot's cell */
+        int r = c->vring ? vring_shown(c->vring, ev->src_us - ev->vm_delay_us, &o, &gap, NULL)   /* T-396: the slot's cell */
                          : ptv_vmap_lookup(ev->src_us - ev->vm_delay_us, &o, &gap);   /* T-318/T-312: on the caption's own frame */
         if (r == 0 && !force)
             break;

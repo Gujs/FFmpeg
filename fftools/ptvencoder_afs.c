@@ -420,7 +420,8 @@ static int take_ring(AudioState *a, AfsState *st)
     return eof;
 }
 
-/* n samples came late (0 = none now, once per tick: what came since the last line is told at most 10 s later) */
+/* n samples came late (0 = none now, once per tick: what came since the last line is told at most 10 s later, 10 min while
+ * the track is silent on air for it) */
 static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
 {
     int64_t now;
@@ -432,7 +433,7 @@ static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
     if (st->late_samp - st->late_logged < FFMAX(a->fg_in_rate / 1000, 1))   /* under 1 ms: rounding, in the total only */
         return;
     now = av_gettime_relative();
-    if (now - st->late_log_wc >= 10000000) {
+    if (now - st->late_log_wc >= (st->air_off ? 600000000 : 10000000)) {   /* (T-685 has said it) */
         st->late_log_wc = now;
         av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) %.1f ms of sound came after its place on air — dropped "
                "(total %.1f ms)\n", a->dbg_k, a->dbg_in,
@@ -451,7 +452,7 @@ static void note_air(AudioState *a, AfsState *st, int fs, int64_t covered)
     if (st->air_n < (int64_t)AFS_AIR_SEC * a->fg_in_rate)
         return;
     late = st->late_samp - st->air_late;
-    off  = st->air_cov * 10 < st->air_n && late * 10 > st->air_n * (st->air_off ? 5 : 8);
+    off  = st->air_cov * 10 < st->air_n && (st->air_off || late * 10 > st->air_n * 8);   /* it ends when sound is played */
     if (off && !st->air_off)
         av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) SILENT ON AIR: %.0f of the last %d s of the source's sound came after "
                "its place and were dropped, %.0f s were played\n", a->dbg_k, a->dbg_in, (double)late / a->fg_in_rate, AFS_AIR_SEC,
