@@ -1247,6 +1247,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
+        /* T-683: the pictures themselves come later than the slot's lag allows: it re-locks within 1 s, and until then neither
+         * the sound's place nor its distance behind them (their cushion is gone) is the one it will have */
+        if (a->tl_map && !early && need - (it->pic - (it->lab_us - it->off_us)) > AFS_WAIT_SLOT)
+            continue;
         if (need <= st->wait || need > (early ? AFS_WAIT_SLOT : AFS_WAIT_MAX))
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
