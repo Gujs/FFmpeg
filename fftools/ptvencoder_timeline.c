@@ -141,6 +141,7 @@ typedef struct TlStream {
     int64_t chk_open;                         /* T-686: when the question's first step came (wall) */
     int64_t chk_clk;                          /* clk_ref before it */
     int     chk_wall;                         /* T-686: the open question is read against the arrival, reference chk_wref ... */
+    int     chk_rough;                        /* ... no longer: the pictures' reference, however rough, only for the answer at it */
     int64_t chk_wref, chk_k, chk_dev;         /* ... while the program offset is chk_k; chk_ref is this steady */
     int64_t chk_gone;                         /* its sound dropped here past its path's end: no step of its next packet, which
                                                * uses it up (path_take, release) */
@@ -772,8 +773,8 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t)
  * answer at it, if it is steady enough for the step as it is then; the audio thread's "repeats" still counts */
 static void chk_wall_off(TlStream *s)
 {
-    s->chk_wall = 0;
-    s->chk_stay = 2;
+    s->chk_wall  = 0;
+    s->chk_rough = 1;
 }
 
 /* a stream moved against the pictures by js, of it jv = their own step; end = v_run at its arrival if it may have been a
@@ -803,6 +804,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         s->chk_s     = js;
         s->chk_clk   = s->clk_ref;
         s->chk_moved = 0;
+        s->chk_rough = 0;
         s->chk_stay  = !s->chk_wall && (back || dev > chk_tol(js));
         back        |= !s->chk_wall && dev > chk_tol_stay(js);     /* none, or not the one to go back to: the kept one */
         if (back && !(same && s->chk_keep_ok && s->chk_keep_dev <= chk_tol_stay(js) && end >= s->chk_keep_v &&
@@ -850,7 +852,7 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
     if (s->chk_wall && t->k_us != s->chk_k)
         chk_wall_off(s);
     ref = s->chk_wall ? s->chk_wref : s->chk_ref;
-    if (s->ask0 && s->chk_stay != 1) {
+    if (s->ask0 && !s->chk_stay) {
         int64_t jd = ask_last(d, si, g_rl_judged), tw = ask_last(d, si, g_rl_twice);
         if (tw == s->ask && s->ask == s->ask0 && s->ask_us == S) {
             s->chk = TL_CHK_NONE;
@@ -867,9 +869,9 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
     if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, s->chk_wall, m))
         return 0;
     stay = skew_at(m, TL_BLK_ANS, ref, chk_tol_stay(S));
-    if (!stay && (s->chk_stay || !judged))
+    if (!stay && (s->chk_stay || s->chk_rough || !judged))
         return 0;
-    if (stay && s->chk_stay == 2 && s->chk_dev > chk_tol_stay(S))
+    if (stay && s->chk_rough && s->chk_dev > chk_tol_stay(S))
         return 0;
     if (!stay && !(skew_at(m, TL_BLK_ANS, ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
         return 0;
