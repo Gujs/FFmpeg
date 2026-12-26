@@ -769,14 +769,11 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t)
 }
 
 /* T-686: the arrival no longer tells (the program offset or the pictures moved): the pictures' reference again, only for the
- * answer at it */
-static void chk_wall_off(const DemuxArgs *d, PtvTimeline *t, int si)
+ * answer at it, if it is steady enough for the step as it is then; the audio thread's "repeats" still counts */
+static void chk_wall_off(TlStream *s)
 {
-    TlStream *s = &t->st[si];
     s->chk_wall = 0;
-    s->chk_stay = 1;
-    if (s->chk_dev > chk_tol_stay(s->chk_s))
-        chk_unanswered(d, t, si, "no steady place against the pictures before it");
+    s->chk_stay = 2;
 }
 
 /* a stream moved against the pictures by js, of it jv = their own step; end = v_run at its arrival if it may have been a
@@ -785,7 +782,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
 {
     TlStream *s = &t->st[si];
     if (s->chk == TL_CHK_OPEN && s->chk_wall && jv)
-        chk_wall_off(d, t, si);                /* also where the sound stepped with them (js 0) */
+        chk_wall_off(s);                       /* also where the sound stepped with them (js 0) */
     if (!js || s->chk == TL_CHK_UNANSWERED || (s->chk == TL_CHK_NONE && llabs(js) < TL_CHK_MIN))
         return;
     chk_settled(t, s);
@@ -850,13 +847,10 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
     TlStream *s = &t->st[si];
     int64_t m[TL_BLK_ANS], p[TL_BLK_ANS], S = s->chk_s, ref;
     int stay, judged = 1;
-    if (s->chk_wall && t->k_us != s->chk_k) {
-        chk_wall_off(d, t, si);
-        if (s->chk == TL_CHK_UNANSWERED)
-            return 0;
-    }
+    if (s->chk_wall && t->k_us != s->chk_k)
+        chk_wall_off(s);
     ref = s->chk_wall ? s->chk_wref : s->chk_ref;
-    if (s->ask0 && !s->chk_stay) {
+    if (s->ask0 && s->chk_stay != 1) {
         int64_t jd = ask_last(d, si, g_rl_judged), tw = ask_last(d, si, g_rl_twice);
         if (tw == s->ask && s->ask == s->ask0 && s->ask_us == S) {
             s->chk = TL_CHK_NONE;
@@ -874,6 +868,8 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
         return 0;
     stay = skew_at(m, TL_BLK_ANS, ref, chk_tol_stay(S));
     if (!stay && (s->chk_stay || !judged))
+        return 0;
+    if (stay && s->chk_stay == 2 && s->chk_dev > chk_tol_stay(S))
         return 0;
     if (!stay && !(skew_at(m, TL_BLK_ANS, ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
         return 0;
