@@ -5,6 +5,20 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.3.0 — release (= 2.3.0-pre15)
+
+The first stable release of the 2.3 line. Same running code as 2.3.0-pre15: only the version and these notes change.
+Against 2.2.7 (details in the 2.3.0-pre1 .. pre15 sections):
+- one program timeline for a single input: a source event is decided once and applied to every stream; the delay D changes
+  in one place and is logged (`[PTV-TL] D a -> b s`)
+- frame synchronizer: a picture that comes too late is dropped and the picture on air is held; the delay grows only as much
+  as needed. On a starved source this shows more repeated pictures than 2.2 and less added delay
+- sound after a loss, a jump or a source restart: placed by one rule, silence only while there is no sound to play
+- declared audio layout (`-audio_langs`), a reopen finds the streams by PID, rate warning `[PTV-RATE]`
+- closed captions on FFmpeg newer than 2026-12-16
+Known: `lipsync=` is an average (30 s): after a step it reads up to ~80 s beyond +-25 ms while the sound is already right
+(T-681, 2.2.7 too), and it is wrong on a source below real time (T-674).
+
 ## 2.3.0-pre15 — 2.3.0-pre14 + sound that comes late next to its pictures is played, not silenced (T-672, T-673)
 
 **T-672: silent with live pictures on a slow source.** The silence fill of a hold ran 200 ms behind the picture on air. On
