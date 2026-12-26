@@ -49,6 +49,7 @@ int g_afs;
 #define AFS_TAIL_US   500000        /* at the end: sound placed up to this far past the last picture */
 #define AFS_WIN       64            /* phase loop: per-tick errors in the median (~1.4 s at 1024 / 48 kHz) */
 #define AFS_WIN_MIN   16            /* ... at least this many before the ratio follows them */
+#define AFS_AIR_SEC   60            /* T-685: the time a track's sound on air is counted over */
 #define AFS_TAU_US    30000000.0    /* phase loop time constant (critically damped PI: Kp = 2/tau, Ki = 1/tau^2) */
 #define AFS_RATIO_MAX 0.01          /* +-1 % */
 #define AFS_META      64            /* fed frames whose start the output has not passed yet */
@@ -136,6 +137,8 @@ typedef struct AfsState {
     int64_t  late_samp, late_logged, pre_samp, qovf_samp, late_log_wc, end_samp;
     int64_t  ovf_logged, ovf_log_wc;
     int64_t  sil_samp;
+    int64_t  air_n, air_cov, air_late;   /* T-685: this minute's ticks, the sound in them, late_samp at its start (samples) */
+    int      air_off;               /* ... the last one said so: the source's sound comes, none of it is on air */
     /* T-670: a source may send its sound later than its pictures (muxed 0.9 s behind them: legal, common): their cushion does
      * not cover it. The reader reads wait later than the pictures are shown, the delivery gate holds the pictures for it */
     int64_t  wait;                  /* us */
@@ -436,6 +439,29 @@ static void note_late(AudioState *a, AfsState *st, int64_t n, int pre)
                (st->late_samp - st->late_logged) * 1000.0 / a->fg_in_rate, st->late_samp * 1000.0 / a->fg_in_rate);
         st->late_logged = st->late_samp;
     }
+}
+
+/* T-685: a track whose sound all comes too late is silence on air, lipsync= only reads --: say it, once, and when it ends */
+static void note_air(AudioState *a, AfsState *st, int fs, int64_t covered)
+{
+    int64_t late;
+    int off;
+    st->air_n   += fs;
+    st->air_cov += covered;
+    if (st->air_n < (int64_t)AFS_AIR_SEC * a->fg_in_rate)
+        return;
+    late = st->late_samp - st->air_late;
+    off  = st->air_cov * 10 < st->air_n && late * 10 > st->air_n * (st->air_off ? 5 : 8);
+    if (off && !st->air_off)
+        av_log(NULL, AV_LOG_WARNING, "[PTV-AFS] a%d(in%d) SILENT ON AIR: %.0f of the last %d s of the source's sound came after "
+               "its place and were dropped, %.0f s were played\n", a->dbg_k, a->dbg_in, (double)late / a->fg_in_rate, AFS_AIR_SEC,
+               (double)st->air_cov / a->fg_in_rate);
+    else if (!off && st->air_off)
+        av_log(NULL, AV_LOG_INFO, "[PTV-AFS] a%d(in%d) no longer silent on air for late sound: %.0f of the last %d s were played\n",
+               a->dbg_k, a->dbg_in, (double)st->air_cov / a->fg_in_rate, AFS_AIR_SEC);
+    st->air_off  = off;
+    st->air_late = st->late_samp;
+    st->air_n    = st->air_cov = 0;
 }
 
 /* the sample pointers of f at sample offset off */
@@ -1208,6 +1234,7 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
     rec->p  = P;
     rec->c  = m0.lab;
     rec->ok = measured;
+    note_air(a, st, fs, covered);
     st->sil_samp = covered ? 0 : st->sil_samp + fs;
     sil = av_rescale(st->sil_samp, 1000000, rate);
     if (a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
