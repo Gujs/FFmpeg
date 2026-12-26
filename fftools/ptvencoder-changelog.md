@@ -5,6 +5,21 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.0-pre2 — 2.4.0-pre1 + a mosaic slot with late sound is not silent any more (T-683)
+
+Changes only `PTV_AFS=1`.
+
+**T-683: a mosaic slot whose sound comes more than 150 ms behind its pictures was silent for good** (first hour of pre1 on
+the sandbox: three mosaic tracks). The mosaic kept the label of the picture on air relative to the slot's start, the sound's
+label is absolute: the sound always looked early, and the wait for late sound (T-670) stopped at 150 ms. Now the same
+label: such a slot loses about 1 s while its lateness is learned, then plays, in sync.
+- what is not the sound's own lateness is no reason to wait: a slot that comes back late with pictures and sound together
+  (it re-locks within 1 s), and sound labels that go back over what came already (the sound's labels alone, single input
+  too: a step back of 1.8 s for one second had the output wait 1.4 s longer for good)
+
+**Known limit (`PTV_AFS=1`, T-686):** a lasting step back of the sound's labels alone can stay unanswered: the sound is off by
+the step, `lipsync=` shows `--`.
+
 ## 2.4.0-pre1 — 2.3.0 + the audio frame sync (T-643, `PTV_AFS=1`, off by default)
 
 **T-643: one rule for the sound: every frame is played at its place, whatever the input did.** The classic path keeps
