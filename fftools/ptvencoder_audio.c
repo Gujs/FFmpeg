@@ -1467,7 +1467,7 @@ static int audio_drain_fg(AudioState *a)
             int     afs_rec = a->afs ? afs_content_at(a, filt->pts, &afs_c, &a->afs_tag) : 0;
             int     afs_got = afs_rec > 0;
             if (afs_rec >= 0 && a->afs && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)          /* 2.4 T-656 */
-                atomic_store_explicit(&g_rsx.chk_air[a->dbg_k], a->afs_tag.mon.chk, memory_order_relaxed);
+                atomic_store_explicit(&g_rsx.chk_air[a->dbg_k], !!a->afs_tag.mon.chk, memory_order_relaxed);
             if (afs_got && a->afs_tag.gen != a->afs_seen_gen) {   /* 2.4 T-643: the writer edited the labels: re-seed */
                 a->afs_seen_gen = a->afs_tag.gen;
                 a->rs_ma_seed   = 0;
@@ -3958,7 +3958,7 @@ static int audio_push(AudioState *a, AVFrame *frame)
         if (ts == AV_NOPTS_VALUE)
             return 0;
         a->dbg_last_src = ts;
-        frame->opaque = a->afs_step ? a : NULL;    /* T-656: on the frame, a format switch parks frames before the ring */
+        frame->opaque = (void *)(intptr_t)a->afs_step;    /* T-656: on the frame, a format switch parks frames before the ring */
         return audio_feed(a, frame);
     }
     /* Audio anchors to the FIRST VIDEO frame (h0, set by the video decode thread) so
@@ -4508,7 +4508,7 @@ void *audio_thread(void *arg)
         if (pkt && (pkt->flags & PTV_PKT_FLAG_ASK))
             a->rl_ask_new = (intptr_t)pkt->opaque;   /* T-663: likewise */
         if (pkt)
-            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP);   /* T-656: all its frames are received below; the AAC, AC-3
+            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP) + !!(pkt->flags & PTV_PKT_FLAG_OPEN);   /* T-656: all its frames are received below; the AAC, AC-3
                                                                  * and MPEG decoders hold none back (one that does: Opus,
                                                                  * at most one frame carries its successor's) */
         ret = avcodec_send_packet(a->dec, pkt);

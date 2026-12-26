@@ -336,7 +336,7 @@ int afs_put(AudioState *a, const AVFrame *f)
         it.mon.tlev = atomic_load_explicit(&g_rsx.tl_ev[in], memory_order_relaxed);
     }
     it.mon.rln = a->afs_rln;
-    it.mon.chk = f->opaque != NULL;                      /* T-656: its packet's, set in audio_push */
+    it.mon.chk = (intptr_t)f->opaque;                    /* T-656: its packet's, set in audio_push */
     it.wc  = av_gettime_relative();
     it.pic = in >= 0 && in < PTV_MAX_INPUT ? atomic_load_explicit(&g_pic_lab[in], memory_order_relaxed) : INT64_MIN;
     pthread_mutex_lock(&st->lock);
@@ -1245,6 +1245,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         if (ev <= st->lw_end && ev > st->lw_end - AFS_WAIT_MAX)
             continue;
         st->lw_end = ev;
+        /* T-686: a step of its labels is being judged: late or labelled wrong, the answer tells (a relabel of -1.8 s had the
+         * output wait 2 s for good) */
+        if (it->mon.chk == 2)
+            continue;
         if (!st->base_ok || (early && !a->tl_map))
             continue;
         if (!a->tl_map)

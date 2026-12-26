@@ -271,6 +271,7 @@ typedef struct DlvGate {
 #define PTV_PKT_FLAG_CC_ONLY (1 << 21)    /* 2.1 T-326: the EIA-608 data of a corrupt-discarded video packet (A53 side data);
                                            * dts = its dts step after the previous video packet, pts = its pts - dts */
 #define PTV_PKT_FLAG_STEP (1 << 22)       /* 2.4 T-656 (AFS): a step of this audio packet's labels is not answered */
+#define PTV_PKT_FLAG_OPEN (1 << 24)       /* 2.4 T-686 (AFS): ... yet, it may still be: these labels are no lateness */
 #define PTV_PKT_FLAG_ASK (1 << 23)        /* 2.4 T-663 (AFS): the first packet after a step back that goes out as sent: does the
                                            * sound repeat? pkt->opaque = PTV_ASK(question, the step back in us) */
 #define PTV_ASK(id, us) ((void *)(intptr_t)((id) << 24 | (us)))     /* us < 16 s */
@@ -451,7 +452,7 @@ typedef struct AfsMon {
     int64_t tlev, epoch;            /* the input's timeline events, windows opened */
     int     nov;                    /* erases without a relabel verdict so far */
     int     rlp;                    /* a relabel verdict is pending */
-    int     chk;                    /* T-656: a step of its labels is not answered */
+    int     chk;                    /* T-656: a step of its labels is not answered; 2 = it may still be (T-686) */
 } AfsMon;
 
 /* ... and the reader's record of one output frame, silent ones too (the values of the last sound on air then): with a
@@ -1328,7 +1329,7 @@ typedef struct AudioState {
     int64_t          rl_n;                            /* bins written so far */
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
-    int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded */
+    int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded; 2 = _OPEN too */
     int              rl_armed;                        /* a flagged packet was sent: the next frame starts the seam */
     int              rl_pend;                         /* 1 = demux erase pending, 2 = graph-door (AGLUE) erase pending */
     int64_t          rl_ask_new, rl_ask;              /* 2.4 T-663: PTV_ASK of a packet sent / of the pending seam; 0 = none */
@@ -2424,7 +2425,7 @@ int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs)
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);
-int  ptv_tl_in_question(const DemuxArgs *d, int si);
+int  ptv_tl_in_question(const DemuxArgs *d, int si);      /* 0 = no, 2 = its answer is still to come (T-686), 1 = else */
 int  ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt);
 void ptv_rsync_post_edit(DemuxArgs *d, int s, int64_t delta_us);
 void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t open_wc, int64_t open_pos,
