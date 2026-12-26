@@ -573,7 +573,8 @@ static AVFrame *mv_tl_pick(CompositorCtx *c, int k, int64_t tick, int64_t now_us
         }
         if (src != AV_NOPTS_VALUE) {
             s->shown_src = src;
-            atomic_store_explicit(&g_pic_lab[k], src, memory_order_relaxed);   /* 2.4 T-670 */
+            atomic_store_explicit(&g_pic_lab[k], src + h0, memory_order_relaxed);   /* 2.4 T-670, T-683: the source label,
+                                                     * as the sound's (src is relative to the slot's start) */
         }
         if (s->reseed && !s->stepping) {
             s->reseed = 0;

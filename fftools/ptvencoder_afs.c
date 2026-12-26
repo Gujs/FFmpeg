@@ -145,6 +145,7 @@ typedef struct AfsState {
     int64_t  lw_at, lw_cur, lw_top; /* ... this arrival's start, how late it is, those before */
     int64_t  lw_marg, lw_up;        /* ... the last step's margin, and when it was */
     int      lw_gen, lw_reop;       /* ... of one label edit and one decoder */
+    int64_t  lw_end;                /* ... the latest label end that came (T-683) */
 } AfsState;
 
 /* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
@@ -1238,6 +1239,12 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         int64_t  dur = av_rescale(it->f->nb_samples, 1000000, a->fg_in_rate), need, ev;
         int      step, skip, early = it->lab_us - it->off_us + dur > it->pic;
         it->seen = 1;
+        /* T-683: labels that went back over what came already (the sound's alone: the timeline sends them on until the
+         * pictures answer) are no lateness. Until they pass the old end; further back than any wait = another timeline */
+        ev = it->lab_us + dur;
+        if (ev <= st->lw_end && ev > st->lw_end - AFS_WAIT_MAX)
+            continue;
+        st->lw_end = ev;
         if (!st->base_ok || (early && !a->tl_map))
             continue;
         if (!a->tl_map)
@@ -1247,6 +1254,10 @@ static void wait_check(AudioState *a, AfsState *st, int fs, int64_t w, int64_t h
         /* the house position when it came against the start of the reader's tick that its place is in */
         need = av_rescale(need / fs * fs, 1000000, a->fg_in_rate);
         need = hu + av_rescale(it->wc - w, td, pt) - need;
+        /* T-683: the pictures themselves come later than the slot's lag allows: it re-locks within 1 s, and until then neither
+         * the sound's place nor its distance behind them (their cushion is gone) is the one it will have */
+        if (a->tl_map && !early && need - (it->pic - (it->lab_us - it->off_us)) > AFS_WAIT_SLOT)
+            continue;
         if (need <= st->wait || need > (early ? AFS_WAIT_SLOT : AFS_WAIT_MAX))
             continue;
         if (!st->lw_us || it->wc - st->lw_wc > AFS_WAIT_WIN || it->gen != st->lw_gen || it->reop != st->lw_reop) {
