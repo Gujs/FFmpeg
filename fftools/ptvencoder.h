@@ -373,10 +373,11 @@ typedef struct RsyncSense {
      * track and act on drift only (rc6's "the slow corrector keeps drift only"). Before: lipsync= read every step as an
      * error of its own size and the corrector steered it back out at the next dwell (TruBLU: −4 s in 8 h on air) */
     _Atomic int64_t cal_us[PTV_MAX_AUDIO];
-    /* 2.4.0-pre3 T-689 (a mosaic slot): the slot's lag in mv_ema / the lag in ma_ema and when each last stepped —
-     * picture and sound take a lag step at the same place of the output, their threads get there at different times */
-    _Atomic int64_t mv_lag[PTV_MAX_INPUT], mv_lag_wc[PTV_MAX_INPUT];
-    _Atomic int64_t ma_lag[PTV_MAX_AUDIO], ma_lag_wc[PTV_MAX_AUDIO];
+    /* 2.4.0-pre3 T-689 (a mosaic slot): the slot's lag in mv_ema / the lag in ma_ema and since
+     * when the two differ (the audio thread, every frame; 0 = they agree) — picture and sound take a lag step at the same
+     * place of the output, their threads get there at different times */
+    _Atomic int64_t mv_lag[PTV_MAX_INPUT], ma_lag[PTV_MAX_AUDIO], lag_diff_wc[PTV_MAX_AUDIO];
+    _Atomic int     mv_lag_set[PTV_MAX_INPUT], ma_lag_set[PTV_MAX_AUDIO];
     int             n_a;                    /* transcoded tracks wired (pre16: = n_audio ALWAYS, mv included) */
     int             a_in[PTV_MAX_AUDIO];    /* track → input slot map (stats printers; plain int,
                                              * set in transcode() before threads spawn) */

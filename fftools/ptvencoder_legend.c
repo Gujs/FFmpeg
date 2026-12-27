@@ -865,16 +865,16 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
 
 /* 2.4.0-pre3 T-689: the part of track k's reading that is a slot's lag step only one side has reached yet. The picture's
  * side takes a step at its tick, the sound's when its next frame comes: a status line in between read a one-picture step
- * as lip sync (live MV_2x2_RAV: -33 ms, 116 of 3878 lines; the steps keep the status line's 10 s rhythm). Over 3 s it is
- * no step under way: read in full */
+ * as lip sync (live MV_2x2_RAV: -33 ms, 116 of 3878 lines; the steps keep the status line's 10 s rhythm). The two
+ * apart for 3 s, however many steps in it, are no step under way: read in full */
 int64_t ptv_lag_flight_us(int in, int k, int64_t now_us)
 {
-    int64_t vw = atomic_load_explicit(&g_rsx.mv_lag_wc[in], memory_order_relaxed);
-    int64_t aw = atomic_load_explicit(&g_rsx.ma_lag_wc[k], memory_order_relaxed);
-    if (!vw || !aw || now_us - FFMAX(vw, aw) >= 3000000)
+    int64_t wc = atomic_load_explicit(&g_rsx.lag_diff_wc[k], memory_order_relaxed), d;
+    if (!atomic_load_explicit(&g_rsx.mv_lag_set[in], memory_order_relaxed) ||
+        !atomic_load_explicit(&g_rsx.ma_lag_set[k], memory_order_relaxed) || (wc && now_us - wc >= 3000000))
         return 0;
-    return atomic_load_explicit(&g_rsx.mv_lag[in], memory_order_relaxed) -
-           atomic_load_explicit(&g_rsx.ma_lag[k], memory_order_relaxed);
+    d = atomic_load_explicit(&g_rsx.mv_lag[in], memory_order_relaxed) - atomic_load_explicit(&g_rsx.ma_lag[k], memory_order_relaxed);
+    return llabs(d) < 10000 ? 0 : d;                 /* less than any picture: no step, never hidden */
 }
 
 /* 1.0.1-pre16.1 (owner-directed): per-INPUT lipsync fragment for the mv line's inN: groups —

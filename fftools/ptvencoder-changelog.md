@@ -23,10 +23,11 @@ after its place" line comes every 10 min meanwhile.
 **T-687: a DVB subtitle or its clear in a mosaic went out one source picture early** when the slot had skipped its own picture
 (a source faster than the mosaic, 25p in 29.97: -40 ms). It now goes out with the first picture shown after it.
 
-**T-681, T-689: `lipsync=` showed an error the output did not have** (log only, both audio paths). T-681, single input: after a
-gap on a damaged source the average could re-start on a picture held on screen: up to +433 ms, fading over 80 s; it re-starts on
-a freshly shown picture now, as in a mosaic. T-689, mosaic: a slot faster or slower than the mosaic steps by one picture now and
-then; the line printed between the picture's step and the sound's read -33 ms.
+**T-681, T-689: `lipsync=` showed an error the output did not have** (both audio paths). T-681, single input: after a gap on a
+damaged source the average could re-start on a picture held on screen: up to +433 ms, fading over 80 s; it re-starts on a freshly
+shown picture now, as in a mosaic. Without `PTV_AFS=1` the slow corrector and the step after an audio format change read the same
+average, so they no longer act on that false error either. T-689, mosaic (log only): a slot faster or slower than the mosaic
+steps by one picture now and then; the line printed between the picture's step and the sound's read -33 ms.
 
 ## 2.4.0-pre2 — 2.4.0-pre1 + a mosaic slot with late sound is not silent any more (T-683)
 

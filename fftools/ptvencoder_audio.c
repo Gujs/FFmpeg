@@ -1633,14 +1633,16 @@ static int audio_drain_fg(AudioState *a)
                     }
                     a->rs_ma_ema = a->rs_ma_res + step_us - a->rl_neutral_us;   /* T-087: relabels judged by content */
                 }
-                atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
                 nowr = av_gettime_relative();
+                atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
                 if (a->multiview && (a->afs || a->af_out_set)) {                           /* T-689: the lag in ma_ema */
                     int64_t lg = a->afs ? hs : a->af_lag - (a->rs_pend_at ? a->rs_pend_us : 0);
-                    if (llabs(lg - atomic_load_explicit(&g_rsx.ma_lag[a->dbg_k], memory_order_relaxed)) > 1000 ||
-                        !atomic_load_explicit(&g_rsx.ma_lag_wc[a->dbg_k], memory_order_relaxed))
-                        atomic_store_explicit(&g_rsx.ma_lag_wc[a->dbg_k], nowr, memory_order_relaxed);
                     atomic_store_explicit(&g_rsx.ma_lag[a->dbg_k], lg, memory_order_relaxed);
+                    atomic_store_explicit(&g_rsx.ma_lag_set[a->dbg_k], 1, memory_order_relaxed);
+                    if (llabs(atomic_load_explicit(&g_rsx.mv_lag[a->dbg_in], memory_order_relaxed) - lg) < 10000)
+                        atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], 0, memory_order_relaxed);
+                    else if (!atomic_load_explicit(&g_rsx.lag_diff_wc[a->dbg_k], memory_order_relaxed))
+                        atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], nowr, memory_order_relaxed);
                 }
                 atomic_store_explicit(&g_rsx.ma_wall[a->dbg_k], nowr, memory_order_relaxed);
                 /* pre14 corrector: one evaluation per emitted frame, immediately after this
