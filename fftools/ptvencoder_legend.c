@@ -296,9 +296,9 @@ void ptv_print_log_legend(void)
         "             both signs human-verified, NTSC 24h flat) — the corrector's gate condition.\n"
         "             PTV_RSYNC_SENSE=0 disables the sensor AND the pre15 realization tripwire\n"
         "             (both modes). Components: [PTV-RSYNC] under PTV_DIAG.\n");
-    if (getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1)       /* 2.4 T-656 (printed before g_afs is set) */
+    if (!(getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 0))    /* 2.4 T-656 (printed before g_afs is set) */
         av_log(NULL, AV_LOG_INFO,
-            "             PTV_AFS=1: `--` also for sound with a step of its own labels not answered ([PTV-TL] 'to be\n"
+            "             `--` also for sound with a step of its own labels not answered ([PTV-TL] 'to be\n"
             "             checked' .. 'was a relabel' / 'was sound sent twice' / 'was taken back'; after 'is not\n"
             "             answered' it stays until the source is opened again, the sound may be off)\n");
     av_log(NULL, AV_LOG_INFO,
@@ -397,7 +397,7 @@ void ptv_print_log_legend(void)
         "  [PTV-SYNCCHK]  (2.2.1) once per track and event, after 3 s of clean source and 2 s (5 s at 25-60 ms) of\n"
         "                 agreeing readings: the A/V offset (ledger + vring, + = audio early) — in sync (within 25 ms)\n"
         "                 | STEPPED (25 ms .. 5 s stepped out of the audio labels once) | would step ... not\n"
-        "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1, PTV_AFS=1)\n"
+        "                 stepped (an erase without a verdict, a mosaic slot, PTV_NO_B2STEP=1, the audio frame sync)\n"
         "                 | beyond the 5 s\n");
     av_log(NULL, AV_LOG_INFO,
         "                 cap | no steady reading | gave up N s after it (2.3.0-pre6 T-593: no decision 60 s after\n"
@@ -530,7 +530,7 @@ void ptv_print_log_legend(void)
         "  [PTV-ATRIM]    'input stepped back N ms — the overlap is dropped at the graph door (labels kept)': the\n"
         "                 sound's labels went back up to 5 s (after a change of D or a hold fill); what was already\n"
         "                 sent is not sent twice. Followed by 'N ms dropped in all'. Normal after an event\n"
-        "  [PTV-AFS]      2.4 audio frame sync (PTV_AFS=1, development): start line per track; 'cannot use the\n"
+        "  [PTV-AFS]      2.4 audio frame sync (default; PTV_AFS=0 = the classic path): start line per track; 'cannot use the\n"
         "                 audio frame sync' = that track (and in a mosaic every track of its slot) runs on the\n"
         "                 classic path, reason in brackets (once at start); 'cannot start' = no memory or resampler\n"
         "                 at start, the encoder exits; 'failed ... exiting\n"
@@ -562,7 +562,8 @@ void ptv_print_log_legend(void)
         "                 RELABEL' (the sound did not repeat: the repair stands) | 'the audio REPEATS' (a real step\n"
         "                 back: left to the sync check / corrector) | 'no verdict' (tone, silence, a splice) |\n"
         "                 'erase UNDONE' (silent on both sides, no evidence). Decides what the lipsync sensor reads after it\n"
-        "                 'step, labels as sent: ...' (PTV_AFS=1): nothing was repaired yet; REPEATS answers the question\n"
+        "                 'step, labels as sent: ...' (audio frame sync): nothing was repaired yet; REPEATS answers the question\n"
+        "                 (corr = the loudness, waveform = the sound itself: at the step, and the best elsewhere)\n"
         "  [PTV-WALLEV]   measurement only: more real audio than video (or the reverse) was deleted without wall-\n"
         "                 time evidence, by more than 0.5 s — pressure towards a lasting offset; watch the lipsync sensor\n");
     av_log(NULL, AV_LOG_INFO,
@@ -637,7 +638,8 @@ void ptv_print_log_legend(void)
         "                 the PCR again' = back on the PCR, the schedule continues. PTV_NO_REG_CONTENTCLOCK=1\n"
         "                 = never switched\n");
     av_log(NULL, AV_LOG_INFO,
-        "  [PTV-CUSHION]  adaptive cushion tier moves + BANK escalations (target, sizing rationale)\n"
+        "  [PTV-CUSHION]  adaptive cushion tier moves + BANK escalations (target, sizing rationale); 'starved again ... the\n"
+        "                 raised target stays' = it ran dry within 1 h of its last shrink: no more shrinks until a restart\n"
         "  [PTV-CUSHREL]  (1.0.1-pre10) raised cushion tier released: frame_q starved >=60s with\n"
         "                 input FLOWING while the tier held — the 6h zero-starvation release is\n"
         "                 unreachable under churn; tier back to base, gate caps restored\n"
@@ -781,7 +783,7 @@ void ptv_print_log_legend(void)
         "                 last sync check verdict, rc10). PASSIVE — nothing consumes R\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CHAIN]    A/V trace demux→output (rawA-V / srcA-V / unwrap_inj / outA-V) to localize\n"
-        "                 where an A/V offset enters (not with PTV_AFS=1, nor [PTV-AFLOW])\n"
+        "                 where an A/V offset enters (only with PTV_AFS=0, as [PTV-AFLOW])\n"
         "  [PTV-LIPSYNC]  (single input) per-track err = the ring-paired offset (picture vs sound, + = audio late);\n"
         "                 a mosaic slot's lip sync is its inK:lipsync on the mv stats line\n"
         "  [PTV-ASTEP]    audio label steps > 5 ms: 'in-pts step' before the graph, 'sink-pts step' after it\n"
@@ -857,7 +859,7 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
                                                                     * (the corrector's R_us; rc5/rc6 read +10313001 ms
                                                                     * in sync on aflip60 — sync_check's PIN would restart) */
             ma += atomic_load_explicit(&g_rsx.cal_us[ki], memory_order_relaxed);   /* T-488: as the corrector reads it */
-            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma) / 1000));
+            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma - ptv_lag_flight_us(in, ki, now_us)) / 1000));   /* T-674 */
         } else
             nn += snprintf(buf + nn, size - nn, "--");
     }

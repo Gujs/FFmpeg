@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.4.0-pre3"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.0-pre4"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -6825,7 +6825,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     net_input = is_net_url(inputs[0].url);
     live = mode < 0 ? net_input : mode;
-    g_afs = live && getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1;   /* 2.4 T-643 slice 1 (off by default) */
+    g_afs = live && !(getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 0);   /* 2.4 T-643; on by default since 2.4.0-pre4 */
     g_src_watch = live && n_input == 1 && !multiview && !getenv("PTV_NO_HOLD");   /* 2.0.0-pre3 */
     g_src_hold_act = g_src_watch && !getenv("PTV_HOLD_OBSERVE");                 /* 2.0.0-pre4 */
     g_hold_render  = !getenv("PTV_NO_HOLD_RENDER");                             /* 2.0.0-pre9 */
