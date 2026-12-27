@@ -5,6 +5,22 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.0-pre4 — 2.4.0-pre3 + the audio frame sync on by default, `lipsync=` right on slow sources (T-674, T-690), a short repeat is no relabel (T-655), one cushion shrink at most after a wrong one (T-682)
+
+**The audio frame sync (T-643) is the default.** `PTV_AFS=0` brings the classic path back; it stays available.
+
+**T-655: 170-250 ms of sound sent twice was taken for a relabel** when the source kept the delay afterwards: "repaired", and the
+sound late by that much for good, with `lipsync=` at 0. The check compared the loudness every 10 ms, 17 values for 170 ms. It now
+compares the sound itself too. On 3110 places in real programmes repeats are found in 97-99 % (67-94 % before), a relabel is
+taken for a repeat in 0-0.3 % (0.6-4.6 %). A pure steady tone still gives no evidence. Audio frame sync only.
+
+**T-674, T-690: `lipsync=` showed an error the output did not have while the program delay changed** (a source slower than real
+time, a picture queue that ran dry): up to +680 ms with the output at 0 ms. The picture takes such a step before the sound of the
+same content does; the reading now compares both at the same content. Single input, audio frame sync only; log only.
+
+**T-682: the frame cushion shrank after 6 quiet hours, ran dry within the hour and grew again, every 6 h** (Pursuit_UP, Mysteria:
+20-60 repeated pictures a round). A shrink that proves wrong within 1 h is the last one until a restart. Both audio paths.
+
 ## 2.4.0-pre3 — 2.4.0-pre2 + a lasting step of the sound's labels answered on real sources (T-686), a silent track says so (T-685)
 
 T-686 and T-685 change only `PTV_AFS=1`; T-687 changes mosaics on both audio paths.

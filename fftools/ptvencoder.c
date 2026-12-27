@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.4.0-pre3"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.0-pre4"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -506,6 +506,7 @@ const char *ptv_hb_name(int pos)
  * opts in with -regulate D (fixed); PTV_AUTOBANK=1 brings the old escalation back (A/B; PTV_NO_AUTOBANK still wins). With the bank off the input is still
  * classified bursty where the bank would have armed (g_bursty_until): the clock estimator stays barred there. */
 static int     g_autobank = 0;
+int64_t g_cushion_quiet_us = 6LL * 3600 * 1000000;  /* PTV_CUSHION_QUIET_S (test hook): quiet time before the cushion shrinks */
 int64_t g_cushion_max_ms = 12000;      /* PTV_CUSHION_MAX_MS: bank ceiling (owner: >12s stalls are
                                                * upstream INCIDENTS to surface, not absorb; also = startup
                                                * darkness after every restart if baked into a preroll) */
@@ -6824,7 +6825,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     net_input = is_net_url(inputs[0].url);
     live = mode < 0 ? net_input : mode;
-    g_afs = live && getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 1;   /* 2.4 T-643 slice 1 (off by default) */
+    g_afs = live && !(getenv("PTV_AFS") && atoi(getenv("PTV_AFS")) == 0);   /* 2.4 T-643; on by default since 2.4.0-pre4 */
     g_src_watch = live && n_input == 1 && !multiview && !getenv("PTV_NO_HOLD");   /* 2.0.0-pre3 */
     g_src_hold_act = g_src_watch && !getenv("PTV_HOLD_OBSERVE");                 /* 2.0.0-pre4 */
     g_hold_render  = !getenv("PTV_NO_HOLD_RENDER");                             /* 2.0.0-pre9 */
@@ -7327,6 +7328,7 @@ end:
         if (as[k].af_fifo) av_audio_fifo_free(as[k].af_fifo);   /* 2.1 T-420 */
         avfilter_graph_free(&as[k].afg);
         afs_free(&as[k]);
+        av_freep(&as[k].rl_wav);
         for (r = 0; r < n_rung; r++)             /* shared encoders are aliased: free once */
             if (as[k].enc_owner[r] == r) avcodec_free_context(&as[k].enc[r]);
         avcodec_free_context(&as[k].dec);

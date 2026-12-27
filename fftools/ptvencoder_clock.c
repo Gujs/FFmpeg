@@ -1459,6 +1459,7 @@ void *output_thread(void *arg)
                                                                        * are >= 200 ms: 16 cover the 3 s grace) */
         int64_t rr_starve_since = 0, rr_last_rel = 0;                 /* 1.0.1-pre8 (b): ratchet-release detector state */
         int64_t sh_starve_since = 0, sh_last = 0;                     /* 1.0.1-pre8 (c): self-heal detector state */
+        int64_t cs_last = 0; int cs_keep = 0;                         /* 2.4.0 T-682: last SHRINK (wall); it proved wrong: no more */
         int64_t cr_starve_since = 0, cr_ok_since = 0, cr_last_rel = 0;/* 1.0.1-pre10 (e): cushion-release detector state */
         int64_t heal_refire_us = av_rescale(300000000, g_jit_milli, 1000); /* 1.0.1-pre10 (g): jittered SELFHEAL re-fire (4-6min per PID) */
         if (raised_sp > g_cp.frameq_cap - 8) raised_sp = g_cp.frameq_cap - 8;
@@ -2036,8 +2037,17 @@ void *output_thread(void *arg)
                              * minute; while the contradiction persists the tier belongs at base.
                              * cr_last_rel stays 0 when PTV_NO_CUSHREL (condition unchanged). */
                             if (g_curt.cur_sp < raised_sp && ep_prev_us && ev_e - ep_prev_us < 3600LL * 1000000 &&
-                                (!cr_last_rel || ev_e - cr_last_rel >= 600LL * 1000000))
+                                (!cr_last_rel || ev_e - cr_last_rel >= 600LL * 1000000)) {
                                 cushion_escalate(CUSHION_GROW, ev_e - ep_prev_us, ep);
+                                /* 2.4.0 T-682: starved again within 1 h of the SHRINK: this source needs the reserve.
+                                 * It shrank and grew every 6 h (Pursuit_UP, Mysteria: 20-60 repeats a round); from
+                                 * here the raised tier stays until a restart (a CUSHION_RELEASE still lowers it) */
+                                if (cs_last && ev_e - cs_last < 3600LL * 1000000 && !cs_keep) {
+                                    cs_keep = 1;
+                                    av_log(NULL, AV_LOG_INFO, "[PTV-CUSHION] starved again %lldmin after the last shrink: the "
+                                           "raised target stays from here\n", (long long)((ev_e - cs_last) / 60000000));
+                                }
+                            }
                         }
                         for (pi = 0; pi < 16; pi++)
                             if (pd_e[pi])
@@ -2045,8 +2055,9 @@ void *output_thread(void *arg)
                         if (pend)
                             ep = 1;                                   /* an unjudged episode is no quiet time */
                     }
-                    if (!ep && g_curt.cur_sp > base_sp && ep_last_us && nw - ep_last_us > 6LL * 3600 * 1000000) {
+                    if (!ep && g_curt.cur_sp > base_sp && ep_last_us && !cs_keep && nw - ep_last_us > g_cushion_quiet_us) {
                         cushion_escalate(CUSHION_SHRINK, 0, 0);
+                        cs_last = nw;
                     }
                 }
                 /* 1.0.1-pre8 (b)+(c) — the #32 wedge starvation-contradiction detectors.
@@ -2380,6 +2391,9 @@ void *output_thread(void *arg)
                         if (!rs_mv_seed) { rs_mv_res = m - hs_us; rs_mv_seed = 1; }
                         else rs_mv_res += (m - hs_us - rs_mv_res) / rs_mv_div;
                         rs_mv_ema = rs_mv_res + hs_us;
+                        atomic_store_explicit(&g_rsx.mv_lag[0], hs_us, memory_order_relaxed);   /* 2.4.0 T-674, as T-689 */
+                        atomic_store_explicit(&g_rsx.mv_res[0], rs_mv_res, memory_order_relaxed);
+                        atomic_store_explicit(&g_rsx.mv_lag_set[0], 1, memory_order_release);
                     }
                     /* pre16: slot 0 of the per-slot arrays — single input IS slot 0 (multiview
                      * never reaches this block: passthrough rungs return above; the compositor

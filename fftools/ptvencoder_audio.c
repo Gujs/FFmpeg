@@ -1089,12 +1089,11 @@ static void synchk_update(AudioState *a, int64_t now)
         const char *act = NULL;                                /* step 5: what was done (NULL = observe only) */
         if (a->rs_ma_seed)                                     /* the averaged sensor's reading now, to compare — read */
             snprintf(slow, sizeof(slow), "%+"PRId64" ms",      /* BEFORE a step re-seeds it (T-486: every STEPPED line */
-                     (atomic_load_explicit(&g_rsx.mv_ema[a->dbg_in], memory_order_relaxed) - a->rs_ma_ema +   /* printed -- ) */
+                     (ptv_rsx_dm_us(a->dbg_in, a->dbg_k, now) +            /* printed -- ) */
                       atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
                       atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) +
                       atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed) -
-                      atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed) -
-                      ptv_lag_flight_us(a->dbg_in, a->dbg_k, now)) / 1000);   /* T-486, T-488, T-689 */
+                      atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed)) / 1000);   /* T-486, T-488, T-689 */
         /* 2.2.1 T-488: the averaged sensor agrees with the verdict from here on (single input, steps armed): its reading
          * now (before any step re-seeds it) minus the verdict's. After a step both move by the step (the [PTV-ANCHOR]
          * algebra), so the corrector reads 0 where the check left the track in sync, +R where it read R in the band */
@@ -1635,11 +1634,17 @@ static int audio_drain_fg(AudioState *a)
                 }
                 nowr = av_gettime_relative();
                 atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
-                if (a->multiview && (a->afs || a->af_out_set)) {                           /* T-689: the lag in ma_ema */
+                /* T-689: the lag in ma_ema. 2.4.0 T-674 / T-690: under AFS a single input's program delay too. Its sound takes
+                 * a step of D at the same content as the picture, but as much later as it is sent later: on a source slower
+                 * than real time (D grows all the time) lipsync= read +680 ms with 0 on air. Its picture found at its
+                 * side proves the difference is only that, however long it lasts; unproven it is read in full after 3 s */
+                if (a->multiview ? a->afs || a->af_out_set : a->afs) {
                     int64_t lg = a->afs ? hs : a->af_lag - (a->rs_pend_at ? a->rs_pend_us : 0);
+                    int     at = !a->multiview && a->av_off_valid && llabs(a->av_offset_us) <= 40000;
                     atomic_store_explicit(&g_rsx.ma_lag[a->dbg_k], lg, memory_order_relaxed);
-                    atomic_store_explicit(&g_rsx.ma_lag_set[a->dbg_k], 1, memory_order_relaxed);
-                    if (llabs(atomic_load_explicit(&g_rsx.mv_lag[a->dbg_in], memory_order_relaxed) - lg) < 10000)
+                    atomic_store_explicit(&g_rsx.ma_res[a->dbg_k], a->rs_ma_ema - lg, memory_order_relaxed);
+                    atomic_store_explicit(&g_rsx.ma_lag_set[a->dbg_k], 1, memory_order_release);
+                    if (at || llabs(atomic_load_explicit(&g_rsx.mv_lag[a->dbg_in], memory_order_relaxed) - lg) < 10000)
                         atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], 0, memory_order_relaxed);
                     else if (!atomic_load_explicit(&g_rsx.lag_diff_wc[a->dbg_k], memory_order_relaxed))
                         atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], nowr, memory_order_relaxed);
@@ -1736,11 +1741,10 @@ static int audio_drain_fg(AudioState *a)
                      * until the video side has published (dm would be raw −h0-scale garbage). */
                     int64_t mvw = atomic_load_explicit(&g_rsx.mv_wall[a->dbg_in], memory_order_relaxed);
                     if (mvw) {
-                        int64_t mv = atomic_load_explicit(&g_rsx.mv_ema[a->dbg_in], memory_order_relaxed);
                         int64_t ev = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in],  memory_order_relaxed);
                         int64_t ea = atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) -
                                      atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed);   /* T-480 */
-                        int64_t dm = mv - a->rs_ma_ema - ptv_lag_flight_us(a->dbg_in, a->dbg_k, nowr);   /* T-689 */
+                        int64_t dm = ptv_rsx_dm_us(a->dbg_in, a->dbg_k, nowr);   /* T-689 */
                         int64_t cal = atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed);   /* T-488 */
                         a->rs_log_last = nowr;
                         av_log(NULL, AV_LOG_INFO,
@@ -3639,6 +3643,40 @@ static double rl_corr(const float *env, int64_t a0, int64_t b0, int n)
     return saa > 0 && sbb > 0 ? sab / sqrt(saa * sbb) : 0;
 }
 
+/* 2.4.0 T-655: does the sound after the seam repeat the sound S before it, sample by sample? The envelope has S / 10 ms
+ * points, 17 for a 170 ms repeat: it missed some (170 ms late for good) and saw some where nothing repeats. 25 ms after
+ * the seam (the decoder's overlap), up to 0.3 s, at S +-30 ms; *oth = the best at any other lag up to 60 ms off (a held
+ * note matches there too). -1 = cannot be compared. */
+static double rl_wave(const AudioState *a, double *oth)
+{
+    int r = a->rl_rate / FFMAX(1, a->rl_bin / 80), d, i, bd = 0;
+    int n = (FFMIN(a->rl_S_us / 1000, 345) - 45) * r / 1000, L = 60 * r / 1000;
+    int64_t S = av_rescale(a->rl_S_us, r, 1000000), p = a->rl_wpos + 25 * r / 1000;
+    double best = -1;
+    float c[2 * 60 * 16 + 1];
+
+    *oth = -1;
+    if (!a->rl_wav || r < 1000 || r > 16000 || n < L || p + n > a->rl_wn || p - S - L < FFMAX(0, a->rl_wn - PTV_RL_WAV))
+        return -1;
+    for (d = -L; d <= L; d++) {
+        double sa = 0, sb = 0, aa = 0, bb = 0, ab = 0;
+        for (i = 0; i < n; i++) {
+            double x = a->rl_wav[(p + i) % PTV_RL_WAV], y = a->rl_wav[(p - S + d + i) % PTV_RL_WAV];
+            sa += x; sb += y; aa += x * x; bb += y * y; ab += x * y;
+        }
+        aa -= sa * sa / n; bb -= sb * sb / n; ab -= sa * sb / n;
+        c[d + L] = aa / n > 1e-8 && bb / n > 1e-8 ? ab / sqrt(aa * bb) : 0;       /* -80 dBFS: silence */
+        if (abs(d) <= L / 2 && c[d + L] > best) {
+            best = c[d + L];
+            bd   = d;
+        }
+    }
+    for (d = -L; d <= L; d++)
+        if (abs(d - bd) > 2 * r / 1000)
+            *oth = FFMAX(*oth, c[d + L]);
+    return best;
+}
+
 static void ask_judged(AudioState *a, int64_t ask)     /* 2.4 T-663: without it the timeline repairs nothing */
 {
     if (ask && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
@@ -3651,9 +3689,14 @@ static void rl_eval(AudioState *a, int64_t now)
     int64_t sb, lo, base = a->rl_n - PTV_RL_ENV;
     double c_rep = -1, c_oth = -1, mean = 0, var = 0;
     const char *why = NULL;
-    int i, d;
+    int i, d, edited;
     static const int oth[] = { -50, -25, 25, 50 };
 
+    /* T-655: as soon as the sound is here: a 4 s segment decoded within the 1.2 s below pushed it out of the ring */
+    if (a->rl_pend && a->rl_ask && !a->rl_wdone && a->rl_n - a->rl_pos >= 35) {
+        a->rl_w     = rl_wave(a, &a->rl_w_oth);
+        a->rl_wdone = 1;
+    }
     if (!a->rl_pend || a->rl_n - a->rl_pos < W || now - a->rl_wc < 1200000)
         return;
     if (a->rl_pend == 1 && !a->rl_ask && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO &&
@@ -3663,6 +3706,7 @@ static void rl_eval(AudioState *a, int64_t now)
     }
     if (a->rl_ev_chg_wc && a->rl_ev_chg_wc >= a->rl_wc - (a->rl_pend == 2 ? 3000000 : 1200000))
         why = "the video was edited around the seam (both streams stepped)";
+    edited = why || a->rl_fmt_hit;                      /* T-655: no comparison at all, against an envelope that cannot tell */
     sb = (a->rl_S_us + 5000) / 10000;
     /* a repeat is S long: only the first S after the seam can match the S before it (measured: a 341 ms repeat
      * against a 1 s window read corr 0.32 = "relabel" — wrong, the corrector then never fixed the +342 ms) */
@@ -3673,7 +3717,7 @@ static void rl_eval(AudioState *a, int64_t now)
     /* 2.0.1 gate (vt-as/sync_aswitch_1): a stereo -> mono switch at the seam made channel 0's envelope before it unlike
      * the mono after it (corr 0.30) — read as a relabel, the sensor followed a −192 ms erase that broke A/V and nothing
      * corrected it (+192 ms for good; pre22k slewed it back). Across a format change the audio cannot vouch either way */
-    if (!why && a->rl_fmt_have && a->rl_fmt_n >= lo && a->rl_fmt_n <= a->rl_pos + W)
+    if (!why && (a->afs ? a->rl_fmt_hit : a->rl_fmt_have && a->rl_fmt_n >= lo && a->rl_fmt_n <= a->rl_pos + W))
         why = "the audio format changed at the seam (a splice)";
     if (!why) {
         for (i = 0; i < W; i++)
@@ -3698,12 +3742,17 @@ static void rl_eval(AudioState *a, int64_t now)
     /* 2.4 T-663: nothing was erased, the timeline asks (chk_ask): only a clear repeat is an answer. "Does not repeat" is
      * none: other content after an honest splice does not either */
     if (a->rl_ask) {
-        int twice = !why && c_rep >= 0.8 && c_rep - c_oth >= 0.3;
+        double w_oth = edited ? -1 : a->rl_w_oth, w_rep = edited ? -1 : a->rl_w;           /* T-655 */
+        /* 3110 places on 6 channels, S 0.17 .. 1.2 s: repeats found 97-99 % (the envelope alone 67-94 %), a relabel taken
+         * for one 0-0.3 % (0.6-4.6 %). The peak stands out when what it leaves unexplained is a 4th of any other lag's;
+         * a steady tone matches at every period (1.00 against 1.00): no answer */
+        int twice = w_oth <= 0.98 && ((!why && c_rep >= 0.8 && c_rep - c_oth >= 0.3 && (w_rep == -1 || w_rep >= 0.7)) ||
+                                      (w_rep >= 0.9 && 1 - w_oth >= 4 * (1 - w_rep)));
         if (twice)
             atomic_store_explicit(&g_rl_twice[a->dbg_k], a->rl_ask >> 24, memory_order_relaxed);
         av_log(NULL, AV_LOG_INFO, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms step, labels as sent: %s (corr %.2f, other lags "
-               "%.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" : why ? why :
-               "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth);
+               "%.2f; waveform %.2f, %.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" :
+               why ? why : "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth, w_rep, w_oth);
         ask_judged(a, a->rl_ask);
         a->rl_pend = 0;
         return;
@@ -3755,6 +3804,15 @@ static void rl_eval(AudioState *a, int64_t now)
     a->rl_pend = 0;
 }
 
+/* the sound changed its format here. rl_fmt_hit: inside what the pending seam compares, whatever changes later (T-655) */
+static void rl_fmt_mark(AudioState *a)
+{
+    a->rl_fmt_n    = a->rl_n;
+    a->rl_fmt_have = 1;
+    if (a->rl_pend && a->rl_n <= a->rl_pos + av_clip((a->rl_S_us + 5000) / 10000, 8, 100))
+        a->rl_fmt_hit = 1;
+}
+
 /* T-087: feed one decoded frame into the envelope ring; arm a seam the demux flagged; evaluate a pending one */
 static void rl_feed(AudioState *a, const AVFrame *f)
 {
@@ -3773,6 +3831,10 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         }
         ask_judged(a, a->rl_ask_new);
         a->rl_ask_new = 0;
+        if (a->afs) {                                   /* T-655: what comes after it does not follow what was before */
+            rl_fmt_mark(a);
+            a->rl_wn = 0;
+        }
         return;
     }
     if (!a->rl_bin || a->rl_bin != f->sample_rate / 100) {
@@ -3780,12 +3842,18 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_undo_us = 0;
         a->rl_acc   = 0;
         a->rl_acc_n = 0;
+        a->rl_wn    = 0;                                /* T-655: its samples do not compare */
+        a->rl_wacc  = 0;
+        a->rl_wacc_n = 0;
         if (a->rl_pend)
             ask_judged(a, a->rl_ask);                   /* another sample rate: no verdict */
+        if (a->afs && a->rl_n)                          /* ... nor for a question asked at the switch itself */
+            rl_fmt_mark(a);
         a->rl_pend  = 0;
         a->rl_ev_last = a->dbg_in >= 0 && a->dbg_in < PTV_MAX_INPUT ?
                         atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) : 0;
     }
+    a->rl_rate = f->sample_rate;
     ev = a->dbg_in >= 0 && a->dbg_in < PTV_MAX_INPUT ?
          atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) : 0;
     if (ev != a->rl_ev_last) {
@@ -3796,8 +3864,11 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_pend = 1;
         a->rl_ask  = a->rl_ask_new;
         a->rl_pos  = a->rl_n;
+        a->rl_wpos = a->rl_wn;
+        a->rl_wdone = 0;
         a->rl_S_us = a->rl_ask & 0xffffff;
         a->rl_wc   = now;
+        a->rl_fmt_hit = a->rl_fmt_have && a->rl_fmt_n >= a->rl_pos - (a->rl_S_us + 5000) / 10000 - 50;
     }
     a->rl_ask_new = 0;
     if (a->rl_armed && !a->rl_pend && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
@@ -3807,13 +3878,15 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_S_us  = atomic_load_explicit(&g_rl_step_us[a->dbg_k], memory_order_relaxed);
         a->rl_wc    = atomic_load_explicit(&g_rl_wc[a->dbg_k], memory_order_relaxed);
         a->rl_seq   = atomic_load_explicit(&g_rl_seq[a->dbg_k], memory_order_relaxed);
+        a->rl_fmt_hit = a->rl_fmt_have && a->rl_fmt_n >= a->rl_pos - (a->rl_S_us + 5000) / 10000 - 50;
     }
     a->rl_armed = 0;
     if (a->rl_ch && ch != a->rl_ch) {                   /* a format switch (splice): its envelopes do not compare */
-        a->rl_fmt_n    = a->rl_n;
-        a->rl_fmt_have = 1;
+        rl_fmt_mark(a);
     }
     a->rl_ch = ch;
+    if (a->afs && !a->rl_wav)                           /* T-655 (no memory: the envelope alone judges) */
+        a->rl_wav = av_calloc(PTV_RL_WAV, sizeof(*a->rl_wav));
     for (i = 0; i < n; i++) {
         double v;
         if (fmt == AV_SAMPLE_FMT_FLT)
@@ -3823,6 +3896,12 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         else
             v = (planar ? ((const int32_t *)f->extended_data[0])[i] : ((const int32_t *)f->data[0])[i * ch]) / 2147483648.0;
         a->rl_acc += v * v;
+        a->rl_wacc += v;
+        if (a->rl_wav && ++a->rl_wacc_n >= FFMAX(1, a->rl_bin / 80)) {
+            a->rl_wav[a->rl_wn++ % PTV_RL_WAV] = a->rl_wacc / a->rl_wacc_n;
+            a->rl_wacc = 0;
+            a->rl_wacc_n = 0;
+        }
         if (++a->rl_acc_n >= a->rl_bin) {
             a->rl_env[a->rl_n % PTV_RL_ENV] = sqrt(a->rl_acc / a->rl_acc_n);
             a->rl_n++;

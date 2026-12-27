@@ -378,6 +378,7 @@ typedef struct RsyncSense {
      * when the two differ (the audio thread, every frame; 0 = they agree) — picture and sound take a lag step at the same
      * place of the output, their threads get there at different times */
     _Atomic int64_t mv_lag[PTV_MAX_INPUT], ma_lag[PTV_MAX_AUDIO], lag_diff_wc[PTV_MAX_AUDIO];
+    _Atomic int64_t mv_res[PTV_MAX_INPUT], ma_res[PTV_MAX_AUDIO];   /* 2.4.0 T-674: mv_ema / ma_ema without that lag */
     _Atomic int     mv_lag_set[PTV_MAX_INPUT], ma_lag_set[PTV_MAX_AUDIO];
     int             n_a;                    /* transcoded tracks wired (pre16: = n_audio ALWAYS, mv included) */
     int             a_in[PTV_MAX_AUDIO];    /* track → input slot map (stats printers; plain int,
@@ -1331,8 +1332,15 @@ typedef struct AudioState {
                                                        * yet (its boundary, the step): m_a reads the old lag until then */
     /* 2.0.1 T-087 relabel check: 10 ms RMS envelope of the decoded audio (channel 0) and one pending seam */
 #define PTV_RL_ENV 512
+#define PTV_RL_WAV 32768                            /* >= 3.7 s (a question's step is at most 2 s) */
     float            rl_env[PTV_RL_ENV];              /* ring of 10 ms RMS bins */
     int64_t          rl_n;                            /* bins written so far */
+    float           *rl_wav;                          /* 2.4.0 T-655 (AFS): ring [PTV_RL_WAV] of the sound itself, averaged down to ~8 kHz */
+    int64_t          rl_wn, rl_wpos;                  /* ... samples written so far, the seam's */
+    double           rl_wacc;
+    int              rl_wacc_n, rl_rate, rl_fmt_hit;  /* ... the sound's rate; a format change inside the pending seam's reach */
+    int              rl_wdone;                        /* the waveform of the pending question was compared: */
+    double           rl_w, rl_w_oth;
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
     int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded; 2 = _OPEN too */
@@ -2046,6 +2054,7 @@ const char *ptv_hb_name(int pos);
     atomic_store_explicit(&g_hb_out_wall, av_gettime_relative(), memory_order_relaxed); } while (0)
 extern int     g_h0_at_display;
 extern int64_t g_cushion_max_ms;
+extern int64_t g_cushion_quiet_us;
 extern int64_t g_bank_decay_us;
 extern _Atomic int     g_bank_pkts;
 extern _Atomic int64_t g_bank_us;
@@ -2452,7 +2461,7 @@ void ptv_print_log_legend(void);
  * Both write "" when the field is absent. */
 void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx);
 void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in);
-int64_t ptv_lag_flight_us(int in, int k, int64_t now_us);
+int64_t ptv_rsx_dm_us(int in, int k, int64_t now_us);
 void ptv_stats_corr(char *buf, size_t size, int force_idx);
 void ptv_stats_conv(char *buf, size_t size, int64_t now_us, int force_idx);
 /* 1.0.1-pre17: the pre14 stale-track corrector watchdog, shared by both cadence owners —
