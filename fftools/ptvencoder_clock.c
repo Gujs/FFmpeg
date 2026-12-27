@@ -2341,9 +2341,10 @@ void *output_thread(void *arg)
              * the exact-rational axis (the mux pts axis; the integer tick would re-import the
              * ~10ppm EXACTTICK drift into the sensor). EMA ≈ 30s of ticks. Single-input master
              * rung only; multiview (passthrough) never reaches this block. */
-            if (g_rsync_sense && v->is_master && ptv_src_holding())
+            if (g_rsync_sense && v->is_master && ptv_src_holding()) {
                 rs_mv_seed = 0;                 /* 2.0.0-pre4: re-seed at the first post-hold frame */
-            else if (g_rsync_sense && v->is_master && src_ts != AV_NOPTS_VALUE) {
+                atomic_store_explicit(&g_rsx.mv_wait, 1, memory_order_release);
+            } else if (g_rsync_sense && v->is_master && src_ts != AV_NOPTS_VALUE) {
                 int64_t out_us = v->out_fps.num > 0
                     ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                     : vpts * v->tick_dur_us;
