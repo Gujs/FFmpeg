@@ -1056,6 +1056,8 @@ void *compositor_thread(void *arg)
                                                                          * decaying over 30 s after every lag step) */
                                 rs_mv_seed[k] = 1;
                                 rs_mv_ftk[k] = mv_tick_us(c, tick);
+                                atomic_store_explicit(&g_rsx.mv_lag[k], tl_slot[k].real, memory_order_relaxed);   /* T-689 */
+                                atomic_store_explicit(&g_rsx.mv_lag_set[k], 1, memory_order_relaxed);
                             } else if (fresh) {
                                 int64_t dt = av_clip64(mv_tick_us(c, tick) - rs_mv_ftk[k], 0, 500000);
                                 rs_mv_ema[k] += (m - rs_mv_ema[k]) * dt / 30000000;

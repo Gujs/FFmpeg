@@ -62,6 +62,7 @@ typedef struct TlPkt {
                                      * the mux has caught up (measured 0.3-1.5 s) */
 #define TL_CHK_MAX    20000000      /* not answered by here (picture time: no picture, no answer); a place from before an event is
                                      * a reference, and a step can be taken back, for as long */
+#define TL_CHK_WAIT   10000000      /* T-686: so long after the first step the sound's lateness waits for the answer (6.5 s at best) */
 #define TL_CHK_BACK   150000        /* ... from this size: smaller ones happen by themselves (holes, jitter) */
 #define TL_CHK_MIN    40000         /* a smaller step moves nothing worth a new reference */
 enum { TL_CHK_NONE, TL_CHK_OPEN, TL_CHK_UNANSWERED };
@@ -119,7 +120,8 @@ typedef struct TlStream {
     int64_t clk_cand, clk_cand_wc;            /* a new offset its labels as sent settle on (2 s steady: the new truth) */
     int64_t big_pub;                          /* T-480: rep_big as last published to the sync check (g_rsx.eo_us) */
     /* 2.4 T-656 (g_afs) */
-    struct { int64_t d, v; } skew[TL_SKEW_N]; /* its last readings (tl_skew), the newest first; v = v_run then */
+    struct { int64_t d, w, v; } skew[TL_SKEW_N]; /* its last readings (tl_skew), the newest first; w = the label against its
+                                               * arrival instead of the picture (T-686), v = v_run then */
     int     skew_n;
     int     chk;                              /* TL_CHK_*: its steps against the pictures (the table above skew_blocks) */
     int     chk_new;                          /* a step back in this window opens a question */
@@ -136,7 +138,11 @@ typedef struct TlStream {
     int64_t chk_moved, chk_moved_v;           /* T-667: its steps against the pictures since that place, no question: 0 or >= 150 ms; the last such step */
     int     chk_keep_ok, chk_stay;            /* ... is known; the open question has that reference only: no repair by it */
     int64_t chk_v, chk_from;                  /* v_run at the last event; ... when its 20 s began */
+    int64_t chk_open;                         /* T-686: when the question's first step came (wall) */
     int64_t chk_clk;                          /* clk_ref before it */
+    int     chk_wall;                         /* T-686: the open question is read against the arrival, reference chk_wref ... */
+    int     chk_rough;                        /* ... no longer: the pictures' reference, however rough, only for the answer at it */
+    int64_t chk_wref, chk_k, chk_dev;         /* ... while the program offset is chk_k; chk_ref is this steady */
     int64_t chk_gone;                         /* its sound dropped here past its path's end: no step of its next packet, which
                                                * uses it up (path_take, release) */
     int     er_past;                          /* T-661: past the span the last program event erased (er_lo/er_hi) — its own:
@@ -547,6 +553,10 @@ static int cmp_i64(const void *a, const void *b)
  *                 (to stay as sent, T-668: within a quarter of S, 150 ms at most, here and in the answer)
  *   answer        the 4 blocks up to the reading just taken, all later than 1.5 s after the last event, are at reference
  *                 + S (a relabel) or at the reference (sound sent twice, or steps that took each other back)
+ * T-686: a broadcast mux sends its pictures by their size, up to 0.5 s ahead: against them its sound has no place to A/5 (real
+ * captures: 0-30 % of the time), against its arrival it lies within 5 ms; bursty HLS sources read the other way round. The
+ * reference is the pictures', and the arrival's when only that is steady to A/5 before the step and the pictures did not step
+ * with it: until the program offset or the pictures move, then the pictures' again (only the answer at the reference).
  * State              input                                                     becomes
  * any                the source is opened again                                NONE, all forgotten
  * NONE               such a step back, no reference right before it, but one   OPEN: only the answer at the reference counts
@@ -590,26 +600,28 @@ static int cmp_i64(const void *a, const void *b)
  * Not covered: a step back below 150 ms alone */
 
 /* a reading, at most one every TL_SKEW_US of picture time; 1 = stored */
-static int skew_add(TlStream *s, int64_t d, int64_t v)
+static int skew_add(TlStream *s, int64_t d, int64_t w, int64_t v)
 {
     if (d == AV_NOPTS_VALUE || (s->skew_n && v - s->skew[0].v < TL_SKEW_US))
         return 0;
     memmove(s->skew + 1, s->skew, (TL_SKEW_N - 1) * sizeof(*s->skew));
     s->skew[0].d = d;
+    s->skew[0].w = w;
     s->skew[0].v = v;
     s->skew_rep  = s->rep_us;
     s->skew_n    = FFMIN(s->skew_n + 1, TL_SKEW_N);
     return 1;
 }
 
-/* the medians of the K blocks up to the picture time `end`, the newest first; 0 = one of them has too few readings */
-static int skew_blocks(const TlStream *s, int64_t end, int K, int64_t *m)
+/* the medians of the K blocks up to the picture time `end`, the newest first (wall: of the readings against the arrival);
+ * 0 = one of them has too few readings */
+static int skew_blocks(const TlStream *s, int64_t end, int K, int wall, int64_t *m)
 {
     int64_t v[TL_SKEW_N];
     int i = 0, j, n;
     for (j = 0; j < K; j++) {
         for (n = 0; i < s->skew_n && end - s->skew[i].v < (j + 1) * TL_BLK_US; i++)
-            v[n++] = s->skew[i].d;
+            v[n++] = wall ? s->skew[i].w : s->skew[i].d;
         if (n < TL_BLK_MIN)
             return 0;
         qsort(v, n, sizeof(*v), cmp_i64);
@@ -654,7 +666,10 @@ static int chk_on(const DemuxArgs *d, int si)
 
 int ptv_tl_in_question(const DemuxArgs *d, int si)
 {
-    return d->tl && si < d->tl->nst && d->tl->st[si].chk != TL_CHK_NONE;
+    const TlStream *s = d->tl && si < d->tl->nst ? &d->tl->st[si] : NULL;
+    if (!s || s->chk == TL_CHK_NONE)
+        return 0;
+    return s->chk == TL_CHK_OPEN && av_gettime_relative() - s->chk_open < TL_CHK_WAIT ? 2 : 1;
 }
 
 /* a repair by us that is the stream's own relabel, or the taking back of one: the sync check follows it (as T-476) */
@@ -677,10 +692,10 @@ static void chk_again(const PtvTimeline *t, TlStream *s)
 
 /* its place against the pictures over the blocks up to the picture time `end`; returns how steady it is (the farthest block
  * from it, us), INT64_MAX = no place */
-static int64_t chk_place(const TlStream *s, int64_t end, int64_t *ref)
+static int64_t chk_place(const TlStream *s, int64_t end, int wall, int64_t *ref)
 {
     int64_t m[TL_BLK_REF];
-    if (!skew_blocks(s, end, TL_BLK_REF, m))
+    if (!skew_blocks(s, end, TL_BLK_REF, wall, m))
         return INT64_MAX;
     qsort(m, TL_BLK_REF, sizeof(*m), cmp_i64);
     *ref = (m[TL_BLK_REF / 2 - 1] + m[TL_BLK_REF / 2]) / 2;
@@ -707,7 +722,7 @@ static void tl_event(PtvTimeline *t)
          * be is for the step to say (chk_step), as for every other place: at the least tolerance a source of 170 ms per PES
          * lost its place by the luck of its phase (vt-t636o: 37 ms of 30, the step -3 s) */
         if (s->chk == TL_CHK_NONE && !s->chk_moved && s->skew_n &&
-            (dev = chk_place(s, s->skew[0].v, &ref)) <= chk_tol_stay(INT64_MAX)) {
+            (dev = chk_place(s, s->skew[0].v, 0, &ref)) <= chk_tol_stay(INT64_MAX)) {
             s->chk_keep     = ref;
             s->chk_keep_dev = dev;
             s->chk_keep_v   = s->skew[0].v;
@@ -754,10 +769,21 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t)
     t->chk_vs  = d->vstream;
 }
 
-/* a stream moved against the pictures by js; end = v_run at its arrival if it may have been a relabel, else AV_NOPTS_VALUE */
-static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int64_t end)
+/* T-686: the arrival no longer tells (the program offset or the pictures moved): the pictures' reference again, only for the
+ * answer at it, if it is steady enough for the step as it is then; the audio thread's "repeats" still counts */
+static void chk_wall_off(TlStream *s)
+{
+    s->chk_wall  = 0;
+    s->chk_rough = 1;
+}
+
+/* a stream moved against the pictures by js, of it jv = their own step; end = v_run at its arrival if it may have been a
+ * relabel, else AV_NOPTS_VALUE */
+static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int64_t jv, int64_t end)
 {
     TlStream *s = &t->st[si];
+    if (s->chk == TL_CHK_OPEN && s->chk_wall && jv)
+        chk_wall_off(s);                       /* also where the sound stepped with them (js 0) */
     if (!js || s->chk == TL_CHK_UNANSWERED || (s->chk == TL_CHK_NONE && llabs(js) < TL_CHK_MIN))
         return;
     chk_settled(t, s);
@@ -770,12 +796,17 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
          * from before, no relabel, however steady it was between the two */
         int back = s->chk_moved && (s->chk_moved > 0) != (js > 0);
         int same = back || !s->chk_moved;
-        int64_t dev = chk_place(s, end, &s->chk_ref);
+        int64_t dev = chk_place(s, end, 0, &s->chk_ref);
+        s->chk_dev   = dev;
+        s->chk_k     = t->k_us;
+        s->chk_wall  = !back && !jv && dev > chk_tol(js) && dev != INT64_MAX &&
+                       chk_place(s, end, 1, &s->chk_wref) <= chk_tol(js);
         s->chk_s     = js;
         s->chk_clk   = s->clk_ref;
         s->chk_moved = 0;
-        s->chk_stay  = back || dev > chk_tol(js);
-        back        |= dev > chk_tol_stay(js);     /* none, or not the one to go back to: the kept one */
+        s->chk_rough = 0;
+        s->chk_stay  = !s->chk_wall && (back || dev > chk_tol(js));
+        back        |= !s->chk_wall && dev > chk_tol_stay(js);     /* none, or not the one to go back to: the kept one */
         if (back && !(same && s->chk_keep_ok && s->chk_keep_dev <= chk_tol_stay(js) && end >= s->chk_keep_v &&
                              end - s->chk_keep_v <= TL_CHK_MAX && s->rep_us == s->chk_keep_rep && !s->mute && !s->mute_old)) {
             chk_unanswered(d, t, si, "no steady place against the pictures before it");
@@ -784,6 +815,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         if (back)
             s->chk_ref = s->chk_keep;
         s->chk = TL_CHK_OPEN;
+        s->chk_open = av_gettime_relative();
         s->ask0 = 0;
     } else {
         int64_t m = s->chk_moved + js;
@@ -815,8 +847,11 @@ static int64_t ask_last(const DemuxArgs *d, int si, _Atomic int64_t *v)
 static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
 {
     TlStream *s = &t->st[si];
-    int64_t m[TL_BLK_ANS], S = s->chk_s;
+    int64_t m[TL_BLK_ANS], p[TL_BLK_ANS], S = s->chk_s, ref;
     int stay, judged = 1;
+    if (s->chk_wall && t->k_us != s->chk_k)
+        chk_wall_off(s);
+    ref = s->chk_wall ? s->chk_wref : s->chk_ref;
     if (s->ask0 && !s->chk_stay) {
         int64_t jd = ask_last(d, si, g_rl_judged), tw = ask_last(d, si, g_rl_twice);
         if (tw == s->ask && s->ask == s->ask0 && s->ask_us == S) {
@@ -831,21 +866,35 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
             s->chk_stay = 1;                   /* one of several steps: the sum is no proven relabel */
         judged = jd >= s->ask;
     }
-    if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, m))
+    if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, s->chk_wall, m))
         return 0;
-    stay = skew_at(m, TL_BLK_ANS, s->chk_ref, chk_tol_stay(S));
-    if (!stay && (s->chk_stay || !judged))
+    stay = skew_at(m, TL_BLK_ANS, ref, chk_tol_stay(S));
+    if (!stay && (s->chk_stay || s->chk_rough || !judged))
         return 0;
-    if (!stay && !(skew_at(m, TL_BLK_ANS, s->chk_ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
+    if (stay && s->chk_rough && s->chk_dev > chk_tol_stay(S))
         return 0;
+    if (!stay && !(skew_at(m, TL_BLK_ANS, ref + S, chk_tol(S)) && llabs(s->rep_us - s->rep_big - S) <= 2000000))
+        return 0;
+    /* T-686: a stall or a drained backlog of just S moves the arrival, not the pictures: they are rough here, but must lie
+     * nearer to the same place; else no answer */
+    if (s->chk_wall && llabs(S) >= TL_CHK_MIN) {
+        int64_t a = 0;
+        int j;
+        if (!skew_blocks(s, t->v_run, TL_BLK_ANS, 0, p))
+            return 0;
+        for (j = 0; j < TL_BLK_ANS; j++)
+            a += (p[j] - s->chk_ref) / TL_BLK_ANS;
+        if (stay ? llabs(a) >= llabs(a - S) : llabs(a - S) >= llabs(a))
+            return 0;
+    }
     s->chk = TL_CHK_NONE;
     t->ev_n++;
     av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d event #%"PRId64" (stream %d): its step %+.3f s was %s — labels %+.0f ms off "
-           "their place against the pictures %.1f s after the last event (repair now %+.3f s)\n", d->rsync_slot, t->ev_n, si,
+           "their place against %s %.1f s after the last event (repair now %+.3f s)\n", d->rsync_slot, t->ev_n, si,
            S / 1e6, !stay ? "a relabel, repaired on the stream" : s->chk_stay ?
            "back to its place from before the last event, labels stay as sent" : llabs(S) < TL_CHK_MIN ?
            "taken back, labels stay as sent" : s->chk_isret ?
-           "a repair taken back, its labels had returned" : "sound sent twice, labels stay as sent", (m[0] - s->chk_ref) / 1e3,
+           "a repair taken back, its labels had returned" : "sound sent twice, labels stay as sent", (m[0] - ref) / 1e3, s->chk_wall ? "their arrival" : "the pictures",
            (t->v_run - s->chk_v) / 1e6, (s->rep_us - (stay ? 0 : S)) / 1e6);
     return stay ? 0 : -S;
 }
@@ -857,7 +906,7 @@ static void chk_small_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t d
     for (i = 0; i < t->nst; i++) {
         chk_again(t, &t->st[i]);
         if (i != d->vstream && (i == si || si == d->vstream) && dev > silence + tol_us(&t->st[si]))
-            chk_step(d, t, i, i == si ? dev : -dev, AV_NOPTS_VALUE);
+            chk_step(d, t, i, i == si ? dev : -dev, i == si ? 0 : dev, AV_NOPTS_VALUE);
     }
 }
 
@@ -887,13 +936,13 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
             else if (t->held[j].path == 0 && t->held[j].s_us != AV_NOPTS_VALUE) {
                 s->chk_gone = 0;               /* used up by this packet, not by the step behind it */
                 if (s->chk == TL_CHK_NONE)
-                    skew_add(s, t->held[j].skew, t->held[j].v);
+                    skew_add(s, t->held[j].skew, t->held[j].s_us - t->held[j].wc, t->held[j].v);
             }
         }
         if (s->dense && i != vs && !prog_event && !(s->chk == TL_CHK_OPEN && (s->mute || s->mute_old))) {
             if (s->chk == TL_CHK_NONE)
                 s->chk_isret = s->chk_ret != 0;
-            chk_step(d, t, i, (s->chk_ret ? s->chk_ret : chk_own(t, i)) - jv, s->chk_new ? end : AV_NOPTS_VALUE);
+            chk_step(d, t, i, (s->chk_ret ? s->chk_ret : chk_own(t, i)) - jv, jv, s->chk_new ? end : AV_NOPTS_VALUE);
         }
         s->ask_mark = NULL;
         if (s->chk_new && !s->chk_ret && s->chk == TL_CHK_OPEN && g_rlcheck) {
@@ -2267,7 +2316,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
                 rep_neutral(d, si, rp);
                 if (s->chk == TL_CHK_NONE)
                     s->chk_isret = 1;
-                chk_step(d, t, si, rp, t->v_run);
+                chk_step(d, t, si, rp, 0, t->v_run);
             }
         }
     }
@@ -2364,7 +2413,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         s->near_wc = 0;
         clk_learn(d, t, si, s_us, nw);
     }
-    if (skew_add(s, tl_skew(d, t, pkt, s_us), t->v_run)) {
+    if (skew_add(s, tl_skew(d, t, pkt, s_us), s_us - nw, t->v_run)) {
         int64_t rp = s->chk == TL_CHK_OPEN ? chk_answer(d, t, si) : 0;
         if (rp) {
             int j;
@@ -2376,8 +2425,10 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             s_us          += rp;
             s->clk_ref     = s->chk_clk;           /* on its place against the program clock from before the step */
             s->clk_cand_wc = 0;
-            for (j = 0; j < s->skew_n; j++)        /* the readings are of labels now moved */
+            for (j = 0; j < s->skew_n; j++) {      /* the readings are of labels now moved */
                 s->skew[j].d += rp;
+                s->skew[j].w += rp;
+            }
             s->skew_rep = s->rep_us;
         }
     }

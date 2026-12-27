@@ -1093,7 +1093,8 @@ static void synchk_update(AudioState *a, int64_t now)
                       atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
                       atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) +
                       atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed) -
-                      atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed)) / 1000);   /* T-486, T-488 */
+                      atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed) -
+                      ptv_lag_flight_us(a->dbg_in, a->dbg_k, now)) / 1000);   /* T-486, T-488, T-689 */
         /* 2.2.1 T-488: the averaged sensor agrees with the verdict from here on (single input, steps armed): its reading
          * now (before any step re-seeds it) minus the verdict's. After a step both move by the step (the [PTV-ANCHOR]
          * algebra), so the corrector reads 0 where the check left the track in sync, +R where it read R in the band */
@@ -1467,7 +1468,7 @@ static int audio_drain_fg(AudioState *a)
             int     afs_rec = a->afs ? afs_content_at(a, filt->pts, &afs_c, &a->afs_tag) : 0;
             int     afs_got = afs_rec > 0;
             if (afs_rec >= 0 && a->afs && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)          /* 2.4 T-656 */
-                atomic_store_explicit(&g_rsx.chk_air[a->dbg_k], a->afs_tag.mon.chk, memory_order_relaxed);
+                atomic_store_explicit(&g_rsx.chk_air[a->dbg_k], !!a->afs_tag.mon.chk, memory_order_relaxed);
             if (afs_got && a->afs_tag.gen != a->afs_seen_gen) {   /* 2.4 T-643: the writer edited the labels: re-seed */
                 a->afs_seen_gen = a->afs_tag.gen;
                 a->rs_ma_seed   = 0;
@@ -1632,12 +1633,22 @@ static int audio_drain_fg(AudioState *a)
                     }
                     a->rs_ma_ema = a->rs_ma_res + step_us - a->rl_neutral_us;   /* T-087: relabels judged by content */
                 }
-                atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
                 nowr = av_gettime_relative();
+                atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
+                if (a->multiview && (a->afs || a->af_out_set)) {                           /* T-689: the lag in ma_ema */
+                    int64_t lg = a->afs ? hs : a->af_lag - (a->rs_pend_at ? a->rs_pend_us : 0);
+                    atomic_store_explicit(&g_rsx.ma_lag[a->dbg_k], lg, memory_order_relaxed);
+                    atomic_store_explicit(&g_rsx.ma_lag_set[a->dbg_k], 1, memory_order_relaxed);
+                    if (llabs(atomic_load_explicit(&g_rsx.mv_lag[a->dbg_in], memory_order_relaxed) - lg) < 10000)
+                        atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], 0, memory_order_relaxed);
+                    else if (!atomic_load_explicit(&g_rsx.lag_diff_wc[a->dbg_k], memory_order_relaxed))
+                        atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], nowr, memory_order_relaxed);
+                }
                 atomic_store_explicit(&g_rsx.ma_wall[a->dbg_k], nowr, memory_order_relaxed);
                 /* pre14 corrector: one evaluation per emitted frame, immediately after this
                  * frame's m_a publish (R is current, and rs_slip_us above is this frame's). */
                 if (!a->afs) {                                /* 2.4 T-643: the corrector stays off under AFS */
+                    int mvwait = atomic_load_explicit(&g_rsx.mv_wait, memory_order_acquire);   /* T-681: before the average */
                     RsyncTrackR rr = rsync_track_R(a, nowr);
                     rscorr_update(a, &rr,
                                   av_rescale(filt->nb_samples, 1000000, a->out_rate), nowr);
@@ -1662,7 +1673,7 @@ static int audio_drain_fg(AudioState *a)
                             a->reanch_wc = 0;                     /* window closed — never fires late */
                         } else if (llabs(a->reanch_step_us) < PTV_REANCH_CAP_US &&
                                    ++a->reanch_frames >= PTV_REANCH_MIN_FR &&
-                                   rr.valid && llabs(rr.R_us) > PTV_REANCH_BAND_US) {
+                                   rr.valid && !mvwait && llabs(rr.R_us) > PTV_REANCH_BAND_US) {
                             /* fix round (F1 follow-up): MULTI-STEP inside the one window — a seam's
                              * video-side ledger edit can land AFTER the first step (measured: the
                              * one-shot fired 4ms post-rebuild, the video [PTV-DISCONT] absorb landed
@@ -1729,7 +1740,7 @@ static int audio_drain_fg(AudioState *a)
                         int64_t ev = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in],  memory_order_relaxed);
                         int64_t ea = atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) -
                                      atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed);   /* T-480 */
-                        int64_t dm = mv - a->rs_ma_ema;
+                        int64_t dm = mv - a->rs_ma_ema - ptv_lag_flight_us(a->dbg_in, a->dbg_k, nowr);   /* T-689 */
                         int64_t cal = atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed);   /* T-488 */
                         a->rs_log_last = nowr;
                         av_log(NULL, AV_LOG_INFO,
@@ -3958,7 +3969,7 @@ static int audio_push(AudioState *a, AVFrame *frame)
         if (ts == AV_NOPTS_VALUE)
             return 0;
         a->dbg_last_src = ts;
-        frame->opaque = a->afs_step ? a : NULL;    /* T-656: on the frame, a format switch parks frames before the ring */
+        frame->opaque = (void *)(intptr_t)a->afs_step;    /* T-656: on the frame, a format switch parks frames before the ring */
         return audio_feed(a, frame);
     }
     /* Audio anchors to the FIRST VIDEO frame (h0, set by the video decode thread) so
@@ -4508,7 +4519,7 @@ void *audio_thread(void *arg)
         if (pkt && (pkt->flags & PTV_PKT_FLAG_ASK))
             a->rl_ask_new = (intptr_t)pkt->opaque;   /* T-663: likewise */
         if (pkt)
-            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP);   /* T-656: all its frames are received below; the AAC, AC-3
+            a->afs_step = !!(pkt->flags & PTV_PKT_FLAG_STEP) + !!(pkt->flags & PTV_PKT_FLAG_OPEN);   /* T-656: all its frames are received below; the AAC, AC-3
                                                                  * and MPEG decoders hold none back (one that does: Opus,
                                                                  * at most one frame carries its successor's) */
         ret = avcodec_send_packet(a->dec, pkt);

@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.4.0-pre2"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.0-pre3"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -1002,8 +1002,10 @@ void vring_put(VOutRing *r, int64_t src_us, int64_t out_us)
 /* 2.0.0 T-342: ptv_vmap_lookup's contract on a multiview slot's ring (the slot's displayed content -> mosaic output
  * time): 1 = the cell has shown content at or after c_us (*out_us = c_us on the timeline of the first such frame,
  * *gap_us = how far past c_us it lies), 0 = not yet (or only the newest frame: wait for one more), -1 = c_us is older
- * than everything held by > 1 s */
-int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us)
+ * than everything held by > 1 s. pic_us (T-687, or NULL): where what belongs to a picture goes: with its own, or with the first
+ * shown after it if the slot skipped that one (a source faster than the mosaic) — *out_us counted back from there puts it on
+ * the picture before (25p in 29.97: -40 ms) */
+int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t *pic_us)
 {
     int64_t cnt, k;
     int hit = -1, newest, ret;
@@ -1022,6 +1024,11 @@ int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us)
         ret = -1;
     else {
         *out_us = r->out[hit] - (r->src[hit] - c_us);
+        if (pic_us) {
+            int p = (int)((r->n - 1 - k) % PTV_VRING);
+            *pic_us = k == cnt ? *out_us : c_us - r->src[p] < r->src[hit] - c_us ?
+                      FFMIN(r->out[p] + c_us - r->src[p], r->out[hit]) : r->out[hit];
+        }
         *gap_us = r->src[hit] - c_us;
         ret = 1;
     }

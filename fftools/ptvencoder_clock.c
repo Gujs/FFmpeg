@@ -825,7 +825,7 @@ static int cc_vq_release(CcCtx *c, int force)
     while (k < c->nvq) {
         CcEvent *ev = &c->vq[k];
         int64_t o = AV_NOPTS_VALUE, gap = 0;
-        int r = c->vring ? vring_shown(c->vring, ev->src_us - ev->vm_delay_us, &o, &gap)   /* T-396: the slot's cell */
+        int r = c->vring ? vring_shown(c->vring, ev->src_us - ev->vm_delay_us, &o, &gap, NULL)   /* T-396: the slot's cell */
                          : ptv_vmap_lookup(ev->src_us - ev->vm_delay_us, &o, &gap);   /* T-318/T-312: on the caption's own frame */
         if (r == 0 && !force)
             break;
@@ -2341,9 +2341,10 @@ void *output_thread(void *arg)
              * the exact-rational axis (the mux pts axis; the integer tick would re-import the
              * ~10ppm EXACTTICK drift into the sensor). EMA ≈ 30s of ticks. Single-input master
              * rung only; multiview (passthrough) never reaches this block. */
-            if (g_rsync_sense && v->is_master && ptv_src_holding())
+            if (g_rsync_sense && v->is_master && ptv_src_holding()) {
                 rs_mv_seed = 0;                 /* 2.0.0-pre4: re-seed at the first post-hold frame */
-            else if (g_rsync_sense && v->is_master && src_ts != AV_NOPTS_VALUE) {
+                atomic_store_explicit(&g_rsx.mv_wait, 1, memory_order_release);
+            } else if (g_rsync_sense && v->is_master && src_ts != AV_NOPTS_VALUE) {
                 int64_t out_us = v->out_fps.num > 0
                     ? av_rescale(vpts, 1000000LL * v->out_fps.den, v->out_fps.num)
                     : vpts * v->tick_dur_us;
@@ -2366,6 +2367,10 @@ void *output_thread(void *arg)
                     rs_mv_rel = out_us > 0 ? out_us : 1;
                 else if (rs_mv_rel > 0 && out_us - rs_mv_rel < 1000000)
                     ;
+                else if (!rs_mv_seed && rs_mv_adv != out_us)
+                    ;       /* 2.4.0-pre3 T-681: seed on a picture where it is first shown, never on a repeat: a damaged
+                             * source gives a picture now and then after a gap, one held 370 ms seeded the average that
+                             * much off (NATiV: lipsync= +338 ms decaying over 80 s, in sync on air) */
                 else {
                     rs_mv_rel = 0;
                     {   /* 2.0.0-pre9.6 (T-075): smooth m_v − house_skew only — the same split as the audio
@@ -2382,6 +2387,7 @@ void *output_thread(void *arg)
                     atomic_store_explicit(&g_rsx.mv_ema[0], rs_mv_ema, memory_order_relaxed);
                     atomic_store_explicit(&g_rsx.mv_wall[0], av_gettime_relative(), memory_order_relaxed);
                 }
+                atomic_store_explicit(&g_rsx.mv_wait, !rs_mv_seed, memory_order_release);
             }
         }
         if (v->is_master)

@@ -271,6 +271,7 @@ typedef struct DlvGate {
 #define PTV_PKT_FLAG_CC_ONLY (1 << 21)    /* 2.1 T-326: the EIA-608 data of a corrupt-discarded video packet (A53 side data);
                                            * dts = its dts step after the previous video packet, pts = its pts - dts */
 #define PTV_PKT_FLAG_STEP (1 << 22)       /* 2.4 T-656 (AFS): a step of this audio packet's labels is not answered */
+#define PTV_PKT_FLAG_OPEN (1 << 24)       /* 2.4 T-686 (AFS): ... yet, it may still be: these labels are no lateness */
 #define PTV_PKT_FLAG_ASK (1 << 23)        /* 2.4 T-663 (AFS): the first packet after a step back that goes out as sent: does the
                                            * sound repeat? pkt->opaque = PTV_ASK(question, the step back in us) */
 #define PTV_ASK(id, us) ((void *)(intptr_t)((id) << 24 | (us)))     /* us < 16 s */
@@ -345,6 +346,7 @@ typedef struct VOutRing {
 typedef struct RsyncSense {
     _Atomic int64_t mv_ema[PTV_MAX_INPUT];  /* per-slot video EMA(out−src) µs (compositor / master rung writes) */
     _Atomic int64_t mv_wall[PTV_MAX_INPUT]; /* wall µs of the slot's last video sample (freshness) */
+    _Atomic int     mv_wait;                /* single input, T-681: mv_ema is from before a gap, its new seed not taken yet */
     _Atomic int64_t ev_us[PTV_MAX_INPUT];   /* per-slot video label-edit ledger E_v (µs, slot's demux writes) */
     _Atomic int64_t ma_ema[PTV_MAX_AUDIO];  /* per-track audio EMA (audio threads write) */
     _Atomic int64_t ma_wall[PTV_MAX_AUDIO]; /* wall µs of the last audio sample */
@@ -372,6 +374,11 @@ typedef struct RsyncSense {
      * track and act on drift only (rc6's "the slow corrector keeps drift only"). Before: lipsync= read every step as an
      * error of its own size and the corrector steered it back out at the next dwell (TruBLU: −4 s in 8 h on air) */
     _Atomic int64_t cal_us[PTV_MAX_AUDIO];
+    /* 2.4.0-pre3 T-689 (a mosaic slot): the slot's lag in mv_ema / the lag in ma_ema and since
+     * when the two differ (the audio thread, every frame; 0 = they agree) — picture and sound take a lag step at the same
+     * place of the output, their threads get there at different times */
+    _Atomic int64_t mv_lag[PTV_MAX_INPUT], ma_lag[PTV_MAX_AUDIO], lag_diff_wc[PTV_MAX_AUDIO];
+    _Atomic int     mv_lag_set[PTV_MAX_INPUT], ma_lag_set[PTV_MAX_AUDIO];
     int             n_a;                    /* transcoded tracks wired (pre16: = n_audio ALWAYS, mv included) */
     int             a_in[PTV_MAX_AUDIO];    /* track → input slot map (stats printers; plain int,
                                              * set in transcode() before threads spawn) */
@@ -451,7 +458,7 @@ typedef struct AfsMon {
     int64_t tlev, epoch;            /* the input's timeline events, windows opened */
     int     nov;                    /* erases without a relabel verdict so far */
     int     rlp;                    /* a relabel verdict is pending */
-    int     chk;                    /* T-656: a step of its labels is not answered */
+    int     chk;                    /* T-656: a step of its labels is not answered; 2 = it may still be (T-686) */
 } AfsMon;
 
 /* ... and the reader's record of one output frame, silent ones too (the values of the last sound on air then): with a
@@ -1328,7 +1335,7 @@ typedef struct AudioState {
     int64_t          rl_n;                            /* bins written so far */
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
-    int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded */
+    int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded; 2 = _OPEN too */
     int              rl_armed;                        /* a flagged packet was sent: the next frame starts the seam */
     int              rl_pend;                         /* 1 = demux erase pending, 2 = graph-door (AGLUE) erase pending */
     int64_t          rl_ask_new, rl_ask;              /* 2.4 T-663: PTV_ASK of a packet sent / of the pending seam; 0 = none */
@@ -2424,7 +2431,7 @@ int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs)
 void ptv_tl_free(PtvTimeline **t);
 int  ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt);
 void ptv_tl_cut(DemuxArgs *d, int64_t cut_us);
-int  ptv_tl_in_question(const DemuxArgs *d, int si);
+int  ptv_tl_in_question(const DemuxArgs *d, int si);      /* 0 = no, 2 = its answer is still to come (T-686), 1 = else */
 int  ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt);
 void ptv_rsync_post_edit(DemuxArgs *d, int s, int64_t delta_us);
 void ptv_vwait_rebase(DemuxArgs *d, int64_t from_us, int64_t old_end_us, int64_t open_wc, int64_t open_pos,
@@ -2445,6 +2452,7 @@ void ptv_print_log_legend(void);
  * Both write "" when the field is absent. */
 void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx);
 void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in);
+int64_t ptv_lag_flight_us(int in, int k, int64_t now_us);
 void ptv_stats_corr(char *buf, size_t size, int force_idx);
 void ptv_stats_conv(char *buf, size_t size, int64_t now_us, int force_idx);
 /* 1.0.1-pre17: the pre14 stale-track corrector watchdog, shared by both cadence owners —
@@ -2454,7 +2462,7 @@ void ptv_stats_conv(char *buf, size_t size, int64_t now_us, int force_idx);
 void rscorr_stale_watchdog(int64_t now);
 /* ptvencoder.c */
 void vring_put(VOutRing *r, int64_t src_us, int64_t out_us);
-int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us);
+int vring_shown(VOutRing *r, int64_t c_us, int64_t *out_us, int64_t *gap_us, int64_t *pic_us);
 int vring_lookup(VOutRing *r, int64_t want_src, int64_t out_hint, int64_t *out_v, int64_t *matched_src);   /* out_hint: AV_NOPTS_VALUE = none (T-486) */
 
 #endif /* FFTOOLS_PTVENCODER_H */

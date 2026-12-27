@@ -536,9 +536,11 @@ void ptv_print_log_legend(void)
         "                 at start, the encoder exits; 'failed ... exiting\n"
         "                 4' = no memory or a filter failed while running, the supervisor restarts the channel (at\n"
         "                 the end of the run only 'this audio track ends'); 'sound came after its\n"
-        "                 place on air \xe2\x80\x94 dropped' = late sound (10 s count); 'the source sends this sound\n"
+        "                 place on air \xe2\x80\x94 dropped' = late sound (10 s count, 10 min while SILENT ON AIR); 'the source sends this sound\n"
         "                 late' = it keeps coming after its pictures: the track is read that much later (at most\n"
-        "                 3 s), the output waits for it, lip sync stays; 'the sound moved to its place in one\n"
+        "                 3 s), the output waits for it, lip sync stays; 'SILENT ON AIR' = over 80 %% of a minute's\n"
+        "                 sound came too late and under 10 %% was played (one line; 'no longer silent' ends it): the\n"
+        "                 source is at fault or muxes its sound over 3 s late; 'the sound moved to its place in one\n"
         "                 faded step' = the program delay or the slot's lag stepped, or the sound was off its place by\n"
         "                 more than the labels' jitter (N so far; at most one line per 10 s); 'too much sound waited\n"
         "                 for its place' (60 s or 8192 frames) = the oldest is dropped; 'a frame not in the graph's input format' =\n"
@@ -861,6 +863,20 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
     }
 }
 
+/* 2.4.0-pre3 T-689: the part of track k's reading that is a slot's lag step only one side has reached yet. The picture's
+ * side takes a step at its tick, the sound's when its next frame comes: a status line in between read a one-picture step
+ * as lip sync (live MV_2x2_RAV: -33 ms, 116 of 3878 lines; the steps keep the status line's 10 s rhythm). The two
+ * apart for 3 s, however many steps in it, are no step under way: read in full */
+int64_t ptv_lag_flight_us(int in, int k, int64_t now_us)
+{
+    int64_t wc = atomic_load_explicit(&g_rsx.lag_diff_wc[k], memory_order_relaxed), d;
+    if (!atomic_load_explicit(&g_rsx.mv_lag_set[in], memory_order_relaxed) ||
+        !atomic_load_explicit(&g_rsx.ma_lag_set[k], memory_order_relaxed) || (wc && now_us - wc >= 3000000))
+        return 0;
+    d = atomic_load_explicit(&g_rsx.mv_lag[in], memory_order_relaxed) - atomic_load_explicit(&g_rsx.ma_lag[k], memory_order_relaxed);
+    return llabs(d) < 10000 ? 0 : d;                 /* less than any picture: no step, never hidden */
+}
+
 /* 1.0.1-pre16.1 (owner-directed): per-INPUT lipsync fragment for the mv line's inN: groups —
  * the mv stats line already carries per-input segments, so the sensor reading belongs inside
  * them rather than in a separate combined token. Emits this input's track reading(s) (same R
@@ -895,7 +911,7 @@ void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in)
                                                                     * clock of its own is the stream's timing, not desync
                                                                     * (the corrector's R_us; rc5/rc6 read +10313001 ms
                                                                     * in sync on aflip60 — sync_check's PIN would restart) */
-            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma) / 1000));
+            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma - ptv_lag_flight_us(in, ki, now_us)) / 1000));
         } else
             nn += snprintf(buf + nn, size - nn, "--");
     }

@@ -5,6 +5,32 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.0-pre3 — 2.4.0-pre2 + a lasting step of the sound's labels answered on real sources (T-686), a silent track says so (T-685)
+
+T-686 and T-685 change only `PTV_AFS=1`; T-687 changes mosaics on both audio paths.
+
+**T-686: a lasting step back of the sound's labels alone was often never repaired** (the known limit of pre2: sound off by the
+step, or silent). Whether such a step is a relabel or sound sent twice was read from the sound's label against the latest
+picture's. Broadcast muxes send big pictures slowly, so that reading wanders by 100-300 ms and gave no answer; against its
+own arrival the sound's label is steady to a few ms. Now the arrival answers where only it is steady, and only when the
+pictures agree. Such a step is repaired about 7 s after it. While the question is open (10 s at most) the sound's lateness
+adds no delay to the output.
+
+**T-685: a track that is silent because all its sound comes too late says so:** one line `[PTV-AFS] aK(inN) SILENT ON AIR` when
+over 80 % of a minute's sound was dropped as late and under 10 % was played, one when sound is played again. The 10 s "came
+after its place" line comes every 10 min meanwhile.
+
+**T-687: a DVB subtitle or its clear in a mosaic went out one source picture early** when the slot had skipped its own picture
+(a source faster than the mosaic, 25p in 29.97: -40 ms). It now goes out with the first picture shown after it.
+Also on a single input: a copied packet with the same time stamp as the one before it (within 1 ms) goes out one tick later; it was
+dropped as late before.
+
+**T-681, T-689: `lipsync=` showed an error the output did not have** (both audio paths). T-681, single input: after a gap on a
+damaged source the average could re-start on a picture held on screen: up to +433 ms, fading over 80 s; it re-starts on a freshly
+shown picture now, as in a mosaic. Without `PTV_AFS=1` the slow corrector and the step after an audio format change read the same
+average, so they no longer act on that false error either. T-689, mosaic (log only): a slot faster or slower than the mosaic
+steps by one picture now and then; the line printed between the picture's step and the sound's read -33 ms.
+
 ## 2.4.0-pre2 — 2.4.0-pre1 + a mosaic slot with late sound is not silent any more (T-683)
 
 Changes only `PTV_AFS=1`.

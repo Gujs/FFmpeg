@@ -337,9 +337,10 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
             ps->dup_real = atomic_load_explicit(&g_dup_out_us, memory_order_relaxed);
         }
         if (out->dts != AV_NOPTS_VALUE) {
-            if (d->pass[pi].last_dts != AV_NOPTS_VALUE && out->dts <= d->pass[pi].last_dts && vm_out_us != AV_NOPTS_VALUE &&
-                !d->pass[pi].is_scte) {
-                /* SCTE-35 is always sent (T-335: two cues released on the same frame shared its stamp) */
+            if (d->pass[pi].last_dts != AV_NOPTS_VALUE && vm_out_us != AV_NOPTS_VALUE && !d->pass[pi].is_scte &&
+                out->dts < d->pass[pi].last_dts - av_rescale_q(1000, AV_TIME_BASE_Q, d->pass[pi].in_tb)) {
+                /* SCTE-35 is always sent (T-335: two cues released on the same frame shared its stamp). T-687: nor is a
+                 * packet on the same picture as the last one late (a subtitle and its clear): just behind it, below */
                 d->vm_late++;                    /* 2.0.0 T-100: stamped behind what is on the wire: its moment passed */
                 if (d->pass[pi].sil)
                     pass_lock_give(d);
@@ -405,9 +406,9 @@ static void park_drain(DemuxArgs *d, int force)
 /* where the video showed content c_us: the single-input record, or (2.0.0 T-342) this multiview slot's own ring. 2.3 v2:
  * only the sparse copies wait here on a single input (subtitles, teletext, SCTE-35: they belong to a picture, and the
  * frame sync moves D at the picture — a slip, a resync — after their read); the dense copies ride the program map */
-static int copy_shown(DemuxArgs *d, int64_t c_us, int64_t *out_us, int64_t *gap_us)
+static int copy_shown(DemuxArgs *d, int64_t c_us, int64_t *out_us, int64_t *gap_us, int sub)
 {
-    return d->mv_vring ? vring_shown(d->mv_vring, c_us, out_us, gap_us) : ptv_vmap_lookup(c_us, out_us, gap_us);
+    return d->mv_vring ? vring_shown(d->mv_vring, c_us, out_us, gap_us, sub ? out_us : NULL) : ptv_vmap_lookup(c_us, out_us, gap_us);
 }
 
 static void vwait_drain(DemuxArgs *d, int force)
@@ -422,7 +423,7 @@ static void vwait_drain(DemuxArgs *d, int force)
         while (k < ps->nvwait) {
             AVPacket *p = ps->vwait[k];
             int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts, o = AV_NOPTS_VALUE, gap = 0;
-            int r = ts == AV_NOPTS_VALUE ? -1 : copy_shown(d, av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q), &o, &gap);
+            int r = ts == AV_NOPTS_VALUE ? -1 : copy_shown(d, av_rescale_q(ts, ps->in_tb, AV_TIME_BASE_Q), &o, &gap, !scte && !ps->gated);
             if (r == 0 && !force && !scte && !d->mv_vring && !ps->gated) {
                 /* 2.0.0 T-378: a copy stamped far past the newest video the demux has READ is a corrupt timestamp — one
                  * bit-flipped DVB sub PTS (+1491 s, rich50b bitflip) waited for content that never came, and every
@@ -3928,8 +3929,9 @@ static void rate_estimator_feed(RateEstimator *e, int64_t c_now, int64_t w_now,
 
 int ptv_demux_dispatch(DemuxArgs *d, AVPacket *pkt)   /* 2.1 T-409: the timeline releases through here */
 {
-    if (ptv_tl_in_question(d, pkt->stream_index))
-        pkt->flags |= PTV_PKT_FLAG_STEP;                /* 2.4 T-656 */
+    int q = ptv_tl_in_question(d, pkt->stream_index);
+    if (q)
+        pkt->flags |= PTV_PKT_FLAG_STEP | (q == 2 ? PTV_PKT_FLAG_OPEN : 0);    /* 2.4 T-656, T-686 */
     return demux_dispatch(d, pkt);
 }
 
