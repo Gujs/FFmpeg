@@ -1056,6 +1056,10 @@ void *compositor_thread(void *arg)
                                                                          * decaying over 30 s after every lag step) */
                                 rs_mv_seed[k] = 1;
                                 rs_mv_ftk[k] = mv_tick_us(c, tick);
+                                if (llabs(tl_slot[k].real - atomic_load_explicit(&g_rsx.mv_lag[k], memory_order_relaxed)) > 1000 ||
+                                    !atomic_load_explicit(&g_rsx.mv_lag_wc[k], memory_order_relaxed))       /* T-689 */
+                                    atomic_store_explicit(&g_rsx.mv_lag_wc[k], now_us, memory_order_relaxed);
+                                atomic_store_explicit(&g_rsx.mv_lag[k], tl_slot[k].real, memory_order_relaxed);
                             } else if (fresh) {
                                 int64_t dt = av_clip64(mv_tick_us(c, tick) - rs_mv_ftk[k], 0, 500000);
                                 rs_mv_ema[k] += (m - rs_mv_ema[k]) * dt / 30000000;

@@ -863,6 +863,20 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
     }
 }
 
+/* 2.4.0-pre3 T-689: the part of track k's reading that is a slot's lag step only one side has reached yet. The picture's
+ * side takes a step at its tick, the sound's when its next frame comes: a status line in between read a one-picture step
+ * as lip sync (live MV_2x2_RAV: -33 ms, 116 of 3878 lines; the steps keep the status line's 10 s rhythm). Over 3 s it is
+ * no step under way: read in full */
+int64_t ptv_lag_flight_us(int in, int k, int64_t now_us)
+{
+    int64_t vw = atomic_load_explicit(&g_rsx.mv_lag_wc[in], memory_order_relaxed);
+    int64_t aw = atomic_load_explicit(&g_rsx.ma_lag_wc[k], memory_order_relaxed);
+    if (!vw || !aw || now_us - FFMAX(vw, aw) >= 3000000)
+        return 0;
+    return atomic_load_explicit(&g_rsx.mv_lag[in], memory_order_relaxed) -
+           atomic_load_explicit(&g_rsx.ma_lag[k], memory_order_relaxed);
+}
+
 /* 1.0.1-pre16.1 (owner-directed): per-INPUT lipsync fragment for the mv line's inN: groups —
  * the mv stats line already carries per-input segments, so the sensor reading belongs inside
  * them rather than in a separate combined token. Emits this input's track reading(s) (same R
@@ -897,7 +911,7 @@ void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in)
                                                                     * clock of its own is the stream's timing, not desync
                                                                     * (the corrector's R_us; rc5/rc6 read +10313001 ms
                                                                     * in sync on aflip60 — sync_check's PIN would restart) */
-            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma) / 1000));
+            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma - ptv_lag_flight_us(in, ki, now_us)) / 1000));
         } else
             nn += snprintf(buf + nn, size - nn, "--");
     }

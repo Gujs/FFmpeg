@@ -1093,7 +1093,8 @@ static void synchk_update(AudioState *a, int64_t now)
                       atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
                       atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) +
                       atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed) -
-                      atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed)) / 1000);   /* T-486, T-488 */
+                      atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed) -
+                      ptv_lag_flight_us(a->dbg_in, a->dbg_k, now)) / 1000);   /* T-486, T-488, T-689 */
         /* 2.2.1 T-488: the averaged sensor agrees with the verdict from here on (single input, steps armed): its reading
          * now (before any step re-seeds it) minus the verdict's. After a step both move by the step (the [PTV-ANCHOR]
          * algebra), so the corrector reads 0 where the check left the track in sync, +R where it read R in the band */
@@ -1634,6 +1635,13 @@ static int audio_drain_fg(AudioState *a)
                 }
                 atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
                 nowr = av_gettime_relative();
+                if (a->multiview && (a->afs || a->af_out_set)) {                           /* T-689: the lag in ma_ema */
+                    int64_t lg = a->afs ? hs : a->af_lag - (a->rs_pend_at ? a->rs_pend_us : 0);
+                    if (llabs(lg - atomic_load_explicit(&g_rsx.ma_lag[a->dbg_k], memory_order_relaxed)) > 1000 ||
+                        !atomic_load_explicit(&g_rsx.ma_lag_wc[a->dbg_k], memory_order_relaxed))
+                        atomic_store_explicit(&g_rsx.ma_lag_wc[a->dbg_k], nowr, memory_order_relaxed);
+                    atomic_store_explicit(&g_rsx.ma_lag[a->dbg_k], lg, memory_order_relaxed);
+                }
                 atomic_store_explicit(&g_rsx.ma_wall[a->dbg_k], nowr, memory_order_relaxed);
                 /* pre14 corrector: one evaluation per emitted frame, immediately after this
                  * frame's m_a publish (R is current, and rs_slip_us above is this frame's). */
@@ -1729,7 +1737,7 @@ static int audio_drain_fg(AudioState *a)
                         int64_t ev = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in],  memory_order_relaxed);
                         int64_t ea = atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed) -
                                      atomic_load_explicit(&g_rsx.eo_us[a->dbg_k], memory_order_relaxed);   /* T-480 */
-                        int64_t dm = mv - a->rs_ma_ema;
+                        int64_t dm = mv - a->rs_ma_ema - ptv_lag_flight_us(a->dbg_in, a->dbg_k, nowr);   /* T-689 */
                         int64_t cal = atomic_load_explicit(&g_rsx.cal_us[a->dbg_k], memory_order_relaxed);   /* T-488 */
                         a->rs_log_last = nowr;
                         av_log(NULL, AV_LOG_INFO,

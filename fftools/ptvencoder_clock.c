@@ -2366,6 +2366,10 @@ void *output_thread(void *arg)
                     rs_mv_rel = out_us > 0 ? out_us : 1;
                 else if (rs_mv_rel > 0 && out_us - rs_mv_rel < 1000000)
                     ;
+                else if (!rs_mv_seed && rs_mv_adv != out_us)
+                    ;       /* 2.4.0-pre3 T-681: seed on a picture where it is first shown, never on a repeat: a damaged
+                             * source gives a picture now and then after a gap, one held 370 ms seeded the average that
+                             * much off (NATiV: lipsync= +338 ms decaying over 80 s, in sync on air) */
                 else {
                     rs_mv_rel = 0;
                     {   /* 2.0.0-pre9.6 (T-075): smooth m_v − house_skew only — the same split as the audio
