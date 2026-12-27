@@ -1635,11 +1635,16 @@ static int audio_drain_fg(AudioState *a)
                 }
                 nowr = av_gettime_relative();
                 atomic_store_explicit(&g_rsx.ma_ema[a->dbg_k], a->rs_ma_ema, memory_order_relaxed);
-                if (a->multiview && (a->afs || a->af_out_set)) {                           /* T-689: the lag in ma_ema */
+                /* T-689: the lag in ma_ema. 2.4.0 T-674 / T-690: under AFS a single input's program delay too. Its sound takes
+                 * a step of D at the same content as the picture, but as much later as it is sent later: on a source slower
+                 * than real time (D grows all the time) lipsync= read +680 ms with 0 on air. Its picture found at its
+                 * side proves the difference is only that, however long it lasts; unproven it is read in full after 3 s */
+                if (a->multiview ? a->afs || a->af_out_set : a->afs) {
                     int64_t lg = a->afs ? hs : a->af_lag - (a->rs_pend_at ? a->rs_pend_us : 0);
+                    int     at = !a->multiview && a->av_off_valid && llabs(a->av_offset_us) <= 40000;
                     atomic_store_explicit(&g_rsx.ma_lag[a->dbg_k], lg, memory_order_relaxed);
                     atomic_store_explicit(&g_rsx.ma_lag_set[a->dbg_k], 1, memory_order_relaxed);
-                    if (llabs(atomic_load_explicit(&g_rsx.mv_lag[a->dbg_in], memory_order_relaxed) - lg) < 10000)
+                    if (at || llabs(atomic_load_explicit(&g_rsx.mv_lag[a->dbg_in], memory_order_relaxed) - lg) < 10000)
                         atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], 0, memory_order_relaxed);
                     else if (!atomic_load_explicit(&g_rsx.lag_diff_wc[a->dbg_k], memory_order_relaxed))
                         atomic_store_explicit(&g_rsx.lag_diff_wc[a->dbg_k], nowr, memory_order_relaxed);

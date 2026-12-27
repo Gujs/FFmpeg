@@ -2391,6 +2391,8 @@ void *output_thread(void *arg)
                         if (!rs_mv_seed) { rs_mv_res = m - hs_us; rs_mv_seed = 1; }
                         else rs_mv_res += (m - hs_us - rs_mv_res) / rs_mv_div;
                         rs_mv_ema = rs_mv_res + hs_us;
+                        atomic_store_explicit(&g_rsx.mv_lag[0], hs_us, memory_order_relaxed);   /* 2.4.0 T-674, as T-689 */
+                        atomic_store_explicit(&g_rsx.mv_lag_set[0], 1, memory_order_relaxed);
                     }
                     /* pre16: slot 0 of the per-slot arrays — single input IS slot 0 (multiview
                      * never reaches this block: passthrough rungs return above; the compositor
