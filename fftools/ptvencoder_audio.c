@@ -3649,7 +3649,7 @@ static double rl_corr(const float *env, int64_t a0, int64_t b0, int n)
  * note matches there too). -1 = cannot be compared. */
 static double rl_wave(const AudioState *a, double *oth)
 {
-    int r = a->rl_bin * 100 / FFMAX(1, a->rl_bin / 80), d, i, bd = 0;
+    int r = a->rl_rate / FFMAX(1, a->rl_bin / 80), d, i, bd = 0;
     int n = (FFMIN(a->rl_S_us / 1000, 345) - 45) * r / 1000, L = 60 * r / 1000;
     int64_t S = av_rescale(a->rl_S_us, r, 1000000), p = a->rl_wpos + 25 * r / 1000;
     double best = -1;
@@ -3711,7 +3711,7 @@ static void rl_eval(AudioState *a, int64_t now)
     /* 2.0.1 gate (vt-as/sync_aswitch_1): a stereo -> mono switch at the seam made channel 0's envelope before it unlike
      * the mono after it (corr 0.30) — read as a relabel, the sensor followed a −192 ms erase that broke A/V and nothing
      * corrected it (+192 ms for good; pre22k slewed it back). Across a format change the audio cannot vouch either way */
-    if (!why && a->rl_fmt_have && a->rl_fmt_n >= lo && a->rl_fmt_n <= a->rl_pos + W)
+    if (!why && (a->afs ? a->rl_fmt_hit : a->rl_fmt_have && a->rl_fmt_n >= lo && a->rl_fmt_n <= a->rl_pos + W))
         why = "the audio format changed at the seam (a splice)";
     edited = !!why;                                     /* T-655: no comparison at all, against an envelope that cannot tell */
     if (!why) {
@@ -3741,8 +3741,8 @@ static void rl_eval(AudioState *a, int64_t now)
         /* 3110 places on 6 channels, S 0.17 .. 1.2 s: repeats found 97-99 % (the envelope alone 67-94 %), a relabel taken
          * for one 0-0.3 % (0.6-4.6 %). The peak stands out when what it leaves unexplained is a 4th of any other lag's;
          * a steady tone matches at every period (1.00 against 1.00): no answer */
-        int twice = (!why && c_rep >= 0.8 && c_rep - c_oth >= 0.3 && (w_rep == -1 || w_rep >= 0.7)) ||
-                    (w_rep >= 0.9 && w_oth <= 0.95 && 1 - w_oth >= 4 * (1 - w_rep));
+        int twice = w_oth <= 0.98 && ((!why && c_rep >= 0.8 && c_rep - c_oth >= 0.3 && (w_rep == -1 || w_rep >= 0.7)) ||
+                                      (w_rep >= 0.9 && 1 - w_oth >= 4 * (1 - w_rep)));
         if (twice)
             atomic_store_explicit(&g_rl_twice[a->dbg_k], a->rl_ask >> 24, memory_order_relaxed);
         av_log(NULL, AV_LOG_INFO, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms step, labels as sent: %s (corr %.2f, other lags "
@@ -3799,6 +3799,15 @@ static void rl_eval(AudioState *a, int64_t now)
     a->rl_pend = 0;
 }
 
+/* the sound changed its format here. rl_fmt_hit: inside what the pending seam compares, whatever changes later (T-655) */
+static void rl_fmt_mark(AudioState *a)
+{
+    a->rl_fmt_n    = a->rl_n;
+    a->rl_fmt_have = 1;
+    if (a->rl_pend && a->rl_n <= a->rl_pos + av_clip((a->rl_S_us + 5000) / 10000, 8, 100))
+        a->rl_fmt_hit = 1;
+}
+
 /* T-087: feed one decoded frame into the envelope ring; arm a seam the demux flagged; evaluate a pending one */
 static void rl_feed(AudioState *a, const AVFrame *f)
 {
@@ -3818,9 +3827,8 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         ask_judged(a, a->rl_ask_new);
         a->rl_ask_new = 0;
         if (a->afs) {                                   /* T-655: what comes after it does not follow what was before */
-            a->rl_fmt_n    = a->rl_n;
-            a->rl_fmt_have = 1;
-            a->rl_wn       = 0;
+            rl_fmt_mark(a);
+            a->rl_wn = 0;
         }
         return;
     }
@@ -3834,14 +3842,13 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_wacc_n = 0;
         if (a->rl_pend)
             ask_judged(a, a->rl_ask);                   /* another sample rate: no verdict */
-        if (a->afs && a->rl_n) {                        /* ... nor for a question asked at the switch itself */
-            a->rl_fmt_n    = a->rl_n;
-            a->rl_fmt_have = 1;
-        }
+        if (a->afs && a->rl_n)                          /* ... nor for a question asked at the switch itself */
+            rl_fmt_mark(a);
         a->rl_pend  = 0;
         a->rl_ev_last = a->dbg_in >= 0 && a->dbg_in < PTV_MAX_INPUT ?
                         atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) : 0;
     }
+    a->rl_rate = f->sample_rate;
     ev = a->dbg_in >= 0 && a->dbg_in < PTV_MAX_INPUT ?
          atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) : 0;
     if (ev != a->rl_ev_last) {
@@ -3855,6 +3862,7 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_wpos = a->rl_wn;
         a->rl_S_us = a->rl_ask & 0xffffff;
         a->rl_wc   = now;
+        a->rl_fmt_hit = a->rl_fmt_have && a->rl_fmt_n >= a->rl_pos - (a->rl_S_us + 5000) / 10000 - 50;
     }
     a->rl_ask_new = 0;
     if (a->rl_armed && !a->rl_pend && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO) {
@@ -3864,11 +3872,11 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_S_us  = atomic_load_explicit(&g_rl_step_us[a->dbg_k], memory_order_relaxed);
         a->rl_wc    = atomic_load_explicit(&g_rl_wc[a->dbg_k], memory_order_relaxed);
         a->rl_seq   = atomic_load_explicit(&g_rl_seq[a->dbg_k], memory_order_relaxed);
+        a->rl_fmt_hit = a->rl_fmt_have && a->rl_fmt_n >= a->rl_pos - (a->rl_S_us + 5000) / 10000 - 50;
     }
     a->rl_armed = 0;
     if (a->rl_ch && ch != a->rl_ch) {                   /* a format switch (splice): its envelopes do not compare */
-        a->rl_fmt_n    = a->rl_n;
-        a->rl_fmt_have = 1;
+        rl_fmt_mark(a);
     }
     a->rl_ch = ch;
     if (a->afs && !a->rl_wav)                           /* T-655 (no memory: the envelope alone judges) */
