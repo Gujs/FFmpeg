@@ -22,6 +22,8 @@ after its place" line comes every 10 min meanwhile.
 
 **T-687: a DVB subtitle or its clear in a mosaic went out one source picture early** when the slot had skipped its own picture
 (a source faster than the mosaic, 25p in 29.97: -40 ms). It now goes out with the first picture shown after it.
+Also on a single input: a copied packet with the same time stamp as the one before it (within 1 ms) goes out one tick later; it was
+dropped as late before.
 
 **T-681, T-689: `lipsync=` showed an error the output did not have** (both audio paths). T-681, single input: after a gap on a
 damaged source the average could re-start on a picture held on screen: up to +433 ms, fading over 80 s; it re-starts on a freshly
