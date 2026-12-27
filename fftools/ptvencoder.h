@@ -2046,6 +2046,7 @@ const char *ptv_hb_name(int pos);
     atomic_store_explicit(&g_hb_out_wall, av_gettime_relative(), memory_order_relaxed); } while (0)
 extern int     g_h0_at_display;
 extern int64_t g_cushion_max_ms;
+extern int64_t g_cushion_quiet_us;
 extern int64_t g_bank_decay_us;
 extern _Atomic int     g_bank_pkts;
 extern _Atomic int64_t g_bank_us;

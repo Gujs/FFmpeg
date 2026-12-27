@@ -506,6 +506,7 @@ const char *ptv_hb_name(int pos)
  * opts in with -regulate D (fixed); PTV_AUTOBANK=1 brings the old escalation back (A/B; PTV_NO_AUTOBANK still wins). With the bank off the input is still
  * classified bursty where the bank would have armed (g_bursty_until): the clock estimator stays barred there. */
 static int     g_autobank = 0;
+int64_t g_cushion_quiet_us = 6LL * 3600 * 1000000;  /* PTV_CUSHION_QUIET_S (test hook): quiet time before the cushion shrinks */
 int64_t g_cushion_max_ms = 12000;      /* PTV_CUSHION_MAX_MS: bank ceiling (owner: >12s stalls are
                                                * upstream INCIDENTS to surface, not absorb; also = startup
                                                * darkness after every restart if baked into a preroll) */
