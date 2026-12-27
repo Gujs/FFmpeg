@@ -1339,6 +1339,8 @@ typedef struct AudioState {
     int64_t          rl_wn, rl_wpos;                  /* ... samples written so far, the seam's */
     double           rl_wacc;
     int              rl_wacc_n, rl_rate, rl_fmt_hit;  /* ... the sound's rate; a format change inside the pending seam's reach */
+    int              rl_wdone;                        /* the waveform of the pending question was compared: */
+    double           rl_w, rl_w_oth;
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
     int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded; 2 = _OPEN too */

@@ -3692,6 +3692,11 @@ static void rl_eval(AudioState *a, int64_t now)
     int i, d, edited;
     static const int oth[] = { -50, -25, 25, 50 };
 
+    /* T-655: as soon as the sound is here: a 4 s segment decoded within the 1.2 s below pushed it out of the ring */
+    if (a->rl_pend && a->rl_ask && !a->rl_wdone && a->rl_n - a->rl_pos >= 35) {
+        a->rl_w     = rl_wave(a, &a->rl_w_oth);
+        a->rl_wdone = 1;
+    }
     if (!a->rl_pend || a->rl_n - a->rl_pos < W || now - a->rl_wc < 1200000)
         return;
     if (a->rl_pend == 1 && !a->rl_ask && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO &&
@@ -3701,6 +3706,7 @@ static void rl_eval(AudioState *a, int64_t now)
     }
     if (a->rl_ev_chg_wc && a->rl_ev_chg_wc >= a->rl_wc - (a->rl_pend == 2 ? 3000000 : 1200000))
         why = "the video was edited around the seam (both streams stepped)";
+    edited = why || a->rl_fmt_hit;                      /* T-655: no comparison at all, against an envelope that cannot tell */
     sb = (a->rl_S_us + 5000) / 10000;
     /* a repeat is S long: only the first S after the seam can match the S before it (measured: a 341 ms repeat
      * against a 1 s window read corr 0.32 = "relabel" — wrong, the corrector then never fixed the +342 ms) */
@@ -3713,7 +3719,6 @@ static void rl_eval(AudioState *a, int64_t now)
      * corrected it (+192 ms for good; pre22k slewed it back). Across a format change the audio cannot vouch either way */
     if (!why && (a->afs ? a->rl_fmt_hit : a->rl_fmt_have && a->rl_fmt_n >= lo && a->rl_fmt_n <= a->rl_pos + W))
         why = "the audio format changed at the seam (a splice)";
-    edited = !!why;                                     /* T-655: no comparison at all, against an envelope that cannot tell */
     if (!why) {
         for (i = 0; i < W; i++)
             mean += a->rl_env[(a->rl_pos + i) % PTV_RL_ENV];
@@ -3737,7 +3742,7 @@ static void rl_eval(AudioState *a, int64_t now)
     /* 2.4 T-663: nothing was erased, the timeline asks (chk_ask): only a clear repeat is an answer. "Does not repeat" is
      * none: other content after an honest splice does not either */
     if (a->rl_ask) {
-        double w_oth = -1, w_rep = edited ? -1 : rl_wave(a, &w_oth);                       /* T-655 */
+        double w_oth = edited ? -1 : a->rl_w_oth, w_rep = edited ? -1 : a->rl_w;           /* T-655 */
         /* 3110 places on 6 channels, S 0.17 .. 1.2 s: repeats found 97-99 % (the envelope alone 67-94 %), a relabel taken
          * for one 0-0.3 % (0.6-4.6 %). The peak stands out when what it leaves unexplained is a 4th of any other lag's;
          * a steady tone matches at every period (1.00 against 1.00): no answer */
@@ -3860,6 +3865,7 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_ask  = a->rl_ask_new;
         a->rl_pos  = a->rl_n;
         a->rl_wpos = a->rl_wn;
+        a->rl_wdone = 0;
         a->rl_S_us = a->rl_ask & 0xffffff;
         a->rl_wc   = now;
         a->rl_fmt_hit = a->rl_fmt_have && a->rl_fmt_n >= a->rl_pos - (a->rl_S_us + 5000) / 10000 - 50;
