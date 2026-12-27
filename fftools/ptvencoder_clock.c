@@ -2386,6 +2386,7 @@ void *output_thread(void *arg)
                     atomic_store_explicit(&g_rsx.mv_ema[0], rs_mv_ema, memory_order_relaxed);
                     atomic_store_explicit(&g_rsx.mv_wall[0], av_gettime_relative(), memory_order_relaxed);
                 }
+                atomic_store_explicit(&g_rsx.mv_wait, !rs_mv_seed, memory_order_release);
             }
         }
         if (v->is_master)

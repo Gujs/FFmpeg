@@ -346,6 +346,7 @@ typedef struct VOutRing {
 typedef struct RsyncSense {
     _Atomic int64_t mv_ema[PTV_MAX_INPUT];  /* per-slot video EMA(out−src) µs (compositor / master rung writes) */
     _Atomic int64_t mv_wall[PTV_MAX_INPUT]; /* wall µs of the slot's last video sample (freshness) */
+    _Atomic int     mv_wait;                /* single input, T-681: mv_ema is from before a gap, its new seed not taken yet */
     _Atomic int64_t ev_us[PTV_MAX_INPUT];   /* per-slot video label-edit ledger E_v (µs, slot's demux writes) */
     _Atomic int64_t ma_ema[PTV_MAX_AUDIO];  /* per-track audio EMA (audio threads write) */
     _Atomic int64_t ma_wall[PTV_MAX_AUDIO]; /* wall µs of the last audio sample */

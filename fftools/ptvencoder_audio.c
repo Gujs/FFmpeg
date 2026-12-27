@@ -1672,7 +1672,8 @@ static int audio_drain_fg(AudioState *a)
                             a->reanch_wc = 0;                     /* window closed — never fires late */
                         } else if (llabs(a->reanch_step_us) < PTV_REANCH_CAP_US &&
                                    ++a->reanch_frames >= PTV_REANCH_MIN_FR &&
-                                   rr.valid && llabs(rr.R_us) > PTV_REANCH_BAND_US) {
+                                   rr.valid && !atomic_load_explicit(&g_rsx.mv_wait, memory_order_acquire) &&   /* T-681 */
+                                   llabs(rr.R_us) > PTV_REANCH_BAND_US) {
                             /* fix round (F1 follow-up): MULTI-STEP inside the one window — a seam's
                              * video-side ledger edit can land AFTER the first step (measured: the
                              * one-shot fired 4ms post-rebuild, the video [PTV-DISCONT] absorb landed
