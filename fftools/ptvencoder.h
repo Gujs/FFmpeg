@@ -1331,8 +1331,13 @@ typedef struct AudioState {
                                                        * yet (its boundary, the step): m_a reads the old lag until then */
     /* 2.0.1 T-087 relabel check: 10 ms RMS envelope of the decoded audio (channel 0) and one pending seam */
 #define PTV_RL_ENV 512
+#define PTV_RL_WAV 32768                            /* >= 3.7 s (a question's step is at most 2 s) */
     float            rl_env[PTV_RL_ENV];              /* ring of 10 ms RMS bins */
     int64_t          rl_n;                            /* bins written so far */
+    float           *rl_wav;                          /* 2.4.0 T-655 (AFS): ring [PTV_RL_WAV] of the sound itself, averaged down to ~8 kHz */
+    int64_t          rl_wn, rl_wpos;                  /* ... samples written so far, the seam's */
+    double           rl_wacc;
+    int              rl_wacc_n;
     double           rl_acc;                          /* partial bin: sum of squares */
     int              rl_acc_n, rl_bin;                /* samples in it, samples per bin */
     int              afs_step;                        /* 2.4 T-656: PTV_PKT_FLAG_STEP of the packet being decoded; 2 = _OPEN too */

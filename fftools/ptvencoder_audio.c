@@ -3644,6 +3644,40 @@ static double rl_corr(const float *env, int64_t a0, int64_t b0, int n)
     return saa > 0 && sbb > 0 ? sab / sqrt(saa * sbb) : 0;
 }
 
+/* 2.4.0 T-655: does the sound after the seam repeat the sound S before it, sample by sample? The envelope has S / 10 ms
+ * points, 17 for a 170 ms repeat: it missed some (170 ms late for good) and saw some where nothing repeats. 25 ms after
+ * the seam (the decoder's overlap), up to 0.3 s, at S +-30 ms; *oth = the best at any other lag up to 60 ms off (a held
+ * note matches there too). -1 = cannot be compared. */
+static double rl_wave(const AudioState *a, double *oth)
+{
+    int r = a->rl_bin * 100 / FFMAX(1, a->rl_bin / 80), ms = r / 1000, d, i, bd = 0;
+    int n = FFMIN(a->rl_S_us / 1000, 345) * ms - 45 * ms, L = 60 * ms;
+    int64_t S = av_rescale(a->rl_S_us, r, 1000000), p = a->rl_wpos + 25 * ms;
+    double best = -1;
+    float c[2 * 60 * 16 + 1];
+
+    *oth = -1;
+    if (!a->rl_wav || ms < 1 || ms > 16 || n < 60 * ms || p + n > a->rl_wn || p - S - L < FFMAX(0, a->rl_wn - PTV_RL_WAV))
+        return -1;
+    for (d = -L; d <= L; d++) {
+        double sa = 0, sb = 0, aa = 0, bb = 0, ab = 0;
+        for (i = 0; i < n; i++) {
+            double x = a->rl_wav[(p + i) % PTV_RL_WAV], y = a->rl_wav[(p - S + d + i) % PTV_RL_WAV];
+            sa += x; sb += y; aa += x * x; bb += y * y; ab += x * y;
+        }
+        aa -= sa * sa / n; bb -= sb * sb / n; ab -= sa * sb / n;
+        c[d + L] = aa / n > 1e-8 && bb / n > 1e-8 ? ab / sqrt(aa * bb) : 0;       /* -80 dBFS: silence */
+        if (abs(d) <= 30 * ms && c[d + L] > best) {
+            best = c[d + L];
+            bd   = d;
+        }
+    }
+    for (d = -L; d <= L; d++)
+        if (abs(d - bd) > 2 * ms)
+            *oth = FFMAX(*oth, c[d + L]);
+    return best;
+}
+
 static void ask_judged(AudioState *a, int64_t ask)     /* 2.4 T-663: without it the timeline repairs nothing */
 {
     if (ask && a->dbg_k >= 0 && a->dbg_k < PTV_MAX_AUDIO)
@@ -3656,7 +3690,7 @@ static void rl_eval(AudioState *a, int64_t now)
     int64_t sb, lo, base = a->rl_n - PTV_RL_ENV;
     double c_rep = -1, c_oth = -1, mean = 0, var = 0;
     const char *why = NULL;
-    int i, d;
+    int i, d, edited;
     static const int oth[] = { -50, -25, 25, 50 };
 
     if (!a->rl_pend || a->rl_n - a->rl_pos < W || now - a->rl_wc < 1200000)
@@ -3680,6 +3714,7 @@ static void rl_eval(AudioState *a, int64_t now)
      * corrected it (+192 ms for good; pre22k slewed it back). Across a format change the audio cannot vouch either way */
     if (!why && a->rl_fmt_have && a->rl_fmt_n >= lo && a->rl_fmt_n <= a->rl_pos + W)
         why = "the audio format changed at the seam (a splice)";
+    edited = !!why;                                     /* T-655: no comparison at all, against an envelope that cannot tell */
     if (!why) {
         for (i = 0; i < W; i++)
             mean += a->rl_env[(a->rl_pos + i) % PTV_RL_ENV];
@@ -3703,12 +3738,16 @@ static void rl_eval(AudioState *a, int64_t now)
     /* 2.4 T-663: nothing was erased, the timeline asks (chk_ask): only a clear repeat is an answer. "Does not repeat" is
      * none: other content after an honest splice does not either */
     if (a->rl_ask) {
-        int twice = !why && c_rep >= 0.8 && c_rep - c_oth >= 0.3;
+        double w_oth = -1, w_rep = edited ? -1 : rl_wave(a, &w_oth);                       /* T-655 */
+        /* 3110 places on 6 channels, S 0.17 .. 1.2 s: repeats found 97-99 % (the envelope alone 67-94 %), a relabel taken
+         * for one 0-0.3 % (0.6-4.6 %). The peak stands out when what it leaves unexplained is a 4th of any other lag's */
+        int twice = (!why && c_rep >= 0.8 && c_rep - c_oth >= 0.3 && (w_rep == -1 || w_rep >= 0.7)) ||
+                    (w_rep >= 0.9 && 1 - w_oth >= 4 * (1 - w_rep));
         if (twice)
             atomic_store_explicit(&g_rl_twice[a->dbg_k], a->rl_ask >> 24, memory_order_relaxed);
         av_log(NULL, AV_LOG_INFO, "[PTV-RELABEL] a%d(in%d) -%"PRId64"ms step, labels as sent: %s (corr %.2f, other lags "
-               "%.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" : why ? why :
-               "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth);
+               "%.2f; waveform %.2f, %.2f)\n", a->dbg_k, a->dbg_in, a->rl_S_us / 1000, twice ? "the audio REPEATS, sent twice" :
+               why ? why : "the audio does not clearly repeat, its place against the pictures decides", c_rep, c_oth, w_rep, w_oth);
         ask_judged(a, a->rl_ask);
         a->rl_pend = 0;
         return;
@@ -3785,6 +3824,9 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_undo_us = 0;
         a->rl_acc   = 0;
         a->rl_acc_n = 0;
+        a->rl_wn    = 0;                                /* T-655: its samples do not compare */
+        a->rl_wacc  = 0;
+        a->rl_wacc_n = 0;
         if (a->rl_pend)
             ask_judged(a, a->rl_ask);                   /* another sample rate: no verdict */
         a->rl_pend  = 0;
@@ -3801,6 +3843,7 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_pend = 1;
         a->rl_ask  = a->rl_ask_new;
         a->rl_pos  = a->rl_n;
+        a->rl_wpos = a->rl_wn;
         a->rl_S_us = a->rl_ask & 0xffffff;
         a->rl_wc   = now;
     }
@@ -3819,6 +3862,8 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         a->rl_fmt_have = 1;
     }
     a->rl_ch = ch;
+    if (a->afs && !a->rl_wav)                           /* T-655 (no memory: the envelope alone judges) */
+        a->rl_wav = av_calloc(PTV_RL_WAV, sizeof(*a->rl_wav));
     for (i = 0; i < n; i++) {
         double v;
         if (fmt == AV_SAMPLE_FMT_FLT)
@@ -3828,6 +3873,12 @@ static void rl_feed(AudioState *a, const AVFrame *f)
         else
             v = (planar ? ((const int32_t *)f->extended_data[0])[i] : ((const int32_t *)f->data[0])[i * ch]) / 2147483648.0;
         a->rl_acc += v * v;
+        a->rl_wacc += v;
+        if (a->rl_wav && ++a->rl_wacc_n >= FFMAX(1, a->rl_bin / 80)) {
+            a->rl_wav[a->rl_wn++ % PTV_RL_WAV] = a->rl_wacc / a->rl_wacc_n;
+            a->rl_wacc = 0;
+            a->rl_wacc_n = 0;
+        }
         if (++a->rl_acc_n >= a->rl_bin) {
             a->rl_env[a->rl_n % PTV_RL_ENV] = sqrt(a->rl_acc / a->rl_acc_n);
             a->rl_n++;

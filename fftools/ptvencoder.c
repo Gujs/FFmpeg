@@ -7328,6 +7328,7 @@ end:
         if (as[k].af_fifo) av_audio_fifo_free(as[k].af_fifo);   /* 2.1 T-420 */
         avfilter_graph_free(&as[k].afg);
         afs_free(&as[k]);
+        av_freep(&as[k].rl_wav);
         for (r = 0; r < n_rung; r++)             /* shared encoders are aliased: free once */
             if (as[k].enc_owner[r] == r) avcodec_free_context(&as[k].enc[r]);
         avcodec_free_context(&as[k].dec);
