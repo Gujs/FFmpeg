@@ -783,7 +783,7 @@ void ptv_print_log_legend(void)
         "                 last sync check verdict, rc10). PASSIVE — nothing consumes R\n");
     av_log(NULL, AV_LOG_INFO,
         "  [PTV-CHAIN]    A/V trace demux→output (rawA-V / srcA-V / unwrap_inj / outA-V) to localize\n"
-        "                 where an A/V offset enters (only with PTV_AFS=0, as [PTV-AFLOW])\n"
+        "                 where an A/V offset enters (classic audio path only, as [PTV-AFLOW])\n"
         "  [PTV-LIPSYNC]  (single input) per-track err = the ring-paired offset (picture vs sound, + = audio late);\n"
         "                 a mosaic slot's lip sync is its inK:lipsync on the mv stats line\n"
         "  [PTV-ASTEP]    audio label steps > 5 ms: 'in-pts step' before the graph, 'sink-pts step' after it\n"
@@ -850,33 +850,36 @@ void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx)
         if (force_idx || g_rsx.n_a > 1)
             nn += snprintf(buf + nn, size - nn, "%sa%d:", ki ? "," : "", ki);
         if (fresh) {                                 /* R = (m_v+E_v) − (m_a+E_a); stale side → -- (no stale anchors) */
-            int64_t mv = atomic_load_explicit(&g_rsx.mv_ema[in], memory_order_relaxed)
+            int64_t mv = ptv_rsx_dm_us(in, ki, now_us)
                        + atomic_load_explicit(&g_rsx.ev_us[in],  memory_order_relaxed);
-            int64_t ma = atomic_load_explicit(&g_rsx.ma_ema[ki], memory_order_relaxed)
-                       + atomic_load_explicit(&g_rsx.ea_us[ki],  memory_order_relaxed)
+            int64_t ma = atomic_load_explicit(&g_rsx.ea_us[ki],  memory_order_relaxed)
                        - atomic_load_explicit(&g_rsx.eo_us[ki],  memory_order_relaxed);   /* T-480/T-486: an adopted
                                                                     * clock of its own is the stream's timing, not desync
                                                                     * (the corrector's R_us; rc5/rc6 read +10313001 ms
                                                                     * in sync on aflip60 — sync_check's PIN would restart) */
             ma += atomic_load_explicit(&g_rsx.cal_us[ki], memory_order_relaxed);   /* T-488: as the corrector reads it */
-            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma - ptv_lag_flight_us(in, ki, now_us)) / 1000));   /* T-674 */
+            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma) / 1000));
         } else
             nn += snprintf(buf + nn, size - nn, "--");
     }
 }
 
-/* 2.4.0-pre3 T-689: the part of track k's reading that is a slot's lag step only one side has reached yet. The picture's
+/* mv_ema - ma_ema of track k, without a lag step only one side has reached yet (2.4.0-pre3 T-689). The picture's
  * side takes a step at its tick, the sound's when its next frame comes: a status line in between read a one-picture step
  * as lip sync (live MV_2x2_RAV: -33 ms, 116 of 3878 lines; the steps keep the status line's 10 s rhythm). The two
- * apart for 3 s, however many steps in it, are no step under way: read in full */
-int64_t ptv_lag_flight_us(int in, int k, int64_t now_us)
+ * apart for 3 s, however many steps in it, are no step under way: read in full.
+ * 2.4.0 T-674: summed from the measured parts (they move slowly) and the lags: ma_ema new beside ma_lag old, read while
+ * the audio thread was between its two stores, was the whole step as an error */
+int64_t ptv_rsx_dm_us(int in, int k, int64_t now_us)
 {
     int64_t wc = atomic_load_explicit(&g_rsx.lag_diff_wc[k], memory_order_relaxed), d;
-    if (!atomic_load_explicit(&g_rsx.mv_lag_set[in], memory_order_relaxed) ||
-        !atomic_load_explicit(&g_rsx.ma_lag_set[k], memory_order_relaxed) || (wc && now_us - wc >= 3000000))
-        return 0;
+    if (!atomic_load_explicit(&g_rsx.mv_lag_set[in], memory_order_acquire) ||
+        !atomic_load_explicit(&g_rsx.ma_lag_set[k], memory_order_acquire))
+        return atomic_load_explicit(&g_rsx.mv_ema[in], memory_order_relaxed) - atomic_load_explicit(&g_rsx.ma_ema[k], memory_order_relaxed);
     d = atomic_load_explicit(&g_rsx.mv_lag[in], memory_order_relaxed) - atomic_load_explicit(&g_rsx.ma_lag[k], memory_order_relaxed);
-    return llabs(d) < 10000 ? 0 : d;                 /* less than any picture: no step, never hidden */
+    if (llabs(d) >= 10000 && !(wc && now_us - wc >= 3000000))
+        d = 0;                                       /* under 10 ms is less than any picture: no step, never hidden */
+    return atomic_load_explicit(&g_rsx.mv_res[in], memory_order_relaxed) - atomic_load_explicit(&g_rsx.ma_res[k], memory_order_relaxed) + d;
 }
 
 /* 1.0.1-pre16.1 (owner-directed): per-INPUT lipsync fragment for the mv line's inN: groups —
@@ -905,15 +908,14 @@ void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in)
             nn += snprintf(buf + nn, size - nn, "|");
         first = 0;
         if (fresh) {                                 /* R = (m_v+E_v) − (m_a+E_a), as ptv_stats_lipsync */
-            int64_t mv = atomic_load_explicit(&g_rsx.mv_ema[in], memory_order_relaxed)
+            int64_t mv = ptv_rsx_dm_us(in, ki, now_us)
                        + atomic_load_explicit(&g_rsx.ev_us[in],  memory_order_relaxed);
-            int64_t ma = atomic_load_explicit(&g_rsx.ma_ema[ki], memory_order_relaxed)
-                       + atomic_load_explicit(&g_rsx.ea_us[ki],  memory_order_relaxed)
+            int64_t ma = atomic_load_explicit(&g_rsx.ea_us[ki],  memory_order_relaxed)
                        - atomic_load_explicit(&g_rsx.eo_us[ki],  memory_order_relaxed);   /* T-480/T-486: an adopted
                                                                     * clock of its own is the stream's timing, not desync
                                                                     * (the corrector's R_us; rc5/rc6 read +10313001 ms
                                                                     * in sync on aflip60 — sync_check's PIN would restart) */
-            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma - ptv_lag_flight_us(in, ki, now_us)) / 1000));
+            nn += snprintf(buf + nn, size - nn, "%+lldms", (long long)((mv - ma) / 1000));
         } else
             nn += snprintf(buf + nn, size - nn, "--");
     }

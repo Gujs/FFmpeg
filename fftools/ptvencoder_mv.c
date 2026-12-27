@@ -1057,14 +1057,17 @@ void *compositor_thread(void *arg)
                                 rs_mv_seed[k] = 1;
                                 rs_mv_ftk[k] = mv_tick_us(c, tick);
                                 atomic_store_explicit(&g_rsx.mv_lag[k], tl_slot[k].real, memory_order_relaxed);   /* T-689 */
-                                atomic_store_explicit(&g_rsx.mv_lag_set[k], 1, memory_order_relaxed);
                             } else if (fresh) {
                                 int64_t dt = av_clip64(mv_tick_us(c, tick) - rs_mv_ftk[k], 0, 500000);
                                 rs_mv_ema[k] += (m - rs_mv_ema[k]) * dt / 30000000;
                                 rs_mv_ftk[k] = mv_tick_us(c, tick);
                             }
-                            if (rs_mv_seed[k])
+                            if (rs_mv_seed[k]) {
                                 atomic_store_explicit(&g_rsx.mv_ema[k], rs_mv_ema[k], memory_order_relaxed);
+                                atomic_store_explicit(&g_rsx.mv_res[k], rs_mv_ema[k] -
+                                                      atomic_load_explicit(&g_rsx.mv_lag[k], memory_order_relaxed), memory_order_relaxed);
+                                atomic_store_explicit(&g_rsx.mv_lag_set[k], 1, memory_order_release);
+                            }
                             atomic_store_explicit(&g_rsx.mv_wall[k], now_us, memory_order_relaxed);
                         }
                     }

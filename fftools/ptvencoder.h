@@ -378,6 +378,7 @@ typedef struct RsyncSense {
      * when the two differ (the audio thread, every frame; 0 = they agree) — picture and sound take a lag step at the same
      * place of the output, their threads get there at different times */
     _Atomic int64_t mv_lag[PTV_MAX_INPUT], ma_lag[PTV_MAX_AUDIO], lag_diff_wc[PTV_MAX_AUDIO];
+    _Atomic int64_t mv_res[PTV_MAX_INPUT], ma_res[PTV_MAX_AUDIO];   /* 2.4.0 T-674: mv_ema / ma_ema without that lag */
     _Atomic int     mv_lag_set[PTV_MAX_INPUT], ma_lag_set[PTV_MAX_AUDIO];
     int             n_a;                    /* transcoded tracks wired (pre16: = n_audio ALWAYS, mv included) */
     int             a_in[PTV_MAX_AUDIO];    /* track → input slot map (stats printers; plain int,
@@ -2458,7 +2459,7 @@ void ptv_print_log_legend(void);
  * Both write "" when the field is absent. */
 void ptv_stats_lipsync(char *buf, size_t size, int64_t now_us, int force_idx);
 void ptv_stats_lipsync_in(char *buf, size_t size, int64_t now_us, int in);
-int64_t ptv_lag_flight_us(int in, int k, int64_t now_us);
+int64_t ptv_rsx_dm_us(int in, int k, int64_t now_us);
 void ptv_stats_corr(char *buf, size_t size, int force_idx);
 void ptv_stats_conv(char *buf, size_t size, int64_t now_us, int force_idx);
 /* 1.0.1-pre17: the pre14 stale-track corrector watchdog, shared by both cadence owners —
