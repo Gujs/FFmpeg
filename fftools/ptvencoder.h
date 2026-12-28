@@ -1690,7 +1690,7 @@ typedef struct DemuxArgs {
     uint64_t              amove_clip;     /* 2.4 T-691: PIDs whose take-over only the video's move allowed, not the T-484 rule */
     struct { int id; char lang[8]; } amove_pid[PTV_AMOVE_MAX];   /* ... every stream's PID and language, for a reopen */
     int64_t               amove_seen[PTV_AMOVE_MAX];   /* wall time the late-born audio stream's first packet came */
-    int64_t               sb_first[64], sb_last[64];   /* T-506 standby_adopt: a waiting sound flows since / last packet (wall) */
+    int64_t               sb_first[64], sb_last[64];   /* T-506 standby_adopt: a waiting sound's first / last packet (wall) */
     int64_t               amove_last[PTV_AMOVE_MAX], amove_run[PTV_AMOVE_MAX];   /* 2.4 T-691: each PID's own latest packet
                                                         * (taken over or not), the first since it was last away for 10 s */
     int64_t               vmove_wc;       /* 2.4 T-691: wall time the video was last taken over on another PID */

@@ -1773,6 +1773,8 @@ accepted:
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->amove_last, 0, sizeof(d->amove_last));
     memset(d->amove_run, 0, sizeof(d->amove_run));
+    memset(d->sb_first, 0, sizeof(d->sb_first));
+    memset(d->sb_last, 0, sizeof(d->sb_last));
     ptv_tl_reopened(d->tl);
     d->vmove_wc = 0;
     memset(d->tko_ok, 0, sizeof(d->tko_ok));         /* 2.3 T-608: a new demuxer's labels are a new domain */
@@ -2550,10 +2552,10 @@ static int standby_adopt(DemuxArgs *d, int si)
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
         return 0;
-    if (now - d->sb_last[si] > 2000000)
+    if (!d->sb_first[si])
         d->sb_first[si] = now;
     d->sb_last[si] = now;
-    /* a rule picks among what the programme holds now; once this one has flowed for 1 s, only among those that flow (a
+    /* a rule picks among what the programme holds now; 1 s after this one's first packet, only among those that flow (a
      * better one the PMT names but nobody sends must not keep the track silent) */
     for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)
         if (f->streams[j]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && decl_member(d, j) &&
@@ -2822,9 +2824,9 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
                     continue;
             }
             for (b = 0; b < d->pmt_n && d->pmt_pid[b] != f->streams[si]->id; b++) ;
-            /* 2.3 T-543 (review): a declared track's stream that never sent a packet counts from its bind (or the video's
-             * flow) — gone after -lost_after like a stream that stopped; was present for good */
-            if (!last && si == cur && r.decl)
+            /* 2.3 T-543 (review), 2.4.1 T-506 every rule: a bound stream that never sent a packet counts from its bind (or
+             * the video's flow) — gone after -lost_after like a stream that stopped; was present for good */
+            if (!last && si == cur)
                 last = FFMAX(d->a_bind_wc[j], 1);
             if (b < d->pmt_n && (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
                                            : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
