@@ -1499,7 +1499,6 @@ typedef struct AudioState {
     int64_t          wev_cons_last_us;                /* conservation diag: last logged A−V unevidenced
                                                        * deletion imbalance (µs) */
     int64_t          wev_cons_log_wc;                 /* conservation diag log rate limit (10s) */
-    int  no_dec;                         /* T-506: the last bind found no working decoder: packets are dropped, the track is silent */
     int              slot_deferred;               /* 2.0.2 T-386: a mosaic slot not live at the start — the track
                                                   * carries silence on the house axis until the slot binds */
     int64_t          pump_next;                   /* 2.0.2 T-386: next silent sample of a deferred track (output
@@ -1679,6 +1678,8 @@ typedef struct DemuxArgs {
     int64_t               short_wc;        /* 2.1 T-424: a reopen first came back with fewer streams (wall), 0 = no */
     enum AVCodecID        vcodec;          /* 2.2 T-428: the codec the video decoder runs (a PMT change swaps it) */
     enum AVCodecID        acodec[PTV_MAX_AUDIO];   /* ... and each audio track's decoder */
+    enum AVCodecID        a_dec_id[PTV_MAX_AUDIO];   /* T-506: the codec a_dec_none was asked for */
+    int                   a_dec_none[PTV_MAX_AUDIO]; /* ... it has no decoder here */
     int64_t               v_last_wc;      /* 2.0.2 T-387: wall time of the last packet of the bound video stream */
     int                   vmove_n;        /* ... video packets of a late-born video stream while the bound one is silent */
     int                   vmove_force;    /* ... the video moved to a new PID: reopen now (single input: -> exit 4) */

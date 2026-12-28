@@ -4701,6 +4701,13 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
             for (k = 0; k < d->n_audio; k++) {
                 AVPacket *c;
                 if (d->astream[k] != out->stream_index) continue;
+                /* T-506: a codec without a decoder here is a sound that does not arrive: silence by the fills, and never
+                 * into the decoder of the codec before it (or a placeholder's) */
+                if (d->acodec[k] != d->a_dec_id[k]) {
+                    d->a_dec_id[k]   = d->acodec[k];
+                    d->a_dec_none[k] = !avcodec_find_decoder(d->acodec[k]);
+                }
+                if (d->a_dec_none[k]) continue;
                 if (!(c = av_packet_clone(out))) continue;
                 d->apkt++;
                 d->a_arr_us[k] = av_gettime_relative();   /* 2.0.0-pre6: absence trigger */
@@ -4715,6 +4722,13 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                         AVPacket *oldp;
                         if (av_thread_message_queue_recv(d->audio_q[k], &oldp,
                                                          AV_THREAD_MESSAGE_NONBLOCK) >= 0) {
+                            if (oldp->flags & PTV_PKT_FLAG_SLOT_BIND) {   /* T-506: a decoder change is never shed: sent again,
+                                                                           * into the place just freed */
+                                PtvSlotBind *b = oldp->opaque;
+                                if (b) avcodec_parameters_free(&b->par);
+                                av_freep(&oldp->opaque);
+                                audio_bind_send(d, d->ifmt, k, d->astream[k]);
+                            }
                             av_packet_free(&oldp);
                             d->adrop++;
                             atomic_store_explicit(&g_shed_wall, av_gettime_relative(), memory_order_relaxed);
