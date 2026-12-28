@@ -1256,11 +1256,15 @@ static void rung_follow_loop(VideoCtx *v)
             int64_t w0 = av_gettime_relative();
             AVFrame *np;
             while (!(np = atomic_exchange_explicit(v->hold_pic, NULL, memory_order_acq_rel)) &&
-                   av_gettime_relative() - w0 < 1000000)
+                   !nextf && av_gettime_relative() - w0 < 1000000)
                 av_usleep(1000);
             if (np) {
                 av_frame_unref(held); av_frame_move_ref(held, np); av_frame_free(&np);
                 held->opaque = NULL;
+                have = boot = 1;
+            } else if (nextf && black_like(&blk, nextf) >= 0) {   /* no bars, the source's picture is here: black, as rung 0 */
+                av_frame_side_data_free(&blk->side_data, &blk->nb_side_data);
+                av_frame_unref(held); av_frame_move_ref(held, blk); av_frame_free(&blk);
                 have = boot = 1;
             }
         }
@@ -1593,9 +1597,7 @@ void *output_thread(void *arg)
              * pulldown, exact-rate and slow sources are untouched. Bounded 3 pops/tick (+8%). */
             int pops = 0, got_eof = 0;
             for (;;) {
-                /* (T-506: the bars first — the clock that brings the source's picture on air runs on them) */
-                ret = !have && ptv_standby() ? AVERROR(EAGAIN) :
-                      av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
+                ret = av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
                 if (ret >= 0 && ptv_standby() && *v->h0 == AV_NOPTS_VALUE) {   /* 2.4.1 T-506: the first source picture */
                     if (f->pts == AV_NOPTS_VALUE || f->opaque == &ptv_hold_tag) {
                         av_frame_free(&f);
@@ -1854,6 +1856,14 @@ void *output_thread(void *arg)
                 av_frame_unref(held); av_frame_move_ref(held, np); av_frame_free(&np);
                 held->opaque = NULL;
                 hpic    = av_frame_clone(held);        /* shown as the hold's picture, which the other rungs start on */
+                hpic_wc = av_gettime_relative();
+                have = primed = 1;
+            } else if (sb_wait && black_like(&blk, nextf) >= 0) {   /* no bars came out (a filter swallowed them): the
+                                                                     * clock that brings the source on air runs on black */
+                av_frame_side_data_free(&blk->side_data, &blk->nb_side_data);
+                av_frame_unref(held); av_frame_move_ref(held, blk); av_frame_free(&blk);
+                held->pts = av_rescale_q(PTV_SB_BAR_S, (AVRational){ 1, 1 }, v->out_tb);
+                hpic    = av_frame_clone(held);
                 hpic_wc = av_gettime_relative();
                 have = primed = 1;
             }

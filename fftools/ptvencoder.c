@@ -3390,7 +3390,7 @@ feed:
         while (av_buffersink_get_frame(d->fsink[i], filt) >= 0) {
             AVFrame *out;
             if (i == 0) { d->vg_in_since_out = 0; d->vg_out_wc = av_gettime_relative(); }
-            if (filt->opaque == &ptv_hold_tag) {   /* 2.0.0-pre9: a hold picture a temporal filter released at
+            if (ptv_hold_is_bar(filt, av_buffersink_get_time_base(d->fsink[i]))) {   /* 2.0.0-pre9: a hold picture a temporal filter released at
                                                     * the rejoin — not content */
                 av_frame_unref(filt);
                 continue;
@@ -4067,7 +4067,7 @@ static void *decode_thread(void *arg)
         atomic_fetch_add_explicit(&g_rf_fo_begun, 1, memory_order_release);   /* T-498 */
         for (i = 0; i < d->n_rung; i++)
             while (av_buffersink_get_frame(d->fsink[i], filt) >= 0) {
-                AVFrame *out = filt->opaque == &ptv_hold_tag ? NULL : av_frame_alloc();   /* pre9: no hold picture */
+                AVFrame *out = ptv_hold_is_bar(filt, av_buffersink_get_time_base(d->fsink[i])) ? NULL : av_frame_alloc();   /* pre9: no hold picture */
                 if (out) { av_frame_move_ref(out, filt); push_frame_q(d->frame_q[i], ((d->deep_prime_packets > 0 || atomic_load_explicit(&g_bank_pkts, memory_order_relaxed) > 0 || ptv_fq_startup_lossless()) && i == 0) ? 0 : d->live, &d->framedrop[i], out); }
                 else     { av_frame_unref(filt); }
             }
@@ -4450,7 +4450,7 @@ typedef struct Sel {
     int            n_rules;
 } Sel;
 static const char *og_get(OptionGroup *g, const char *key);
-static const char *standby_plan_no(const OptionGroupList *outs, int filtered);
+static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered);
 static void apply_stream_meta(OptionGroup *g, char t, int idx, AVStream *ost);
 struct Input;
 static int resolve_plan(struct Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose);
@@ -6052,7 +6052,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     }
     if (n_input == 1 && !multiview && is_net_url(inputs[0].url) && !getenv("PTV_NO_WAIT_START")) {
         av_dict_copy(&inputs[0].da.reopen_opts, ins->groups[0].format_opts, 0);
-        const char *no = g_sb_w ? standby_plan_no(outs, fcomplex || ptv_ladder_on()) : NULL;   /* 2.4.1 T-506 */
+        const char *no = g_sb_w ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on()) : NULL;   /* 2.4.1 T-506 */
         if (no)
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 -standby not used (%s): the outputs start when the source is there\n", no);
         if (g_sb_w && !no) {
@@ -7809,8 +7809,9 @@ static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
 
 /* 2.4.1 T-506: can these outputs start before the source is known? NULL = yes, else why not (the run then waits for the
  * source, as without -standby). What stands on the source itself cannot: a copied picture or sound (its codec), a map by
- * stream number or programme, several outputs taking the picture without a filter graph (nothing fits it to them) */
-static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
+ * stream number or programme or of every audio stream there is, several outputs taking the picture without a filter graph
+ * (nothing fits it to them), a filter that fills time (fps: from the bars' labels to the source's) */
+static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered)
 {
     int g, o;
     if (g_bind_report_us)
@@ -7819,9 +7820,15 @@ static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
         return "PTV_NO_RUNG_FOLLOW / PTV_NO_SRC_FILL / PTV_NO_HOLD / PTV_NO_HOLD_RENDER / PTV_HOLD_OBSERVE is set";
     if (outs->nb_groups > 1 && !filtered)
         return "several outputs of the input's picture without a filter graph";
+    if (fcomplex && (strstr(fcomplex, "fps=") || strstr(fcomplex, "framerate=")))
+        return "a frame rate filter";
     for (g = 0; g < outs->nb_groups; g++) {
         OptionGroup *og = &outs->groups[g];
         int cnt[2] = { 0, 0 };
+        const char *vf = og_get(og, "filter:v");
+        if (!vf) vf = og_get(og, "vf");
+        if (vf && (strstr(vf, "fps=") || strstr(vf, "framerate=")))
+            return "a frame rate filter";
         for (o = 0; o < og->nb_opts; o++) {
             char buf[128];
             const char *mv = og->opts[o].val, *spec, *c;
@@ -7843,7 +7850,10 @@ static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
                 if (r.kind != PTV_BIND_MAIN && r.kind != PTV_BIND_LANG && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
                     return "an audio rule that makes one track per source track";
                 c = r.c ? r.c : og_spec(og, "c", 'a', -1);
-            } else
+                cnt[1]++;                            /* (numbered with the others, as resolve_plan does) */
+            } else if (a && (spec[1] != ':' || !spec[2] || strspn(spec + 2, "0123456789") != strlen(spec + 2)))
+                return "a -map of every audio stream";
+            else
                 c = og_spec(og, "c", spec[0], cnt[a]++);
             if (c && !strcmp(c, "copy"))
                 return a ? "a copied audio track" : "a copied video track";

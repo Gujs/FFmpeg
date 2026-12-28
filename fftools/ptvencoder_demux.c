@@ -1941,7 +1941,7 @@ static int slot_bind(DemuxArgs *d)
     struct Input *in = d->in;
     AVFormatContext *f = in->ifmt;
     int nb = f->nb_streams, si, j, vs;
-    int cap = g_decl_on ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
+    int cap = g_decl_on || d->single ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
 
     for (vs = 0; in->vspec[0] && vs < nb; vs++)      /* T-506: the picture the -map names, as a live start picks it */
         if (f->streams[vs]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
@@ -2535,18 +2535,19 @@ static int decl_adopt(DemuxArgs *d, int si)
 }
 
 /* 2.4.1 T-506: a planned track of a standby start whose sound was not there when the source was bound (the picture came
- * first, the sound with a later PMT) takes the first stream its -map names — was: silent for the run */
+ * first, the sound with a later PMT) takes the first stream its -map names — was: silent for the run. Every track whose
+ * -map names it, as at a live start */
 static int standby_adopt(DemuxArgs *d, int si)
 {
     AVFormatContext *f = d->ifmt;
-    int j, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
-    if (!g_standby_start || !d->single || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
+    int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    if (!g_standby_start || !d->single)
+        return 0;
+    for (j = 0; j < d->n_audio && (d->astream[j] >= 0 || !d->abind[j][0]); j++) ;
+    if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || !decl_member(d, si) ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
         return 0;
-    for (j = 0; j < d->n_audio; j++)
-        if (d->astream[j] == si)
-            return 0;
     for (j = 0; j < d->n_audio; j++) {
         PtvBindRule r;
         PtvBindPick pk;
@@ -2559,12 +2560,12 @@ static int standby_adopt(DemuxArgs *d, int si)
         if (d->wrap_last[si] == AV_NOPTS_VALUE)
             audio_seed(d, si);                       /* born after the open: the program clock's state */
         if (audio_bind_send(d, f, j, si) < 0)
-            return 0;
+            continue;
+        n++;
         av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d %s appeared on pid 0x%x (%s) — taken by its planned track a:%d\n",
                slot, d->abind[j], f->streams[si]->id, avcodec_get_name(f->streams[si]->codecpar->codec_id), j);
-        return 1;
     }
-    return 0;
+    return n > 0;
 }
 
 /* 2.3 T-543 (Codex merged review H1/H2/H4): declared track j gives up its source (why) — an und stream that feeds no
@@ -3272,6 +3273,9 @@ void *demux_thread(void *arg)
             av_packet_unref(pkt);
             continue;
         }
+        /* T-506: a sound born later than one adopted before it, or one the open count holds, still waited for by its track */
+        if (pkt->stream_index != d->vstream)
+            standby_adopt(d, pkt->stream_index);
         /* 2.3 T-620 (Fable M1): an audio a reopen found new inside the kept range is still a T-484 take-over candidate */
         if (pkt->stream_index < 64 && ((d->reopen_new | d->grow_new) >> pkt->stream_index & 1) && d->reopen && !decl_any(d) &&
             !d->amove_to[pkt->stream_index] && !reopen_consumed(d, pkt->stream_index))   /* re-check H1: not bound */

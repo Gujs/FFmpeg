@@ -211,6 +211,14 @@ void ptv_hold_route(AVFrame *out, int rung)
     av_frame_free(&old);
 }
 
+/* a hold picture that left the graph (tb = that sink's time base) */
+int ptv_hold_is_bar(const AVFrame *f, AVRational tb)
+{
+    return f->opaque == &ptv_hold_tag ||
+           (g_standby_start && f->pts != AV_NOPTS_VALUE &&
+            av_compare_ts(f->pts, tb, PTV_SB_BAR_S / 10, (AVRational){ 1, 1 }) < 0);
+}
+
 /* 2.4.1 T-506: the picture before any source picture exists — the reference shape the bars are built in, and the render
  * cadence the master otherwise publishes with its first tick */
 int ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us)
@@ -233,7 +241,7 @@ int ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us)
     }
     av_frame_free(&d->hr_last);
     d->hr_last = f;
-    d->hr_pts  = 0;
+    d->hr_pts  = av_rescale_q(PTV_SB_BAR_S, (AVRational){ 1, 1 }, d->ist_tb);
     atomic_store_explicit(&g_house_tick_us, tick_us, memory_order_relaxed);
     return 0;
 }
@@ -304,7 +312,7 @@ void ptv_hold_render(DecodeCtx *d)
     if (av_buffersrc_add_frame(d->fsrc, f) < 0) { av_frame_free(&f); return; }
     av_frame_free(&f);
     /* T-506: the source came and stopped again before its first picture was on air — that picture, if a filter held it, keeps
-     * its place in the queue, it is no bar (only once a source picture is in: a filter may lose the tag, hstack) */
+     * its place in the queue, it is no bar */
     content = ptv_standby() && d->hr_real_set;
     if (content)
         atomic_fetch_add_explicit(&g_rf_fo_begun, 1, memory_order_release);
@@ -313,7 +321,7 @@ void ptv_hold_render(DecodeCtx *d)
         /* everything leaving the graph now is a hold picture — including a real frame a temporal filter
          * (bwdif) still held from before the outage: it is the frozen picture */
         while ((out = av_frame_alloc()) && av_buffersink_get_frame(d->fsink[i], out) >= 0) {
-            if (content && out->opaque != &ptv_hold_tag)
+            if (content && !ptv_hold_is_bar(out, av_buffersink_get_time_base(d->fsink[i])))
                 ptv_graph_push(d, i, out);
             else
                 ptv_hold_route(out, i);
