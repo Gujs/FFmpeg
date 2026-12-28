@@ -1926,6 +1926,9 @@ static int slot_bind(DemuxArgs *d)
     int nb = f->nb_streams, si, j, vs;
     int cap = g_decl_on ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
 
+    vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (vs < 0)
+        return AVERROR_STREAM_NOT_FOUND;   /* (before anything is set up: the caller tries again) */
     in->wrap_off        = av_calloc(cap, sizeof(*in->wrap_off));
     in->wrap_last       = av_malloc_array(cap, sizeof(*in->wrap_last));
     in->wrap_wall_last  = av_calloc(cap, sizeof(*in->wrap_wall_last));
@@ -1937,9 +1940,6 @@ static int slot_bind(DemuxArgs *d)
         in->wrap_last[si] = AV_NOPTS_VALUE;
         in->ts_outl[si].last2 = AV_NOPTS_VALUE;
     }
-    vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (vs < 0)
-        return AVERROR_STREAM_NOT_FOUND;
     in->vstream = d->vstream = vs;
     in->vist    = f->streams[vs];
     d->wrap_off = in->wrap_off; d->wrap_last = in->wrap_last; d->wrap_wall_last = in->wrap_wall_last;

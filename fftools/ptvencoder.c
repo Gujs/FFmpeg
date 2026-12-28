@@ -3229,7 +3229,10 @@ static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
          * frames (or PTV_NO_VRESIZE=1): the old 2 s exit for a re-probe. */
         const AVFilterLink *in = d->fsrc->outputs[0];
         int64_t now = av_gettime_relative();
-        if (frame->width != in->w || frame->height != in->h || frame->format != in->format) {
+        /* T-506: a graph built for a standby format has square pixels — a source of the same size in another shape is fitted too */
+        int sar = g_standby_start && frame->sample_aspect_ratio.num > 0 && in->sample_aspect_ratio.num > 0 &&
+                  av_cmp_q(frame->sample_aspect_ratio, in->sample_aspect_ratio);
+        if (frame->width != in->w || frame->height != in->h || frame->format != in->format || sar) {
             int fw = frame->width, fh = frame->height, ff = frame->format;
             if (fw != d->vf_new_w || fh != d->vf_new_h || ff != d->vf_new_fmt) {
                 d->vf_new_w = fw; d->vf_new_h = fh; d->vf_new_fmt = ff; d->vf_new_n = 0; d->vf_adopted = 0;
@@ -3255,16 +3258,20 @@ static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
                     AVRational sa = frame->sample_aspect_ratio.num > 0 ? frame->sample_aspect_ratio : (AVRational){ 1, 1 };
                     AVRational ga = in->sample_aspect_ratio.num > 0 ? in->sample_aspect_ratio : (AVRational){ 1, 1 };
                     double src_dar = (double)fw * sa.num / sa.den / fh, dst_dar = (double)in->w * ga.num / ga.den / in->h;
+                    /* T-694: interlaced pictures are scaled field by field (swscale refuses interlaced -> progressive: every
+                     * picture was dropped); 4:2:0 fields need heights and offsets in fours */
+                    int il = frame->flags & (AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+                    int va = frame->flags & AV_FRAME_FLAG_INTERLACED ? 4 : 2;
                     int rw = in->w, rh = in->h;
-                    if (src_dar > dst_dar * 1.01)      rh = FFALIGN((int)lrint(in->h * dst_dar / src_dar), 2);
+                    if (src_dar > dst_dar * 1.01)      rh = FFALIGN((int)lrint(in->h * dst_dar / src_dar), va);
                     else if (src_dar < dst_dar / 1.01) rw = FFALIGN((int)lrint(in->w * src_dar / dst_dar), 2);
-                    sc->width = in->w; sc->height = in->h; sc->format = in->format;
+                    sc->width = in->w; sc->height = in->h; sc->format = in->format; sc->flags |= il;
                     if (!d->vf_sws && !(d->vf_sws = sws_alloc_context()))
                         ret = AVERROR(ENOMEM);
                     if (ret >= 0 && (rw != in->w || rh != in->h)) {   /* letter- / pillarbox: scale into a black frame */
                         AVFrame *fit = av_frame_alloc();
                         ptrdiff_t ls[4];
-                        int ox = (in->w - rw) / 2 & ~1, oy = (in->h - rh) / 2 & ~1, k2;
+                        int ox = (in->w - rw) / 2 & ~1, oy = (in->h - rh) / 2 & ~(va - 1), k2;
                         const AVPixFmtDescriptor *pd = av_pix_fmt_desc_get(in->format);
                         ret = fit ? av_frame_get_buffer(sc, 0) : AVERROR(ENOMEM);
                         if (ret >= 0) {
@@ -3272,7 +3279,7 @@ static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
                             ret = av_image_fill_black(sc->data, ls, in->format, frame->color_range, in->w, in->h);
                         }
                         if (ret >= 0) {
-                            fit->width = rw; fit->height = rh; fit->format = in->format;
+                            fit->width = rw; fit->height = rh; fit->format = in->format; fit->flags |= il;
                             ret = sws_scale_frame(d->vf_sws, fit, frame);
                         }
                         if (ret >= 0 && pd) {          /* copy the fitted picture into the centre, plane by plane */
@@ -3635,8 +3642,9 @@ static void *decode_thread(void *arg)
                     if (av_thread_message_queue_recv(d->video_q, &sp,
                                                      AV_THREAD_MESSAGE_NONBLOCK) < 0)
                         break;                                   /* drained — stop */
-                    if ((sp->flags & AV_PKT_FLAG_KEY) && shed_n > 0) {
-                        pkt = sp;                                /* GOP boundary: this key DECODES */
+                    if (((sp->flags & AV_PKT_FLAG_KEY) && shed_n > 0) || (sp->flags & PTV_PKT_FLAG_SLOT_BIND)) {
+                        pkt = sp;                                /* GOP boundary: this key DECODES (T-506: a decoder
+                                                                  * hand-over is no picture — never shed) */
                         break;
                     }
                     if (sp->dts != AV_NOPTS_VALUE) {
