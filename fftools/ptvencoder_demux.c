@@ -2289,7 +2289,8 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             /* T-691: back after a pause, and the bound one stopped with the VIDEO's own move to another PID just now = born anew
              * (an ad clip's PID at a later break, never taken over at the one before). Else it stays the stream that once ran
              * next to the bound one, however it pauses (Codex) */
-            if (d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc)
+            if (d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc &&
+                d->amove_run[ni] > d->vmove_wc - 5000000)     /* (it came with that move: the takeover takes ~3 s) */
                 born = d->amove_run[ni];
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
