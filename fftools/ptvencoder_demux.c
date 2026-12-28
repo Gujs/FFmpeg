@@ -2330,8 +2330,10 @@ static void decl_reconcile(DemuxArgs *d)
             d->aid_set  &= ~(1u << j);             /* identity taken again on the new layout (its language may differ) */
             d->a_orphan &= ~(1u << j);
         }
+        if (j < 32 && d->a_silent_pid[j] != f->streams[si]->id)
+            d->a_silent &= ~(1u << j);
         if (si == was && f->streams[si]->codecpar->codec_id == d->acodec[j])
-            continue;                              /* (logged silent = still so, until its own packet comes) */
+            continue;                              /* (the same PID logged silent = still so, until its own packet comes) */
         if (j < 32)
             d->a_silent &= ~(1u << j);
         if (audio_bind_send(d, f, j, si) < 0) {
@@ -2973,16 +2975,20 @@ static void ptv_src_check(DemuxArgs *d, int64_t now)
         int s = d->astream[j];
         const AVDictionaryEntry *lang;
         int64_t last;
+        if (s >= 0 && s < d->nb_streams_open && d->a_silent_pid[j] != f->streams[s]->id)
+            d->a_silent &= ~(1u << j);              /* the mark is one PID's: another one starts without it */
         if (s < 0 || s >= d->nb_streams_open || !d->wrap_wall_last || !(last = d->wrap_wall_last[s]))
             continue;                               /* not mapped to this source / never flowed */
         last = FFMAX(last, d->v_flow_wc);           /* a whole-source outage is not the audio's silence */
         lang = av_dict_get(f->streams[s]->metadata, "language", NULL, 0);
         if (!(d->a_silent & (1u << j)) && now - last >= 10000000 && now - d->v_last_wc < 1000000) {
             d->a_silent |= 1u << j;
+            d->a_silent_wc[j]  = now;
+            d->a_silent_pid[j] = f->streams[s]->id;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d audio track %d (stream #%d, pid 0x%x, %s) silent for %.0f s "
                    "while the video flows\n", slot, j, s, f->streams[s]->id, lang ? lang->value : "und",
                    (now - last) / 1e6);
-        } else if ((d->a_silent & (1u << j)) && now - d->wrap_wall_last[s] < 1000000) {   /* its own packet, whatever the video does */
+        } else if ((d->a_silent & (1u << j)) && d->wrap_wall_last[s] > d->a_silent_wc[j]) {   /* its own packet since, whatever the video does */
             d->a_silent &= ~(1u << j);
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d audio track %d (stream #%d, pid 0x%x) flowing again\n",
                    slot, j, s, f->streams[s]->id);

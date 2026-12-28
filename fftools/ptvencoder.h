@@ -1706,6 +1706,8 @@ typedef struct DemuxArgs {
     int                   pmt_n;          /* ... its streams: count and PIDs */
     int                   pmt_pid[PTV_SRC_PIDS];
     unsigned              a_silent;       /* mapped audio track j (bit j) logged silent while the video flows */
+    int64_t               a_silent_wc[32];   /* ... when (wall) */
+    int                   a_silent_pid[32];  /* ... and on which PID */
     int64_t               decl_warn_wc;   /* 2.3 T-543: last [PTV-DECL] DEGRADED/MISMATCH line (once a minute; 0 = ok) */
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
