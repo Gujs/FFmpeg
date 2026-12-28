@@ -1686,8 +1686,8 @@ typedef struct DemuxArgs {
 #define PTV_AMOVE_MAX 64
     int8_t                amove_to[PTV_AMOVE_MAX], amove_from[PTV_AMOVE_MAX];
     int64_t               amove_seen[PTV_AMOVE_MAX];   /* wall time the late-born audio stream's first packet came */
-    int64_t               amove_last[PTV_AMOVE_MAX], amove_run[PTV_AMOVE_MAX];   /* 2.4 T-691: ... its latest, and the first
-                                                        * of its run since it was last away for 10 s */
+    int64_t               amove_last[PTV_AMOVE_MAX], amove_run[PTV_AMOVE_MAX];   /* 2.4 T-691: each PID's own latest packet
+                                                        * (taken over or not), the first since it was last away for 10 s */
     int64_t               vmove_wc;       /* 2.4 T-691: wall time the video was last taken over on another PID */
     /* 2.1 T-003 step 1: the source's program and mapped audio, checked once a second from the video path (ptv_src_check) */
     int64_t               src_chk_wc;     /* last check (wall) */

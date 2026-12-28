@@ -2278,10 +2278,6 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
     if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
-    if (!d->amove_run[ni] || now - d->amove_last[ni] > 10000000)   /* longer than the window below: a stream that ran
-                                                                          * across the bound one's stop is never born anew */
-        d->amove_run[ni] = now;
-    d->amove_last[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
      * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream
@@ -2299,12 +2295,13 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             int with_video = d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc && olast > d->vmove_wc - 5000000;
             /* T-691: back after a pause, together with that move = born anew (an ad clip's PID at a later break, never taken
              * over at the one before). Else it stays the stream that once ran next to the bound one, however it pauses */
-            if (with_video && born < olast && d->amove_run[ni] > d->vmove_wc - 5000000)
+            if (grown || (with_video && born < olast))
                 born = d->amove_run[ni];
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
             if (!mapped || ((near || grown) && !with_video) || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
-                os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
+                os->codecpar->codec_id != ls->codecpar->codec_id ||
+                (d->amove_from[oi] && !with_video) ||     /* T-691: taken over before, moved on with the video once more */
                 !olast || now - olast < 2000000 ||
                 born < olast || now - born < 1000000 || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
                 (exact && ptv_audio_role(ls) != ptv_audio_role(os)) ||
@@ -2313,10 +2310,15 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             best = oi;
         }
         if (best >= 0) {
+            int was = d->amove_from[best] ? d->amove_from[best] - 1 : best;
+            if (was != best) {
+                d->amove_to[was]   = 0;
+                d->amove_seen[was] = 0;
+            }
             d->amove_to[ni]     = best + 1;
             d->amove_from[best] = ni + 1;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio moved to pid 0x%x (pid 0x%x silent %.1f s) — "
-                   "taken over in-process on the same track\n", d->url, ls->id, d->ifmt->streams[best]->id,
+                   "taken over in-process on the same track\n", d->url, ls->id, d->ifmt->streams[was]->id,
                    (now - d->wrap_wall_last[best]) / 1e6);
         }
     }
@@ -3007,6 +3009,12 @@ void *demux_thread(void *arg)
         d->tko_syn = 0;
         if (pkt->stream_index < PTV_AMOVE_MAX) {
             int si = pkt->stream_index;
+            int64_t awc = av_gettime_relative();
+            /* T-691: away for longer than the window in audio_move_check: a stream that ran across the bound one's stop is
+             * never born anew */
+            if (!d->amove_run[si] || awc - d->amove_last[si] > 10000000)
+                d->amove_run[si] = awc;
+            d->amove_last[si] = awc;
             if (d->amove_from[si]) {
                 int ni = d->amove_from[si] - 1;
                 d->amove_to[ni] = 0;
