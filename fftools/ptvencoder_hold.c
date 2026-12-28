@@ -211,6 +211,33 @@ void ptv_hold_route(AVFrame *out, int rung)
     av_frame_free(&old);
 }
 
+/* 2.4.1 T-506: the picture before any source picture exists — the reference shape the bars are built in, and the render
+ * cadence the master otherwise publishes with its first tick */
+int ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us)
+{
+    AVFrame *f = av_frame_alloc();
+    ptrdiff_t ls[4];
+    int k, ret;
+    if (!f)
+        return AVERROR(ENOMEM);
+    f->width = w; f->height = h; f->format = fmt;
+    f->sample_aspect_ratio = (AVRational){ 1, 1 };
+    if ((ret = av_frame_get_buffer(f, 0)) >= 0) {
+        for (k = 0; k < 4; k++)
+            ls[k] = f->linesize[k];
+        ret = av_image_fill_black(f->data, ls, fmt, AVCOL_RANGE_MPEG, w, h);
+    }
+    if (ret < 0) {
+        av_frame_free(&f);
+        return ret;
+    }
+    av_frame_free(&d->hr_last);
+    d->hr_last = f;
+    d->hr_pts  = 0;
+    atomic_store_explicit(&g_house_tick_us, tick_us, memory_order_relaxed);
+    return 0;
+}
+
 void ptv_hold_render(DecodeCtx *d)
 {
     HoldPic *hp = d->hr_pic;
@@ -233,7 +260,7 @@ void ptv_hold_render(DecodeCtx *d)
     hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
     if (hs0 != hp->hold_id) { hp->hold_id = hs0; hp->logged = 0; hp->n = 0; }
     el = hs0 ? now - hs0 : 0;
-    frozen = g_hold_mode != PTV_HOLD_BLACK && (!g_freeze_max_us || el < g_freeze_max_us);
+    frozen = !ptv_standby() && g_hold_mode != PTV_HOLD_BLACK && (!g_freeze_max_us || el < g_freeze_max_us);
     if (frozen) {
         f = av_frame_clone(d->hr_last);
     } else {
@@ -246,6 +273,7 @@ void ptv_hold_render(DecodeCtx *d)
             static const char *const name[] = { "black", "bars", "slate" };
             hp->logged = 1;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 held picture \xe2\x86\x92 %s (%s)\n", name[kind],
+                   ptv_standby() ? "no source at the start" :
                    g_hold_mode == PTV_HOLD_BLACK ? "-hold black" : "-freeze_max reached");
         }
         if ((f = av_frame_clone(hp->pic))) {

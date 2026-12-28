@@ -3489,6 +3489,11 @@ static int audio_anchor_and_feed(AudioState *a, AVFrame *frame, int64_t h0)
     int64_t ts = frame->best_effort_timestamp;
     if (ts == AV_NOPTS_VALUE) return 0;
     if (!a->pts_set) {
+        int64_t js = atomic_load_explicit(&g_join_src_us, memory_order_acquire);
+        if (js != AV_NOPTS_VALUE && av_rescale_q(ts, a->ist_tb, AV_TIME_BASE_Q) < js) {   /* T-506: never over the bars */
+            a->anchor_drop_pre++;
+            return 0;
+        }
         int64_t house_us = av_rescale_q(ts, a->ist_tb, AV_TIME_BASE_Q) - h0;
         int64_t fill_us  = 0;
         if (house_us < 0) { a->anchor_drop_pre++; return 0; }   /* audio precedes video anchor: drop */
@@ -4583,7 +4588,7 @@ void *audio_thread(void *arg)
             av_packet_free(&pkt);
             /* 2.3 T-543: a placeholder (no source yet) gets no video packets to pump it while the source holds — its
              * silence follows the house output here, not in one catch-up at the return */
-            if (g_decl_on && a->slot_deferred && !a->pts_set) {   /* declared channels only (Codex re-review M1) */
+            if ((g_decl_on || g_standby_start) && a->slot_deferred && !a->pts_set) {   /* declared channels only (Codex re-review M1) */
                 if ((ret = slot_pump(a)) < 0)
                     break;
                 continue;

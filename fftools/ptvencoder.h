@@ -1923,6 +1923,9 @@ typedef struct Input {
                                               * audio track, binds when its source arrives */
     int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (the first live sibling's) */
     AVRational            geom_sar;
+    int                   acq_mode;          /* 2.4.1 T-506: PTV_ACQ_* while acquiring, for the read interrupt (0 = running) */
+    int64_t               acq_t0;            /* ... when it began */
+    int                   idx;
     int                   cc_lang_join;      /* 2.2 T-072: its CC track was declared before the source arrived and no
                                               * -cc_lang pins the language — the bind reads it from the source */
     _Atomic int           cc_g0_join;        /* ... the G0 subset the bind found, for the emitter (-1 = none pending) */
@@ -2155,11 +2158,23 @@ AVFrame *ptv_hold_cell_pic(void **state, const AVFrame *ref, int64_t elapsed_us)
                                                                                     * no-signal picture (-hold), ref's shape */
 void ptv_hold_cell_free(void **state);
 void ptv_hold_uninit(DecodeCtx *d);
+int  ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us);   /* 2.4.1 T-506: the shape of the bars before any source picture */
 extern int64_t         g_freeze_max_us;  /* 2.0.0-pre6: -freeze_max, 0 = inf */
 extern int64_t         g_fallback_rebind_us;   /* 2.0.0-pre7: -fallback_rebind, 0 = off */
 extern int64_t         g_lost_after_us;  /* -lost_after (default 30 s); pre3: observe only */
 extern _Atomic int     g_src_state;      /* 0 = LIVE, 1 = STALLED */
 extern _Atomic int64_t g_src_hold_start; /* wall us the hold began (0 = not holding) */
+/* 2.4.1 T-506 (-standby WxH@RATE): a single input started while its source was down. The outputs run on the standby format
+ * from the first second: the hold's picture (bars), silence on every planned track. h0 stays unset, so no source label is
+ * placed anywhere; the master sets it when the first source picture is scheduled (g_join_src_us = that picture's label: no
+ * sound from before it is played over the bars). 1 until that picture is on air; also a hold (ptv_src_holding()). */
+extern _Atomic int     g_standby;
+extern _Atomic int64_t g_join_src_us;
+extern int             g_standby_start;  /* this run started on standby (set once, before the threads) */
+static inline int ptv_standby(void)
+{
+    return atomic_load_explicit(&g_standby, memory_order_acquire);
+}
 extern _Atomic int64_t g_src_vread_wc;   /* wall us of the last video packet READ (before any buffering) */
 extern _Atomic int64_t g_src_aread_wc;   /* 2.0.0-pre9.8 (T-076): last transcoded-audio packet read (single input) */
 extern int             g_src_hold_act;   /* 2.0.0-pre4: act on STALLED (engine freeze, accounting); 0 = observe
@@ -2196,6 +2211,7 @@ char *ptv_regulate_start(const char *url, int64_t delay_us, int k);
 void  ptv_regulate_stop(void);
 int   ptv_regulate_on(int k);           /* 2.3 T-552: input k is read through a regulator */
 int   ptv_regulate_unregulated(void);   /* 2.2 T-444: inputs passing unregulated now (no clock), for the status line */
+int   ptv_regulate_seen(int k);           /* 2.4.1 T-506: input k's regulator has received data */
 int   ptv_regulated(int k);               /* 2.2.6 T-562: input k runs through a regulator (its clock follow = PCR only) */
 int   ptv_regulate_rate(int k, int64_t *ppm, int64_t *se);   /* 2.2.1 T-471: input k's source clock rate measured on its PCR (1 = a measure) */
 /* 2.2: audio track rules on -map (ptvencoder_bind.c, spec §7): a:main | a:langs | a:lang=xxx | a:multich | a:pid=0x.. |

@@ -1917,11 +1917,14 @@ static int video_take_over(DemuxArgs *d, int si)
     return 0;
 }
 
+static void decl_reconcile(DemuxArgs *d);
+
 static int slot_bind(DemuxArgs *d)
 {
     struct Input *in = d->in;
     AVFormatContext *f = in->ifmt;
-    int nb = f->nb_streams, cap = nb + (g_decl_on ? PTV_STREAM_SLACK_DECL : PTV_STREAM_SLACK), si, j, vs;   /* 2.2: room for adopted streams */
+    int nb = f->nb_streams, si, j, vs;
+    int cap = g_decl_on ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
 
     in->wrap_off        = av_calloc(cap, sizeof(*in->wrap_off));
     in->wrap_last       = av_malloc_array(cap, sizeof(*in->wrap_last));
@@ -1951,7 +1954,7 @@ static int slot_bind(DemuxArgs *d)
         PtvBindRule br;
         PtvBindPick pk;
         int r;
-        if (d->astream[j] >= 0 || !d->abind[j][0])
+        if (d->astream[j] >= 0 || !d->abind[j][0] || g_decl_on)   /* (declared tracks: reconciled together, below) */
             continue;
         if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content */
             si = ptv_bind_audio(f, d->rsync_slot, &br, 1, &pk, 1, 0) == 1 ? pk.stream : nb;
@@ -1995,6 +1998,16 @@ static int slot_bind(DemuxArgs *d)
             return r;
     }
     d->ifmt = f;                                     /* *d->ifmt_home == in->ifmt already (the acquire set it) */
+    if (d->single) {                                 /* 2.4.1 T-506: a single input that started on standby */
+        if (g_decl_on)
+            decl_reconcile(d);
+        for (si = 0; si < nb; si++)                  /* the declared SCTE-35 PID takes the stream already there */
+            if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
+                open_seed(d, si);
+        av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d the source is there: decoders open, its first picture follows the bars\n",
+               d->rsync_slot);
+        return 0;
+    }
     av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d WAITING → LIVE: slot %d joins the mosaic\n", d->rsync_slot, d->rsync_slot);
     return 0;
 }
@@ -3434,7 +3447,7 @@ void *demux_thread(void *arg)
                 /* 2.0.0-pre8.5: a classification in progress finishes even if the hold ended between its two
                  * packets (copied AC-3 + mid-GOP cut: the state flipped back to LIVE after the tail, the class was
                  * never set, the audio waiting for it ran into its 4 s cap and video waited at the gate: 1.9 s dark) */
-                if (atomic_load_explicit(&g_src_state, memory_order_relaxed) || d->src_pend) {
+                if ((atomic_load_explicit(&g_src_state, memory_order_relaxed) && !ptv_standby()) || d->src_pend) {
                     /* 2.2.2 T-502: a class belongs to ONE hold — the classifier is armed again when the next hold
                      * begins (g_src_hold_start, as the audio's rejoin buffer is: T-489), not only by a video packet read
                      * while LIVE. A return that ends as its hold ends (back for 1 s: the last picture is read as the
