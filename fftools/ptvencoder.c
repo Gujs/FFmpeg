@@ -8043,10 +8043,11 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                      ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed & decl_members, NULL, 0, pk,
                                        FF_ARRAY_ELEMS(pk), verbose) : 0;
             }
-            else {                   /* T-695: the sound of the picture's own programme, as at a late join (slot_bind) */
-                const uint64_t memb = ptv_prog_mask(kfmt, n_input > 1 ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0)
-                                                                      : decl_video_index(kfmt, outg));
-                np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, memb, NULL, 0, pk, FF_ARRAY_ELEMS(pk), verbose);
+            else {                   /* T-695: the sound of the picture's own programme, as at a late join (slot_bind); past
+                                      * 64 streams the mask cannot name them all: every programme's, as before */
+                const int vs = fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : decl_video_index(kfmt, outg);
+                np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, kfmt->nb_streams > 64 ? 0 : ptv_prog_mask(kfmt, vs), NULL, 0,
+                                       pk, FF_ARRAY_ELEMS(pk), verbose);
             }
             if (br->decl) {
                 /* 2.3 T-543: a declared track — one, always. Nothing in its language yet = a placeholder (the T-386

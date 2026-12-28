@@ -1985,7 +1985,8 @@ static int slot_bind(DemuxArgs *d)
             continue;
         if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content; T-506,
                                                           * T-695: within the picture's programme, as resolve_plan */
-            si = (!d->single || memb) && ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, memb, NULL, 0, &pk, 1, 0) == 1 ?
+            si = (!d->single || memb || br.kind == PTV_BIND_PID || br.kind == PTV_BIND_INDEX) &&
+                 ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, d->single || nb <= 64 ? memb : 0, NULL, 0, &pk, 1, 0) == 1 ?
                  pk.stream : nb;
         else
             for (si = 0; si < nb; si++)
@@ -2545,7 +2546,7 @@ static int standby_adopt(DemuxArgs *d, int si)
         return 0;
     for (j = 0; j < d->n_audio && (d->astream[j] >= 0 || !d->abind[j][0]); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
-        f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || !decl_member(d, si) ||
+        f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
         return 0;
     for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)      /* a rule picks among what the programme holds now */
@@ -2556,7 +2557,8 @@ static int standby_adopt(DemuxArgs *d, int si)
         PtvBindPick pk;
         if (d->astream[j] >= 0 || !d->abind[j][0])
             continue;
-        if (ptv_bind_parse(d->abind[j], &r) > 0 ? ptv_bind_audio_in(f, slot, &r, 0, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
+        if (ptv_bind_parse(d->abind[j], &r) > 0 ? (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX) ||
+                                                  ptv_bind_audio_in(f, slot, &r, 0, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
                                                 : avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
             continue;
         ptv_tl_grow(d->tl, si + 1);
