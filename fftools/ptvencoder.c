@@ -8030,7 +8030,12 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             if (def) {               /* 2.0.2 T-386: a placeholder, silent until the slot binds (the rule picks then) */
                 memset(&pk[0], 0, sizeof pk[0]);
                 pk[0].stream = -1;
-                if (br->label) av_strlcpy(pk[0].lang, br->label, sizeof pk[0].lang);
+                {   /* the language the rule names, tag and PID, as at a live start */
+                    const char *l = br->kind == PTV_BIND_LANG ? br->arg : br->lang;
+                    if (l) av_strlcpy(pk[0].key_lang, l, sizeof pk[0].key_lang);
+                    if (br->label) l = br->label;
+                    if (l) av_strlcpy(pk[0].lang, l, sizeof pk[0].lang);
+                }
                 pk[0].disp = br->dflt || br->kind == PTV_BIND_MAIN ? AV_DISPOSITION_DEFAULT : 0;
                 np = 1;
                 if (verbose)
