@@ -1685,9 +1685,10 @@ typedef struct DemuxArgs {
      * packets are routed to the bound stream's index (amove_to[new] = bound + 1; amove_from[bound] = new + 1) */
 #define PTV_AMOVE_MAX 64
     int8_t                amove_to[PTV_AMOVE_MAX], amove_from[PTV_AMOVE_MAX];
-    int8_t                amove_alt[PTV_AMOVE_MAX];    /* 2.4 T-691: bound + 1: fed that stream until another PID took its place with
-                                                        * the video (an ad clip's), at amove_off; its next packet = it is back, like the bound PID's own */
-    int64_t               amove_off[PTV_AMOVE_MAX];
+    int8_t                amove_alt[PTV_AMOVE_MAX];    /* 2.4 T-691: bound + 1: a PID that fed that stream before the one that feeds it now
+                                                        * (an ad clip's, the programme's); it is back on it when it flows again */
+    uint64_t              amove_clip;     /* 2.4 T-691: PIDs whose take-over only the video's move allowed, not the T-484 rule */
+    struct { int id; char lang[8]; } amove_pid[PTV_AMOVE_MAX];   /* ... every stream's PID and language, for a reopen */
     int64_t               amove_seen[PTV_AMOVE_MAX];   /* wall time the late-born audio stream's first packet came */
     int64_t               amove_last[PTV_AMOVE_MAX], amove_run[PTV_AMOVE_MAX];   /* 2.4 T-691: each PID's own latest packet
                                                         * (taken over or not), the first since it was last away for 10 s */
