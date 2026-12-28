@@ -6163,8 +6163,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     if (ptv_ladder_on()) {   /* 2.2 (spec §16): -max_res trims the ladder at output start; ptvencoder builds the graph */
         /* 2.2.0-pre4: a mosaic takes -ladder too (Metropolitan's SV_LADDER); a single input's explicit WxH rungs are
          * fitted by the source's display aspect at the start (a later size change is scaled into the start size, T-406) */
-        const AVStream *vst = !multiview && inputs[0].vstream >= 0 ? inputs[0].ifmt->streams[inputs[0].vstream] : NULL;
         const int sbs = g_standby_start;             /* T-506: the standby's shape stands for the source's */
+        const int vs  = !multiview && !sbs ? standby_video(&inputs[0]) : -1;   /* (inputs[].vstream is set below: the first
+                                                      * stream stood here, a source whose video comes later was not trimmed) */
+        const AVStream *vst = vs >= 0 ? inputs[0].ifmt->streams[vs] : NULL;
         if ((ret = ptv_ladder_finish(outs, multiview ? n_input : 1, sbs ? g_sb_w : vst ? vst->codecpar->width : 0,
                                      sbs ? g_sb_h : vst ? vst->codecpar->height : 0,
                                      sbs ? (AVRational){ 1, 1 } : vst ? av_guess_sample_aspect_ratio(inputs[0].ifmt, (AVStream *)vst, NULL)

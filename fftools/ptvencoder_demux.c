@@ -1985,7 +1985,7 @@ static int slot_bind(DemuxArgs *d)
             continue;
         if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content; T-506: on a
                                                           * single input within the picture's programme, as standby_adopt */
-            si = memb && ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, d->single ? memb : 0, NULL, 0, &pk, 1, 0) == 1 ?
+            si = (!d->single || memb) && ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, d->single ? memb : 0, NULL, 0, &pk, 1, 0) == 1 ?
                  pk.stream : nb;
         else
             for (si = 0; si < nb; si++)
