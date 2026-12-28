@@ -2541,6 +2541,7 @@ static int standby_adopt(DemuxArgs *d, int si)
 {
     AVFormatContext *f = d->ifmt;
     uint64_t memb = 0;
+    int64_t now = av_gettime_relative();
     int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (!g_standby_start || !d->single)
         return 0;
@@ -2549,8 +2550,14 @@ static int standby_adopt(DemuxArgs *d, int si)
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
         return 0;
-    for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)      /* a rule picks among what the programme holds now */
-        if (f->streams[j]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && decl_member(d, j))
+    if (now - d->sb_last[si] > 2000000)
+        d->sb_first[si] = now;
+    d->sb_last[si] = now;
+    /* a rule picks among what the programme holds now; once this one has flowed for 1 s, only among those that flow (a
+     * better one the PMT names but nobody sends must not keep the track silent) */
+    for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)
+        if (f->streams[j]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && decl_member(d, j) &&
+            (now - d->sb_first[si] < 1000000 || now - d->sb_last[j] < 1000000))
             memb |= 1ULL << j;
     for (j = 0; j < d->n_audio; j++) {
         PtvBindRule r;

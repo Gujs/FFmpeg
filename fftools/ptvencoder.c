@@ -8045,7 +8045,8 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             }
             else {                   /* T-695: the sound of the picture's own programme, as at a late join (slot_bind); past
                                       * 64 streams the mask cannot name them all: every programme's, as before */
-                const int vs = fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : decl_video_index(kfmt, outg);
+                const AVCodec *vd = NULL;
+                const int vs = fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0) : decl_video_index(kfmt, outg);
                 np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, kfmt->nb_streams > 64 ? 0 : ptv_prog_mask(kfmt, vs), NULL, 0,
                                        pk, FF_ARRAY_ELEMS(pk), verbose);
             }
