@@ -3569,15 +3569,17 @@ static void cc_pend_add(DecodeCtx *d, const AVPacket *pkt)
  * RAV / RAV_Espanol at a mass restart ran without teletext); the log names the channels to pin */
 static void cc_tap_ordered(DecodeCtx *d, AVFrame *frame)
 {
+    const AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC);
+    int k, real = 0;
+    for (k = 0; sd && k + 2 < sd->size; k += 3)   /* a valid 608 pair that is not null padding (many encoders send
+                                                   * A/53 with nulls only: that is no caption carrier) */
+        real += (sd->data[k] & 4) && (sd->data[k] & 3) < 2 && ((sd->data[k + 1] | sd->data[k + 2]) & 0x7f);
+    if (real)
+        ptv_layout_cc(d->hb_slot);                /* T-554: remembered with the source's layout */
     if (!d->cc.on) {
-        const AVFrameSideData *sd = d->cc_off_seen < 10 ? av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC) : NULL;
-        int k;
-        for (k = 0; sd && k + 2 < sd->size; k += 3)   /* a valid 608 pair that is not null padding (many encoders send
-                                                       * A/53 with nulls only: that is no caption carrier) */
-            if ((sd->data[k] & 4) && (sd->data[k] & 3) < 2 && ((sd->data[k + 1] | sd->data[k + 2]) & 0x7f) &&
-                ++d->cc_off_seen == 10)
-                av_log(NULL, AV_LOG_WARNING, "[PTV-CC] in%d the source carries EIA-608 captions (A/53) but -cc_extract "
-                       "is not set for it — no teletext is made from them\n", d->hb_slot);
+        if (d->cc_off_seen < 10 && (d->cc_off_seen += real) >= 10)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-CC] in%d the source carries EIA-608 captions (A/53) but -cc_extract "
+                   "is not set for it — no teletext is made from them\n", d->hb_slot);
         if (!d->cc.strip)
             return;
     }
@@ -7562,6 +7564,7 @@ static const OptionDef ptv_options[] = {
     { "audio_dedup_chan_strict", OPT_TYPE_BOOL, 0,                   { .off = 0 }, "audio rules: the channel count also splits duplicate groups" },
     { "bind_report",      OPT_TYPE_STRING, 0,                        { .off = 0 }, "dry run: open the inputs (waiting at most this long), print every output stream with its PID and source, exit without encoding", "dur" },
     { "regulate",         OPT_TYPE_STRING, 0,                        { .off = 0 }, "read every udp:// input at its PCR time + this delay (absorbs burst-and-gap delivery; default 0.5s, 0 = off)", "dur" },
+    { "layout_dir",       OPT_TYPE_STRING, 0,                        { .off = 0 }, "remember what each udp input carries in one small file per address in this directory (written after 60 s of a steady source; nothing reads it yet)", "dir" },
     { "standby",          OPT_TYPE_STRING, 0,                        { .off = 0 }, "single input: no source at the start = bars and silence at once in this format, the source joins later", "WxH@rate" },
     { "wait_input",       OPT_TYPE_STRING, 0,                        { .off = 0 }, "give up if the input has no video after this long (default inf)", "dur" },
     { "stall_min",        OPT_TYPE_STRING, 0,                        { .off = 0 }, "content gone + input silent this long = STALLED (default 3s)", "dur" },
@@ -8688,6 +8691,8 @@ int main(int argc, char **argv)
                 uninit_parse_context(&octx); return 1;
             }
         }
+        if (!strcmp(octx.global_opts.opts[gi].key, "layout_dir"))                    /* 2.4.1 T-554 */
+            g_layout_dir = octx.global_opts.opts[gi].val;
         if (!strcmp(octx.global_opts.opts[gi].key, "wait_input")) {
             const char *v = octx.global_opts.opts[gi].val;
             if (strcmp(v, "inf") && (av_parse_time(&g_wait_input_us, v, 1) < 0 || g_wait_input_us <= 0)) {
@@ -8770,6 +8775,8 @@ int main(int argc, char **argv)
         g_wait_input_us = g_bind_report_us;
     if (g_regulate_us < 0)              /* 2.2 T-439: regulated by default, a short de-jitter delay */
         g_regulate_us = PTV_REGULATE_DEFAULT_US;
+    for (int k = 0; k < ins->nb_groups && !g_bind_report_us; k++)
+        ptv_layout_input(k, ins->groups[k].arg);   /* T-554: under the address given, not the regulator's */
     if (g_regulate_us > 0) {            /* 2.2 T-423: every udp:// input through its regulator */
         int k;
         for (k = 0; k < ins->nb_groups && k < PTV_MAX_INPUT; k++) {

@@ -909,7 +909,7 @@ typedef struct DecodeCtx {
     int64_t          cc_last_dts;          /* dts of the last video packet sent to the decoder (stream tb) */
     int              cc_pend_n;
     int64_t          cc_kept;              /* such captions tapped (log) */
-    int              cc_off_seen;          /* 2.1 T-400: real 608 pairs seen in a source this run does not extract (10 = logged) */
+    int              cc_off_seen;          /* 2.1 T-400: real 608 pairs seen while this run does not extract them (10 = logged) */
     struct { int64_t pts; int n; uint8_t d[PTV_CC_PEND_BYTES]; } cc_pend[PTV_CC_PEND];
     struct Input    *in;                      /* 2.0.2 T-386: its input (the late bind swaps in the real decoder) */
 } DecodeCtx;
@@ -2222,6 +2222,11 @@ static inline int ptv_url_passive(const char *u)
 #define PTV_REGULATE_DEFAULT_US 500000   /* 2.2 T-439: no -regulate = 0.5 s (the jitter of every non-bursty source measured) */
 char *ptv_regulate_start(const char *url, int64_t delay_us, int k);
 void  ptv_regulate_stop(void);
+/* 2.4.1 T-554: the saved source layout (ptvencoder_layout.c) */
+extern const char *g_layout_dir;          /* -layout_dir (NULL = off) */
+void  ptv_layout_input(int k, const char *url);   /* input k's address as given, before the regulator */
+void  ptv_layout_look(int k, const AVFormatContext *f, int vstream, int flowing, int64_t now);   /* its demux thread, 1/s */
+void  ptv_layout_cc(int k);               /* a decoded picture with real EIA-608 data */
 int   ptv_regulate_on(int k);           /* 2.3 T-552: input k is read through a regulator */
 int   ptv_regulate_unregulated(void);   /* 2.2 T-444: inputs passing unregulated now (no clock), for the status line */
 int   ptv_regulate_seen(int k);           /* 2.4.1 T-506: input k's regulator has received data */

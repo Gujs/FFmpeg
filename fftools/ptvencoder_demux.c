@@ -3337,6 +3337,7 @@ void *demux_thread(void *arg)
             video_take_over(d, pkt->stream_index);
         {
             int64_t pnow = av_gettime_relative();
+            int looked = 0;
             if (pkt->stream_index == d->vstream) {
                 /* 2.2 T-428 (spec §6): a PMT update changed the video codec on the same PID (lavf rewrites the stream's
                  * codec in place): the decoder is swapped before this packet, the picture resumes at the new codec's next
@@ -3378,7 +3379,9 @@ void *demux_thread(void *arg)
             }
             if (pnow - d->src_chk_wc >= 1000000 || pmt_moved(d))   /* T-003: any stream — a PMT update can move the video
                                                                   * itself; 2.2 T-427: a new PMT at once (a re-bind) */
-                ptv_src_check(d, pnow);
+                ptv_src_check(d, pnow), looked = 1;
+            if (looked)                              /* T-554: what this source carries, remembered for a start without it */
+                ptv_layout_look(FFMAX(d->rsync_slot, 0), d->ifmt, d->vstream, pnow - d->v_last_wc < 2000000, pnow);
         }
         /* 2.0.0-pre17 T-348 (see aac_next): a frame without its own PES label (pos < 0: lavf split it out of the
          * PES and interpolated its label) gets the previous label + the previous frame's ADTS duration */
