@@ -2301,7 +2301,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int64_t now = av_gettime_relative();
     const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
     if (d->amove_alt[ni])
-        return;                                /* T-691: it has its track: back on it once the clip's sound has stopped */
+        return;                                /* T-691: it has its track: back on it with its next packet */
     if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
@@ -2342,6 +2342,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
                 d->amove_to[was]   = 0;
                 d->amove_seen[was] = 0;
                 d->amove_alt[was]  = best + 1;
+                d->amove_off[was]  = now;
             }
             d->amove_to[ni]     = best + 1;
             d->amove_from[best] = ni + 1;
@@ -3056,19 +3057,17 @@ void *demux_thread(void *arg)
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
             } else {
-                if (d->amove_alt[si]) {            /* T-691: a displaced one flows again and its successor has stopped */
-                    int oi = d->amove_alt[si] - 1, cur = d->amove_from[oi] - 1;
-                    if (awc - d->amove_last[cur] >= 1000000) {
-                        d->amove_to[cur]   = 0;
-                        d->amove_seen[cur] = 0;
-                        d->amove_alt[cur]  = oi + 1;
-                        d->amove_alt[si]   = 0;
-                        d->amove_to[si]    = oi + 1;
-                        d->amove_from[oi]  = si + 1;
-                        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again (pid 0x%x silent %.1f s) — "
-                               "back on its track\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[cur]->id,
-                               (awc - d->amove_last[cur]) / 1e6);
-                    }
+                if (d->amove_alt[si]) {            /* T-691: a displaced one flows again (it was silent when it lost its place) */
+                    int oi = d->amove_alt[si] - 1, cur = d->amove_from[oi] - 1, k;
+                    for (k = 0; k < PTV_AMOVE_MAX; k++)      /* what came after it is forgotten, as at the bound PID's own return */
+                        if (d->amove_alt[k] == oi + 1 && d->amove_off[k] >= d->amove_off[si])
+                            d->amove_alt[k] = 0;
+                    d->amove_to[cur]   = 0;
+                    d->amove_seen[cur] = 0;
+                    d->amove_to[si]    = oi + 1;
+                    d->amove_from[oi]  = si + 1;
+                    av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
+                           "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[cur]->id);
                 }
                 if (d->amove_to[si])
                     pkt->stream_index = d->amove_to[si] - 1;
