@@ -1926,6 +1926,7 @@ typedef struct Input {
     int                   acq_mode;          /* 2.4.1 T-506: PTV_ACQ_* while acquiring, for the read interrupt (0 = running) */
     int64_t               acq_t0;            /* ... when it began */
     int                   idx;
+    char                  vspec[64];         /* T-506: the first direct video -map of a standby start ("" = the best one) */
     int                   cc_lang_join;      /* 2.2 T-072: its CC track was declared before the source arrived and no
                                               * -cc_lang pins the language — the bind reads it from the source */
     _Atomic int           cc_g0_join;        /* ... the G0 subset the bind found, for the emitter (-1 = none pending) */

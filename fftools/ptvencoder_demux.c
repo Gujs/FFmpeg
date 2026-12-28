@@ -1926,7 +1926,12 @@ static int slot_bind(DemuxArgs *d)
     int nb = f->nb_streams, si, j, vs;
     int cap = g_decl_on ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
 
-    vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    for (vs = 0; in->vspec[0] && vs < nb; vs++)      /* T-506: the picture the -map names, as a live start picks it */
+        if (f->streams[vs]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+            avformat_match_stream_specifier(f, f->streams[vs], in->vspec) > 0)
+            break;
+    if (!in->vspec[0] || vs == nb)
+        vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (vs < 0)
         return AVERROR_STREAM_NOT_FOUND;   /* (before anything is set up: the caller tries again) */
     in->wrap_off        = av_calloc(cap, sizeof(*in->wrap_off));

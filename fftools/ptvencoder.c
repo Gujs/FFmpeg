@@ -8013,6 +8013,8 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 int idx = tcnt[0]++;
                 s->venc = og_spec(outg, "c", 'v', idx);
                 s->vbr  = og_spec(outg, "b", 'v', idx);
+                if (!inputs[fidx].vspec[0] && !(s->venc && !strcmp(s->venc, "copy")))
+                    av_strlcpy(inputs[fidx].vspec, spec, sizeof inputs[fidx].vspec);
             } else if (verbose && (!optional || g_standby_start))
                 av_log(NULL, AV_LOG_WARNING, "[PTV-OUT] -map %s: slot %d not live — skipped (spec §9: a slot's "
                        "subtitle / CC exist only if it had them at the start)\n", mv, fidx);
