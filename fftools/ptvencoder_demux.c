@@ -2278,24 +2278,25 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
      * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream
-     * (two same-language tracks of one codec keep their order) */
+     * (two same-language tracks of one codec keep their order); after a move of the video, one that stopped with it goes
+     * before one that was silent long before (T-691) */
     if (now - d->amove_seen[ni] >= 1000000 && d->v_last_wc && now - d->v_last_wc < 1000000) {
         for (int exact = 1; exact >= 0 && best < 0; exact--)
+        for (int near = 1; near >= 0 && best < 0; near--)
         for (oi = 0; oi < (int)d->nb_streams_open && oi < PTV_AMOVE_MAX && best < 0; oi++) {
             const AVStream *os = d->ifmt->streams[oi];
             const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
             int mapped = 0, j;
             int64_t born = d->amove_seen[ni], olast = d->wrap_wall_last ? d->wrap_wall_last[oi] : 0;
-            /* T-691: back after a pause, and the bound one stopped with the VIDEO's own move to another PID just now = born anew
-             * (an ad clip's PID at a later break, never taken over at the one before). Else it stays the stream that once ran
-             * next to the bound one, however it pauses (Codex) */
-            if (d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc &&
-                olast > d->vmove_wc - 5000000 &&              /* (the old one stopped with that move) */
-                d->amove_run[ni] > d->vmove_wc - 5000000)     /* (it came with that move: the takeover takes ~3 s) */
+            /* the bound one stopped with the VIDEO's own move to another PID, just now (the takeover takes ~3 s) */
+            int with_video = d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc && olast > d->vmove_wc - 5000000;
+            /* T-691: back after a pause, together with that move = born anew (an ad clip's PID at a later break, never taken
+             * over at the one before). Else it stays the stream that once ran next to the bound one, however it pauses */
+            if (with_video && born < olast && d->amove_run[ni] > d->vmove_wc - 5000000)
                 born = d->amove_run[ni];
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
-            if (!mapped || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+            if (!mapped || (near && !with_video) || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
                 os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
                 !olast || now - olast < 2000000 ||
                 born < olast || now - born < 1000000 || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
