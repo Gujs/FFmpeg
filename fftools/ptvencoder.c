@@ -4950,6 +4950,11 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         ret = avformat_open_input(&in->ifmt, in->url, NULL, &o);
         av_dict_free(&o);
         if (ret >= 0) ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {   /* given up during the look: lavf may
+                                                   * still call a cut look a success; the slot joins later like any other */
+            if (in->ifmt) avformat_close_input(&in->ifmt);
+            return in->open_ret = AVERROR_EXIT;
+        }
         if (ret >= 0 && nogeo && !av_dict_get(opts, "probesize", NULL, 0))
             in->ifmt->probesize = psize;          /* the look only: while the channel runs it bounds how much lavf holds back
                                                    * for a stream it cannot identify (T-073; review of T-554) */
@@ -4991,10 +4996,6 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         if (mode == PTV_ACQ_FIRST)
             sb_first_over(in);                   /* latch the data evidence before the close */
         if (in->ifmt) avformat_close_input(&in->ifmt);
-        if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {
-            in->open_ret = AVERROR_EXIT;
-            return in->open_ret;
-        }
         if ((sb || mosaic) && atomic_load_explicit(&g_t_stop, memory_order_relaxed))   /* mosaic: a slot without a source
                                                    * kept the process alive after -t (review of T-554) */
             return in->open_ret = AVERROR_EXIT;

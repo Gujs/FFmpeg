@@ -1530,6 +1530,12 @@ static void reopen_alias_pick(const DemuxArgs *d, const AVFormatContext *nf, uns
     }
 }
 
+static int mv_reopen_interrupt(void *opaque)
+{
+    (void)opaque;
+    return atomic_load_explicit(&g_t_stop, memory_order_relaxed);   /* a mosaic slot waiting for its source blocks no -t */
+}
+
 static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
 {
     AVFormatContext *nf = NULL;
@@ -1544,6 +1550,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
         return AVERROR(ENOMEM);
     if (d->single)
         nf->interrupt_callback = (AVIOInterruptCB){ ptv_src_interrupt, NULL };
+    else
+        nf->interrupt_callback = (AVIOInterruptCB){ mv_reopen_interrupt, NULL };
     av_dict_copy(&o2, d->reopen_opts, 0);
     r = avformat_open_input(&nf, d->url, NULL, &o2);
     av_dict_free(&o2);
