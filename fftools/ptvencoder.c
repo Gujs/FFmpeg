@@ -4923,6 +4923,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
     int mosaic = mode == PTV_ACQ_SLOT, sb = mode == PTV_ACQ_FIRST || mode == PTV_ACQ_STANDBY;
     int64_t t0 = av_gettime_relative(), next_note = 0, probing_since = 0;
     int attempt = 0, state = -1;                  /* 0 = WAITING (no data), 1 = PROBING (no video geometry) */
+    int nogeo = 0;                                /* T-554: the last look saw the video but no keyframe of it */
 
     for (;;) {
         AVDictionary *o = NULL;
@@ -4932,6 +4933,12 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
 
         attempt++;
         av_dict_copy(&o, opts, 0);                /* open consumes recognized entries: fresh copy per try */
+        if (nogeo) {                              /* T-554: lavf's own window (5-8 s) misses the keyframe of a long GOP again and
+                                                   * again (Winnies_Playhouse, 8.3 s apart). The look ends as soon as every
+                                                   * stream is known, so only this source pays for the longer one */
+            av_dict_set(&o, "analyzeduration", "20000000", AV_DICT_DONT_OVERWRITE);
+            av_dict_set(&o, "probesize", "20000000", AV_DICT_DONT_OVERWRITE);
+        }
         if (!(in->ifmt = avformat_alloc_context())) { av_dict_free(&o); return AVERROR(ENOMEM); }
         in->ifmt->interrupt_callback = sb ? (AVIOInterruptCB){ standby_interrupt, in } :
                                        mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
@@ -4964,6 +4971,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
                 }
                 snprintf(what, sizeof what, "video %s pid 0x%x has no known geometry yet (no SPS/PPS "
                          "or keyframe in the probe window)", avcodec_get_name(par->codec_id), vst->id);
+                nogeo = 1;
             } else if (sb && in->vspec[0])
                 snprintf(what, sizeof what, "no video stream matches -map %s yet", in->vspec);
             else
