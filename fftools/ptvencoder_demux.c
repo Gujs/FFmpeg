@@ -1512,7 +1512,10 @@ static void reopen_alias_pick(const DemuxArgs *d, const AVFormatContext *nf, uns
             if ((int)k != cur && d->amove_alt[k] != (int)i + 1)
                 continue;
             for (n = 0; n < nb; n++)
-                here |= nf->streams[n]->id == d->amove_pid[k].id;
+                if (nf->streams[n]->id == d->amove_pid[k].id) {      /* a clip's: with its language, else no evidence */
+                    const AVDictionaryEntry *l = av_dict_get(nf->streams[n]->metadata, "language", NULL, 0);
+                    here |= !clip || !strcmp(l ? l->value : "", d->amove_pid[k].lang);
+                }
             q = here ? ((int)k == cur ? 4 : clip ? 2 : 3) : !clip;
             if (q > rank) {
                 rank = q;
@@ -2298,6 +2301,15 @@ static void audio_seed(DemuxArgs *d, int si)
         d->a_seeded |= 1ULL << si;
 }
 
+/* audio ls may feed bound audio os: the same codec, the same language when both carry one, no role gained (T-620 H2) */
+static int amove_fits(const AVStream *ls, const AVStream *os)
+{
+    const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
+    const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
+    return os->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && os->codecpar->codec_id == ls->codecpar->codec_id &&
+           !PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) && !(nl && ol && strcmp(nl->value, ol->value));
+}
+
 /* 2.4 T-691: a PID the T-484 rule itself had taken over feeds (or fed) bound stream oi: that rule takes it over once only */
 static int amove_held(const DemuxArgs *d, int oi)
 {
@@ -2315,7 +2327,6 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int ni = si_new, oi, best = -1, only_clip = 0;
     int grown = ni < 64 && (d->grow_new >> ni & 1) && !(d->reopen_new >> ni & 1);   /* T-691: only together with the video */
     int64_t now = av_gettime_relative();
-    const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
     if (d->amove_alt[ni])
         return;                                /* T-691: it has its track: back on it with its next packet */
     if (!d->amove_seen[ni])
@@ -2323,21 +2334,19 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
      * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream
-     * (two same-language tracks of one codec keep their order); after a move of the video, one that stopped with it goes
-     * before one that was silent long before (T-691) */
+     * (two same-language tracks of one codec keep their order); then T-691: only one that stopped with the video's move */
     if (now - d->amove_seen[ni] >= 1000000 && d->v_last_wc && now - d->v_last_wc < 1000000) {
         for (int exact = 1; exact >= 0 && best < 0; exact--)
-        for (int near = 1; near >= 0 && best < 0; near--)
+        for (int late = 1; late >= 0 && best < 0; late--)
         for (oi = 0; oi < (int)d->nb_streams_open && oi < PTV_AMOVE_MAX && best < 0; oi++) {
             const AVStream *os = d->ifmt->streams[oi];
-            const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
             int mapped = 0, j;
             int cur = d->amove_from[oi] - 1;          /* the PID that feeds it now (-1 = its own) */
             int64_t own = cur < 0 ? (d->wrap_wall_last ? d->wrap_wall_last[oi] : 0) : d->amove_last[oi];
             int64_t olast = cur < 0 ? own : d->amove_last[cur];
             /* the T-484 rule, on the bound PID's own last packet. T-691: a sound taken over only with the video's move does
              * not stand in its way (without that take-over it would never have) */
-            int late = !grown && own && d->amove_seen[ni] >= own && !amove_held(d, oi);
+            int t484 = !grown && own && d->amove_seen[ni] >= own && !amove_held(d, oi);
             /* T-691: it stopped with the VIDEO's move to another PID, just now (the takeover takes ~3 s), and this one came
              * after it: born, or back after 10 s away (an ad clip's PID at a later break) */
             int with_video = d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc && olast > d->vmove_wc - 5000000;
@@ -2345,13 +2354,11 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
                                       (d->amove_run[ni] >= olast && now - d->amove_run[ni] >= 1000000));
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
-            if (!mapped || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || os->codecpar->codec_id != ls->codecpar->codec_id ||
-                !olast || now - olast < 2000000 || (near ? !clip : !late) || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
-                (exact && ptv_audio_role(ls) != ptv_audio_role(os)) ||
-                (nl && ol && strcmp(nl->value, ol->value)))   /* T-620 candidate review H2: the same role */
+            if (!mapped || !olast || now - olast < 2000000 || !(late ? t484 : clip) || !amove_fits(ls, os) ||
+                (exact && ptv_audio_role(ls) != ptv_audio_role(os)))
                 continue;
             best = oi;
-            only_clip = !late;
+            only_clip = !t484;
         }
         if (best >= 0) {
             int was = d->amove_from[best] ? d->amove_from[best] - 1 : best;
@@ -2941,6 +2948,9 @@ void *demux_thread(void *arg)
                     const AVDictionaryEntry *pl = av_dict_get(d->ifmt->streams[oi]->metadata, "language", NULL, 0);
                     d->amove_pid[oi].id = d->ifmt->streams[oi]->id;   /* Fable L-c; candidate review H1: its own language, the */
                     snprintf(d->amove_pid[oi].lang, sizeof d->amove_pid[oi].lang, "%s", pl ? pl->value : "");   /* original's kept */
+                    if (d->amove_alt[oi] && !(d->amove_clip >> oi & 1) &&      /* T-691: the programme's PID behind a clip's: a */
+                        (d->amove_clip >> (d->amove_from[d->amove_alt[oi] - 1] - 1) & 1))     /* T-484 candidate after it */
+                        d->reopen_new |= 1ULL << oi;
                 }
                 if (d->single) {
                     int64_t vr = atomic_load_explicit(&g_src_vread_wc, memory_order_relaxed);
@@ -3072,9 +3082,12 @@ void *demux_thread(void *arg)
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
             } else {
-                if (d->amove_alt[si]) {            /* T-691: one that fed the track before arrives anew (or the one that does stopped) */
+                if (d->amove_alt[si] && !amove_fits(d->ifmt->streams[si], d->ifmt->streams[d->amove_alt[si] - 1]))
+                    d->amove_alt[si] = 0, d->amove_seen[si] = 0;     /* another sound on that PID now */
+                if (d->amove_alt[si]) {            /* T-691: one that fed the track before arrives anew: back at once; an ad clip's,
+                                                    * and any other: only once the one that feeds it has stopped */
                     int oi = d->amove_alt[si] - 1, cur = d->amove_from[oi] - 1;
-                    if (away >= 1000000 || awc - d->amove_last[cur] >= 2000000) {
+                    if ((away >= 1000000 && !(d->amove_clip >> si & 1)) || awc - d->amove_last[cur] >= 2000000) {
                         d->amove_to[cur]  = 0;
                         d->amove_alt[cur] = oi + 1;
                         d->amove_alt[si]  = 0;
