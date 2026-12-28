@@ -349,7 +349,8 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
         p->stream = sel[i]->si;
         av_strlcpy(p->lang, r->label ? r->label : sel[i]->lang, sizeof p->lang);
         av_strlcpy(p->key_lang, sel[i]->lang, sizeof p->key_lang);
-        p->disp = (st->disposition & ~AV_DISPOSITION_DEFAULT) |   /* the source's flags carry through (§7.2); */
+        p->disp = (mosaic ? 0 : st->disposition & ~AV_DISPOSITION_DEFAULT) |   /* the source's flags carry through (§7.2),
+                                                   * not into a mosaic: a view's track is only that view's sound (T-554) */
                   (sel[i]->ad ? AV_DISPOSITION_VISUAL_IMPAIRED : 0) |   /* the rule decides default; AD says VI */
                   ((r->dflt || (i == 0 && !sel[i]->ad && (r->kind == PTV_BIND_MAIN || r->kind == PTV_BIND_LANGS)))
                    ? AV_DISPOSITION_DEFAULT : 0);
