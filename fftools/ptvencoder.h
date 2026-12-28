@@ -1685,7 +1685,14 @@ typedef struct DemuxArgs {
      * packets are routed to the bound stream's index (amove_to[new] = bound + 1; amove_from[bound] = new + 1) */
 #define PTV_AMOVE_MAX 64
     int8_t                amove_to[PTV_AMOVE_MAX], amove_from[PTV_AMOVE_MAX];
+    int8_t                amove_alt[PTV_AMOVE_MAX];    /* 2.4 T-691: bound + 1: a PID that fed that stream before the one that feeds it now
+                                                        * (an ad clip's, the programme's); it is back on it when it flows again */
+    uint64_t              amove_clip;     /* 2.4 T-691: PIDs whose take-over only the video's move allowed, not the T-484 rule */
+    struct { int id; char lang[8]; } amove_pid[PTV_AMOVE_MAX];   /* ... every stream's PID and language, for a reopen */
     int64_t               amove_seen[PTV_AMOVE_MAX];   /* wall time the late-born audio stream's first packet came */
+    int64_t               amove_last[PTV_AMOVE_MAX], amove_run[PTV_AMOVE_MAX];   /* 2.4 T-691: each PID's own latest packet
+                                                        * (taken over or not), the first since it was last away for 10 s */
+    int64_t               vmove_wc;       /* 2.4 T-691: wall time the video was last taken over on another PID */
     /* 2.1 T-003 step 1: the source's program and mapped audio, checked once a second from the video path (ptv_src_check) */
     int64_t               src_chk_wc;     /* last check (wall) */
     int64_t               v_flow_wc;      /* the video flowing since (wall; a 1 s pause restarts it) */
@@ -1702,7 +1709,9 @@ typedef struct DemuxArgs {
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
                                            * yet (their wrap_wall_last is the video's: not evidence of arrival) */
-    uint64_t              reopen_new;     /* 2.3 T-620: audio streams a reopen found NEW inside the kept range (T-484 candidates) */
+    uint64_t              reopen_new;     /* 2.3 T-620: audio streams NEW inside the open range, found by a reopen (T-484 candidates) */
+    uint64_t              grow_new;       /* 2.4 T-691: audio streams born late behind a higher index that was adopted first: candidates
+                                           * only for a track that stopped with the video's move to another PID */
     uint32_t              decl_lost;      /* 2.3 T-620 (Codex candidate review M2): declared tracks a reordered reopen unbound —
                                            * decl_reconcile reports what became of them */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
@@ -2435,6 +2444,7 @@ extern int64_t g_tl_open_us;             /* a dense packet this far off its path
 PtvTimeline *ptv_tl_alloc(int nb_streams, int cap);
 void ptv_tl_grow(PtvTimeline *t, int nb_streams);   /* 2.2: an adopted stream joins (up to cap) */
 void ptv_tl_follow(PtvTimeline *t, int from, int to); /* 2.2.3 T-533: a moved video continues the old stream's path */
+void ptv_tl_reopened(PtvTimeline *t);                       /* 2.4 T-691: another opening of the source */
 void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs); /* 2.3 T-543: a reopen accepted with fewer streams */
 int  ptv_tl_permute(PtvTimeline *t, const int *perm, int nperm, int nst, int vs); /* 2.3 T-620: a reopen matched by PID */
 void ptv_tl_free(PtvTimeline **t);
