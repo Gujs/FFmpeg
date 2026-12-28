@@ -298,12 +298,6 @@ int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4])
     return 1;
 }
 
-int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
-                   PtvBindPick *out, int max, int verbose)
-{
-    return ptv_bind_audio_in(f, fidx, r, mosaic, 0, NULL, 0, out, max, verbose);
-}
-
 int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
                       uint64_t present, const char *id_lang, int id_role, PtvBindPick *out, int max, int verbose)
 {

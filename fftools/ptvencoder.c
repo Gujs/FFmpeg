@@ -7921,6 +7921,10 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
                 c = og_spec(og, "c", spec[0], cnt[a]++);
             if (c && !strcmp(c, "copy"))
                 return a ? "a copied audio track" : "a copied video track";
+            if (!a && (spec[1] != ':' || !spec[2] || strspn(spec + 2, "0123456789") != strlen(spec + 2)))
+                return "a -map of every video stream";
+            if (!a && cnt[0] > 1)
+                return "a second video in one output";
             if (!a && !vspec[0])
                 av_strlcpy(vspec, spec, vspec_size);
         }
@@ -8039,8 +8043,11 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                      ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, ~decl_claimed & decl_members, NULL, 0, pk,
                                        FF_ARRAY_ELEMS(pk), verbose) : 0;
             }
-            else
-                np = ptv_bind_audio(kfmt, fidx, br, n_input > 1, pk, FF_ARRAY_ELEMS(pk), verbose);
+            else {                   /* T-695: the sound of the picture's own programme, as at a late join (slot_bind) */
+                const uint64_t memb = ptv_prog_mask(kfmt, n_input > 1 ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0)
+                                                                      : decl_video_index(kfmt, outg));
+                np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, memb, NULL, 0, pk, FF_ARRAY_ELEMS(pk), verbose);
+            }
             if (br->decl) {
                 /* 2.3 T-543: a declared track — one, always. Nothing in its language yet = a placeholder (the T-386
                  * stand-in decoder, silent from the first tick, adopted in-process when the language appears). Its

@@ -2246,11 +2246,9 @@ int lang_to_g0_subset(const char *lang);                  /* ISO 639-2 -> telete
 /* 2.3 T-543: a language tag normalised the way the v2 PID rule reads it (aliases folded to the /B code: ger = deu);
  * returns its rank (>= 0) or < 0 for a malformed tag */
 int ptv_lang_norm(const char *tag, char norm[4]);
-/* the rule's source streams on input f (index fidx), at most max; mosaic = never audio description */
-int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
-                   PtvBindPick *out, int max, int verbose);
-/* the same on the streams in present (bit = stream index; 0 = all) of one language + role group (id_lang NULL = any): a
- * re-bind (spec D36: loose within the language + role, never across) */
+/* the rule's source streams on input f (index fidx), at most max; mosaic = never audio description. Among the streams in
+ * present (bit = stream index; 0 = all) of one language + role group (id_lang NULL = any): a re-bind (spec D36: loose
+ * within the language + role, never across) */
 int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic, uint64_t present,
                       const char *id_lang, int id_role, PtvBindPick *out, int max, int verbose);
 /* stream si's relabelled language (8 bytes) and role flags: a rule track's identity, taken at its first bind */

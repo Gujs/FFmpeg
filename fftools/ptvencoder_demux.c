@@ -1983,9 +1983,9 @@ static int slot_bind(DemuxArgs *d)
         int r;
         if (d->astream[j] >= 0 || !d->abind[j][0] || g_decl_on)   /* (declared tracks: reconciled together, below) */
             continue;
-        if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content; T-506: on a
-                                                          * single input within the picture's programme, as standby_adopt */
-            si = (!d->single || memb) && ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, d->single ? memb : 0, NULL, 0, &pk, 1, 0) == 1 ?
+        if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content; T-506,
+                                                          * T-695: within the picture's programme, as resolve_plan */
+            si = (!d->single || memb) && ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, memb, NULL, 0, &pk, 1, 0) == 1 ?
                  pk.stream : nb;
         else
             for (si = 0; si < nb; si++)
