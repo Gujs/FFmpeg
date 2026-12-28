@@ -5797,6 +5797,30 @@ static int is_std_rate(AVRational r, double tol)
     return 0;
 }
 
+/* T-554: a mosaic's own rate — every tile shares one clock, so it runs at the family most live slots belong to (25 / 50 ->
+ * 25, 29.97 / 59.94 / 30 / 60 -> 29.97; a tie = 29.97), as the launcher chose it from its probe. 0 = no slot is of either */
+static int mosaic_rate(const Input *in, int n, AVRational *out)
+{
+    int k, i, pal = 0, ntsc = 0;
+    for (k = 0; k < n; k++) {
+        AVRational r;
+        double v;
+        if (in[k].deferred || !in[k].vist) continue;
+        r = in[k].vist->avg_frame_rate.num ? in[k].vist->avg_frame_rate : in[k].vist->r_frame_rate;
+        v = r.num > 0 && r.den > 0 ? av_q2d(r) : 0;
+        for (i = 1; i <= 2; i++) {
+            pal  += fabs(v - i * 25) <= 0.6;
+            ntsc += fabs(v - i * 29.97) <= 0.6;
+        }
+    }
+    if (!pal && !ntsc) return 0;
+    *out = ntsc >= pal ? (AVRational){ 30000, 1001 } : (AVRational){ 25, 1 };
+    if (pal && ntsc)
+        av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] mosaic of %d slot(s) at 25 / 50 and %d at 29.97 / 59.94: no rate is smooth "
+               "for both\n", pal, ntsc);
+    return 1;
+}
+
 static int resolve_out_rate(const char *opt, AVRational src, enum AVFieldOrder fo, int field_deint, AVRational *out)
 {
     double s = av_q2d(src);
@@ -6278,6 +6302,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         int fdeint = vchain && (strstr(vchain, "send_field") ||   /* bwdif / yadif (+ _cuda) in field mode */
                                 (strstr(vchain, "dif") && strstr(vchain, "mode=1")));
         int isfield = rate_str && !strcmp(rate_str, "field");
+        int mrate = multiview && mosaic_rate(inputs, n_input, &src_fps);
         const char *tsf = getenv("PTV_TEST_SRC_FPS");   /* TEST-ONLY: the probed source rate (a probe's odd reading) */
         if (tsf && av_parse_video_rate(&src_fps, tsf) < 0)
             src_fps = (AVRational){ 25, 1 };
@@ -6287,7 +6312,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         }
         av_log(NULL, AV_LOG_INFO, "[PTV-RATE] output %d/%d (%.3f fps): -r %s, %s %d/%d (%.3f fps, %s)%s\n",
                out_fps.num, out_fps.den, av_q2d(out_fps), rate_str ? rate_str : "(source)",
-               vist ? "source" : "standby", src_fps.num, src_fps.den, av_q2d(src_fps),
+               mrate ? "mosaic" : vist ? "source" : "standby", src_fps.num, src_fps.den, av_q2d(src_fps),
                fo == AV_FIELD_PROGRESSIVE ? "progressive" : fo == AV_FIELD_UNKNOWN ? "field order unknown" : "interlaced",
                isfield && !fdeint ? " — no field-rate deinterlacer in the video chain (bwdif mode=send_field): the source rate"
                                   : "");
@@ -6295,7 +6320,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
          * picture 20 ms after a regular one (AlrightTV, 25p) reads r_frame_rate 50 and an average of 29 — a house
          * clock at 29 repeats ~4 pictures a second. A rate taken from the source that is no standard rate is
          * suspect: say so once, the channel's rate belongs in its configuration (-r / SV_FPS). */
-        if (vist && (!rate_str || !strcmp(rate_str, "source")) && src_fps.num > 0 && !is_std_rate(src_fps, 0.01))
+        if (vist && !mrate && (!rate_str || !strcmp(rate_str, "source")) && src_fps.num > 0 && !is_std_rate(src_fps, 0.01))
             av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] the source rate %.3f fps is no standard rate (r_frame_rate %d/%d): "
                    "the start-up estimate may be off on an irregular source — set the channel's rate (-r <rate>, SV_FPS)\n",
                    av_q2d(src_fps), vist->r_frame_rate.num, vist->r_frame_rate.den);
