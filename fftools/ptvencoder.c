@@ -5182,6 +5182,9 @@ static int mosaic_acquire(Input *inputs, int n_input)
         }
         if (inputs[k].acq_started)
             pthread_join(inputs[k].acq_th, NULL);
+        if (atomic_load_explicit(&inputs[k].acq_abort, memory_order_relaxed))   /* given up = not live, also when its look
+                                                   * ended in the same moment (review of T-554): it joins later */
+            atomic_store_explicit(&inputs[k].acq_live, 0, memory_order_relaxed);
         if (!atomic_load_explicit(&inputs[k].acq_live, memory_order_acquire) && inputs[k].ifmt)
             avformat_close_input(&inputs[k].ifmt);
         atomic_store_explicit(&inputs[k].acq_abort, 0, memory_order_relaxed);   /* the URL context keeps the

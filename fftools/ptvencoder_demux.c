@@ -3167,8 +3167,10 @@ void *demux_thread(void *arg)
                                    rr == AVERROR(EINVAL) ? "came back with another stream layout, not taken" : "still down",
                                    backoff / 1e6);
                     }
-                    if (backoff > 0)
-                        av_usleep((unsigned)backoff);
+                    /* in 0.1 s steps: -t ends the wait too (review of T-554) */
+                    for (int64_t left = backoff; left > 0 && !(g_t_us > 0 &&
+                         atomic_load_explicit(&g_t_stop, memory_order_relaxed)); left -= 100000)
+                        av_usleep((unsigned)FFMIN(left, 100000));
                     if (!d->single && backoff < 5000000) backoff += 1000000;
                 }
                 if (old_shape != old_buf)
