@@ -2290,6 +2290,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
              * (an ad clip's PID at a later break, never taken over at the one before). Else it stays the stream that once ran
              * next to the bound one, however it pauses (Codex) */
             if (d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc &&
+                olast > d->vmove_wc - 5000000 &&              /* (the old one stopped with that move) */
                 d->amove_run[ni] > d->vmove_wc - 5000000)     /* (it came with that move: the takeover takes ~3 s) */
                 born = d->amove_run[ni];
             for (j = 0; j < d->n_audio; j++)
