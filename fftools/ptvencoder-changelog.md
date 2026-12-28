@@ -7,14 +7,19 @@ the v2 `0001` patch (additive, travels with the source to the build box).
 
 ## 2.4.0-pre5 — 2.4.0-pre4 + the sound follows an ad clip on other PIDs and is back with the picture (T-691)
 
-**T-691: ~12 s of silence at every ad break of a source that puts the clip on other PIDs and starts its labels again after it**
-(Western Bound, ~10 breaks an hour, in every version since 2.2.4; single input and mosaic, both audio paths). Two faults:
+**T-691: no sound during an ad clip that comes on other PIDs, and up to ~12 s after a short one** (Western Bound, 5-10 breaks an
+hour, in every version since 2.2.4; single input and mosaic, both audio paths). A 2-minute clip was silent for its whole length:
+128.9 s measured on air, 4.9 s with this version. Two faults:
 
 - The picture moved to the clip's PID, the sound did not, when the clip's PMT lists its sound ahead of its video: once the video
-  was taken over, that sound was no longer looked at. It is now taken over like any moved sound, at every break.
+  was taken over, that sound was no longer looked at. A sound that starts together with the video's move now takes the place of
+  the one that stopped with it, at every break.
 - A clip whose sound was not followed (none, or another codec): the pictures' clock steps twice, the sound's once. That one step
   was taken for the first of the two, and the sound was awaited 5 s for a second, muted, and then late. A sound that is already
   on the pictures' new clock when they step to it now joins them at once.
+
+A track remembers every PID that fed it: the programme's sound is back with its first packet, also when it had moved to another PID
+before the break or comes back on one never seen (~2-3 s then). The take-over of a sound that moves alone is unchanged.
 
 The picture itself still needs ~3 s to follow a PID move; the sound is silent for that long, as before.
 
