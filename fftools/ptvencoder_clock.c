@@ -1593,7 +1593,9 @@ void *output_thread(void *arg)
              * pulldown, exact-rate and slow sources are untouched. Bounded 3 pops/tick (+8%). */
             int pops = 0, got_eof = 0;
             for (;;) {
-                ret = av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
+                /* (T-506: the bars first — the clock that brings the source's picture on air runs on them) */
+                ret = !have && ptv_standby() ? AVERROR(EAGAIN) :
+                      av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
                 if (ret >= 0 && ptv_standby() && *v->h0 == AV_NOPTS_VALUE) {   /* 2.4.1 T-506: the first source picture */
                     if (f->pts == AV_NOPTS_VALUE || f->opaque == &ptv_hold_tag) {
                         av_frame_free(&f);

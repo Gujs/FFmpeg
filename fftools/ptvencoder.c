@@ -3151,6 +3151,16 @@ static void fq_backpressure(DecodeCtx *d)
     d->bp_off = 0;
 }
 
+/* a source picture that left the graph, onto rung i's queue */
+void ptv_graph_push(DecodeCtx *d, int i, AVFrame *out)
+{
+    int lossless = i == 0 && (d->deep_prime_packets > 0 || atomic_load_explicit(&g_bank_pkts, memory_order_relaxed) > 0 ||
+                              ptv_fq_startup_lossless());
+    if (i == 0)
+        atomic_store_explicit(&g_fq0_tail_pts, out->pts, memory_order_relaxed);
+    push_frame_q(d->frame_q[i], lossless ? 0 : d->live, &d->framedrop[i], out);
+}
+
 static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
 {
     int i;
@@ -3386,8 +3396,7 @@ feed:
                 continue;
             }
             out = av_frame_alloc();
-            if (out && i == 0) atomic_store_explicit(&g_fq0_tail_pts, filt->pts, memory_order_relaxed);
-            if (out) { av_frame_move_ref(out, filt); push_frame_q(d->frame_q[i], ((d->deep_prime_packets > 0 || atomic_load_explicit(&g_bank_pkts, memory_order_relaxed) > 0 || ptv_fq_startup_lossless()) && i == 0) ? 0 : d->live, &d->framedrop[i], out); }
+            if (out) { av_frame_move_ref(out, filt); ptv_graph_push(d, i, out); }
             else     { av_frame_unref(filt); }
         }
     }
@@ -7803,11 +7812,13 @@ static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
  * stream number or programme, several outputs taking the picture without a filter graph (nothing fits it to them) */
 static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
 {
-    int g, o, nv = 0;
+    int g, o;
     if (g_bind_report_us)
         return "-bind_report";
-    if (!g_rung_follow || getenv("PTV_NO_HOLD") || getenv("PTV_NO_HOLD_RENDER") || getenv("PTV_HOLD_OBSERVE"))
-        return "PTV_NO_RUNG_FOLLOW / PTV_NO_HOLD / PTV_NO_HOLD_RENDER / PTV_HOLD_OBSERVE is set";
+    if (!g_rung_follow || !g_hold_fill || getenv("PTV_NO_HOLD") || getenv("PTV_NO_HOLD_RENDER") || getenv("PTV_HOLD_OBSERVE"))
+        return "PTV_NO_RUNG_FOLLOW / PTV_NO_SRC_FILL / PTV_NO_HOLD / PTV_NO_HOLD_RENDER / PTV_HOLD_OBSERVE is set";
+    if (outs->nb_groups > 1 && !filtered)
+        return "several outputs of the input's picture without a filter graph";
     for (g = 0; g < outs->nb_groups; g++) {
         OptionGroup *og = &outs->groups[g];
         int cnt[2] = { 0, 0 };
@@ -7815,6 +7826,7 @@ static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
             char buf[128];
             const char *mv = og->opts[o].val, *spec, *c;
             int optional, fidx, a;
+            PtvBindRule r;
             if (strcmp(og->opts[o].key, "map"))
                 continue;
             if (mv[0] == '[') {
@@ -7827,13 +7839,17 @@ static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
             if (spec[0] != 'v' && spec[0] != 'a')
                 continue;
             a = spec[0] == 'a';
-            c = og_spec(og, "c", spec[0], cnt[a]++);
+            if (a && ptv_bind_parse(spec, &r) > 0) {
+                if (r.kind != PTV_BIND_MAIN && r.kind != PTV_BIND_LANG && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
+                    return "an audio rule that makes one track per source track";
+                c = r.c ? r.c : og_spec(og, "c", 'a', -1);
+            } else
+                c = og_spec(og, "c", spec[0], cnt[a]++);
             if (c && !strcmp(c, "copy"))
                 return a ? "a copied audio track" : "a copied video track";
-            nv += !a;
         }
     }
-    return nv > 1 && !filtered ? "several outputs of the input's picture without a filter graph" : NULL;
+    return NULL;
 }
 
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)

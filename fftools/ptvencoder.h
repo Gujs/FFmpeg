@@ -2160,6 +2160,7 @@ AVFrame *ptv_hold_cell_pic(void **state, const AVFrame *ref, int64_t elapsed_us)
                                                                                     * no-signal picture (-hold), ref's shape */
 void ptv_hold_cell_free(void **state);
 void ptv_hold_uninit(DecodeCtx *d);
+void ptv_graph_push(DecodeCtx *d, int i, AVFrame *out);
 int  ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us);   /* 2.4.1 T-506: the shape of the bars before any source picture */
 extern int64_t         g_freeze_max_us;  /* 2.0.0-pre6: -freeze_max, 0 = inf */
 extern int64_t         g_fallback_rebind_us;   /* 2.0.0-pre7: -fallback_rebind, 0 = off */

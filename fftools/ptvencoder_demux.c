@@ -1179,7 +1179,7 @@ int ptv_src_interrupt(void *opaque)
     int64_t vr;
     (void)opaque;
     ptv_acq_heartbeat();
-    if (ptv_standby() && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
+    if (g_standby_start && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
         return 1;                       /* T-506: -t reached on the bars — a source bound but gone again blocks no exit */
     /* 2.0.1 T-360: while the output holds (no fresh frame for 100 ms) the demux thread sits in the read and lavf calls
      * this every <= 100 ms: release the sparse copies on the last picture before the hold here (ptv_vmap_lookup's held
@@ -1952,15 +1952,12 @@ static int slot_bind(DemuxArgs *d)
     if (vs < 0)
         return AVERROR_STREAM_NOT_FOUND;   /* (before anything is set up: the caller tries again) */
     if (d->single) {
-        const AVRational fr = f->streams[vs]->avg_frame_rate;
         int r = video_decoder_opens(f->streams[vs]);
         if (r < 0) {
             av_log(NULL, AV_LOG_ERROR, "[PTV-BIND] in%d: no working decoder for its video (%s: %s) — still on standby, trying "
                    "again\n", d->rsync_slot, avcodec_get_name(f->streams[vs]->codecpar->codec_id), av_err2str(r));
             return r;
         }
-        if (fr.num > 0 && fr.den > 0)
-            atomic_store_explicit(&g_join_src_per, av_rescale(1000000, fr.den, fr.num), memory_order_release);
     }
     in->wrap_off        = av_calloc(cap, sizeof(*in->wrap_off));
     in->wrap_last       = av_malloc_array(cap, sizeof(*in->wrap_last));
@@ -2032,6 +2029,9 @@ static int slot_bind(DemuxArgs *d)
     }
     d->ifmt = f;                                     /* *d->ifmt_home == in->ifmt already (the acquire set it) */
     if (d->single) {                                 /* 2.4.1 T-506: a single input that started on standby */
+        const AVRational fr = f->streams[vs]->avg_frame_rate;   /* (its pictures come after this, from this thread) */
+        if (fr.num > 0 && fr.den > 0)
+            atomic_store_explicit(&g_join_src_per, av_rescale(1000000, fr.den, fr.num), memory_order_release);
         if (g_decl_on)
             decl_reconcile(d);
         for (si = 0; si < nb; si++)                  /* the declared SCTE-35 PID takes the stream already there */
@@ -2534,6 +2534,39 @@ static int decl_adopt(DemuxArgs *d, int si)
     return 0;
 }
 
+/* 2.4.1 T-506: a planned track of a standby start whose sound was not there when the source was bound (the picture came
+ * first, the sound with a later PMT) takes the first stream its -map names — was: silent for the run */
+static int standby_adopt(DemuxArgs *d, int si)
+{
+    AVFormatContext *f = d->ifmt;
+    int j, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    if (!g_standby_start || !d->single || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
+        f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || !decl_member(d, si) ||
+        !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
+        return 0;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == si)
+            return 0;
+    for (j = 0; j < d->n_audio; j++) {
+        PtvBindRule r;
+        PtvBindPick pk;
+        if (d->astream[j] >= 0 || !d->abind[j][0])
+            continue;
+        if (ptv_bind_parse(d->abind[j], &r) > 0 ? ptv_bind_audio(f, slot, &r, 1, &pk, 1, 0) != 1 || pk.stream != si
+                                                : avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
+            continue;
+        ptv_tl_grow(d->tl, si + 1);
+        if (d->wrap_last[si] == AV_NOPTS_VALUE)
+            audio_seed(d, si);                       /* born after the open: the program clock's state */
+        if (audio_bind_send(d, f, j, si) < 0)
+            return 0;
+        av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d %s appeared on pid 0x%x (%s) — taken by its planned track a:%d\n",
+               slot, d->abind[j], f->streams[si]->id, avcodec_get_name(f->streams[si]->codecpar->codec_id), j);
+        return 1;
+    }
+    return 0;
+}
+
 /* 2.3 T-543 (Codex merged review H1/H2/H4): declared track j gives up its source (why) — an und stream that feeds no
  * track and is in the PMT fills it (decl=2), else it is silent on its PID until its language appears (decl=1) */
 /* an und stream that feeds no track, is in the PMT and FLOWS (a real packet in the last second; re-review: a dead one was
@@ -2955,7 +2988,13 @@ void *demux_thread(void *arg)
         }
         if (!d->ifmt) {   /* 2.0.2 T-386: a mosaic slot not live at the start — acquire it here (no heartbeat while
                            * waiting: a slot without a source is not a wedged decoder), then bind it */
-            if (!d->in || ptv_slot_acquire(d->in, d->rsync_slot) < 0 || slot_bind(d) < 0) {
+            int br = -1;
+            if (!d->in || ptv_slot_acquire(d->in, d->rsync_slot) < 0 || (br = slot_bind(d)) < 0) {
+                if (d->single && br == AVERROR(ENOMEM)) {   /* T-506: half bound — nothing to try again on */
+                    av_log(NULL, AV_LOG_ERROR, "[PTV-SRC] in0 no memory to bind the source — exiting 4 for a re-probe\n");
+                    fflush(NULL);
+                    _exit(4);
+                }
                 if (d->in && d->in->ifmt && !d->ifmt)
                     avformat_close_input(&d->in->ifmt);
                 if (atomic_load_explicit(&g_t_stop, memory_order_relaxed))
@@ -3194,7 +3233,7 @@ void *demux_thread(void *arg)
             /* 2.3 T-543: a declared track still waiting for its language adopts the first audio stream that appears in it
              * (a PMT update, a new PID): followed from here on, on the program clock, its decoder opened ahead of its
              * next packet — the same track and output PID, no restart */
-            if (!adopt && decl_adopt(d, pkt->stream_index))
+            if (!adopt && (decl_adopt(d, pkt->stream_index) || standby_adopt(d, pkt->stream_index)))
                 adopt = 1;
             /* 2.2.1 T-484: the source renumbered its audio (renumber_return: 0x101 -> 0x201 with the video's move; the
              * video was taken over above, the sound stayed dark for good — "audio track 0 silent for 10 s"). A late-born

@@ -243,7 +243,7 @@ void ptv_hold_render(DecodeCtx *d)
     HoldPic *hp = d->hr_pic;
     AVFrame *f;
     int64_t now, tick, hs0, el;
-    int frozen, i;
+    int frozen, content, i;
 
     if (!g_hold_render || d->hold || !d->hr_last || !ptv_src_holding())
         return;
@@ -303,18 +303,25 @@ void ptv_hold_render(DecodeCtx *d)
     }
     if (av_buffersrc_add_frame(d->fsrc, f) < 0) { av_frame_free(&f); return; }
     av_frame_free(&f);
+    /* T-506: the source came and stopped again before its first picture was on air — that picture, if a filter held it, keeps
+     * its place in the queue, it is no bar (only once a source picture is in: a filter may lose the tag, hstack) */
+    content = ptv_standby() && d->hr_real_set;
+    if (content)
+        atomic_fetch_add_explicit(&g_rf_fo_begun, 1, memory_order_release);
     for (i = 0; i < d->n_rung; i++) {
         AVFrame *out;
         /* everything leaving the graph now is a hold picture — including a real frame a temporal filter
          * (bwdif) still held from before the outage: it is the frozen picture */
         while ((out = av_frame_alloc()) && av_buffersink_get_frame(d->fsink[i], out) >= 0) {
-            if (ptv_standby() && out->opaque != &ptv_hold_tag)    /* T-506: the source came and stopped again before its */
-                push_frame_q(d->frame_q[i], d->live, &d->framedrop[i], out);   /* first picture was on air: that picture */
-            else                                                  /* keeps its place, it is no bar */
+            if (content && out->opaque != &ptv_hold_tag)
+                ptv_graph_push(d, i, out);
+            else
                 ptv_hold_route(out, i);
         }
         av_frame_free(&out);
     }
+    if (content)
+        atomic_store_explicit(&g_rf_fo_done, atomic_load_explicit(&g_rf_fo_begun, memory_order_relaxed), memory_order_release);
 }
 
 /* 2.2.1 T-474: the hold's bars / black / slate picture when the hold has gone past -freeze_max (or -hold black) and the
