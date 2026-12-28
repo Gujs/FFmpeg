@@ -8031,7 +8031,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 memset(&pk[0], 0, sizeof pk[0]);
                 pk[0].stream = -1;
                 {   /* the language the rule names, tag and PID, as at a live start */
-                    const char *l = br->kind == PTV_BIND_LANG ? br->arg : br->lang;
+                    const char *l = br->kind == PTV_BIND_LANG ? br->arg : br->kind == PTV_BIND_MAIN ? br->lang : NULL;   /* (a pin: any language) */
                     if (l) av_strlcpy(pk[0].key_lang, l, sizeof pk[0].key_lang);
                     if (br->label) l = br->label;
                     if (l) av_strlcpy(pk[0].lang, l, sizeof pk[0].lang);
