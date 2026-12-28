@@ -362,7 +362,8 @@ void ptv_hold_note_frame(DecodeCtx *d, const AVFrame *frame)
     if (frame->duration > 0)
         d->hr_dur = frame->duration;
     if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
-        d->hr_pts      = frame->best_effort_timestamp + d->hr_dur;
+        if (!ptv_standby())                      /* (T-506: the bars keep their own labels until the source is on air) */
+            d->hr_pts  = frame->best_effort_timestamp + d->hr_dur;
         d->hr_real_pts = frame->best_effort_timestamp;   /* T-474 */
         d->hr_real_set = 1;
     }

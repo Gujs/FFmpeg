@@ -1947,7 +1947,16 @@ static int slot_bind(DemuxArgs *d)
         if (f->streams[vs]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
             avformat_match_stream_specifier(f, f->streams[vs], in->vspec) > 0)
             break;
-    if (!in->vspec[0] || vs == nb)
+    if (in->vspec[0] && vs == nb) {                  /* it is not there (yet): bars go on, no other picture instead */
+        static int64_t said;
+        if (!said || av_gettime_relative() - said >= 60000000) {
+            said = av_gettime_relative();
+            av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d: no stream matches -map %s — still on standby, trying again\n",
+                   d->rsync_slot, in->vspec);
+        }
+        return AVERROR_STREAM_NOT_FOUND;
+    }
+    if (!in->vspec[0])
         vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (vs < 0)
         return AVERROR_STREAM_NOT_FOUND;   /* (before anything is set up: the caller tries again) */
@@ -1987,7 +1996,7 @@ static int slot_bind(DemuxArgs *d)
         if (d->astream[j] >= 0 || !d->abind[j][0] || g_decl_on)   /* (declared tracks: reconciled together, below) */
             continue;
         if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content */
-            si = ptv_bind_audio(f, d->rsync_slot, &br, 1, &pk, 1, 0) == 1 ? pk.stream : nb;
+            si = ptv_bind_audio(f, d->rsync_slot, &br, !d->single, &pk, 1, 0) == 1 ? pk.stream : nb;
         else
             for (si = 0; si < nb; si++)
                 if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
@@ -2540,6 +2549,7 @@ static int decl_adopt(DemuxArgs *d, int si)
 static int standby_adopt(DemuxArgs *d, int si)
 {
     AVFormatContext *f = d->ifmt;
+    uint64_t memb = 0;
     int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (!g_standby_start || !d->single)
         return 0;
@@ -2548,12 +2558,15 @@ static int standby_adopt(DemuxArgs *d, int si)
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || !decl_member(d, si) ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
         return 0;
+    for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)      /* a rule picks among what the programme holds now */
+        if (f->streams[j]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && decl_member(d, j))
+            memb |= 1ULL << j;
     for (j = 0; j < d->n_audio; j++) {
         PtvBindRule r;
         PtvBindPick pk;
         if (d->astream[j] >= 0 || !d->abind[j][0])
             continue;
-        if (ptv_bind_parse(d->abind[j], &r) > 0 ? ptv_bind_audio(f, slot, &r, 1, &pk, 1, 0) != 1 || pk.stream != si
+        if (ptv_bind_parse(d->abind[j], &r) > 0 ? ptv_bind_audio_in(f, slot, &r, 0, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
                                                 : avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
             continue;
         ptv_tl_grow(d->tl, si + 1);

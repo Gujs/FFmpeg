@@ -7807,12 +7807,43 @@ static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
     return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0);
 }
 
+/* 2.4.1 T-506: the first filter of a graph that is not known to give one picture out per picture in, with its time kept (NULL
+ * = none). The bars go through the same graph as the source, on labels of their own: a filter that fills, drops, re-stamps
+ * or adds pictures (fps, trim, setpts, movie, color ...) could swallow them, or mix the two up */
+static const char *standby_graph_no(const char *desc)
+{
+    static const char *const ok[] = { "null", "format", "split", "hwupload", "hwupload_cuda", "hwdownload", "scale", "scale_cuda",
+        "scale_vt", "bwdif", "bwdif_cuda", "yadif", "yadif_cuda", "yadif_videotoolbox", "crop", "pad", "setsar", "setdar",
+        "drawtext", "drawbox", "overlay", "overlay_cuda", "hstack", "vstack", "xstack" };
+    static char bad[64];
+    AVFilterGraph *g = desc ? avfilter_graph_alloc() : NULL;
+    AVFilterGraphSegment *s = NULL;
+    size_t i, k, n;
+    bad[0] = 0;
+    if (!desc)
+        return NULL;
+    if (!g || avfilter_graph_segment_parse(g, desc, 0, &s) < 0)
+        av_strlcpy(bad, "(not readable)", sizeof bad);
+    for (i = 0; s && !bad[0] && i < s->nb_chains; i++)
+        for (k = 0; !bad[0] && k < s->chains[i]->nb_filters; k++) {
+            const char *name = s->chains[i]->filters[k]->filter_name;
+            for (n = 0; n < FF_ARRAY_ELEMS(ok) && strcmp(name, ok[n]); n++) ;
+            if (n == FF_ARRAY_ELEMS(ok))
+                av_strlcpy(bad, name, sizeof bad);
+        }
+    avfilter_graph_segment_free(&s);
+    avfilter_graph_free(&g);
+    return bad[0] ? bad : NULL;
+}
+
 /* 2.4.1 T-506: can these outputs start before the source is known? NULL = yes, else why not (the run then waits for the
  * source, as without -standby). What stands on the source itself cannot: a copied picture or sound (its codec), a map by
- * stream number or programme or of every audio stream there is, several outputs taking the picture without a filter graph
- * (nothing fits it to them), a filter that fills time (fps: from the bars' labels to the source's) */
+ * stream number or programme or of every audio stream there is, no -map at all, several outputs taking the picture without a
+ * filter graph (nothing fits it to them), a filter the bars cannot go through (standby_graph_no) */
 static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered)
 {
+    static char why[96];
+    const char *bad;
     int g, o;
     if (g_bind_report_us)
         return "-bind_report";
@@ -7820,15 +7851,15 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
         return "PTV_NO_RUNG_FOLLOW / PTV_NO_SRC_FILL / PTV_NO_HOLD / PTV_NO_HOLD_RENDER / PTV_HOLD_OBSERVE is set";
     if (outs->nb_groups > 1 && !filtered)
         return "several outputs of the input's picture without a filter graph";
-    if (fcomplex && (strstr(fcomplex, "fps=") || strstr(fcomplex, "framerate=")))
-        return "a frame rate filter";
+    if ((bad = standby_graph_no(fcomplex)))
+        goto filter;
     for (g = 0; g < outs->nb_groups; g++) {
         OptionGroup *og = &outs->groups[g];
-        int cnt[2] = { 0, 0 };
+        int cnt[2] = { 0, 0 }, maps = 0;
         const char *vf = og_get(og, "filter:v");
         if (!vf) vf = og_get(og, "vf");
-        if (vf && (strstr(vf, "fps=") || strstr(vf, "framerate=")))
-            return "a frame rate filter";
+        if ((bad = standby_graph_no(vf)))
+            goto filter;
         for (o = 0; o < og->nb_opts; o++) {
             char buf[128];
             const char *mv = og->opts[o].val, *spec, *c;
@@ -7836,6 +7867,7 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
             PtvBindRule r;
             if (strcmp(og->opts[o].key, "map"))
                 continue;
+            maps++;
             if (mv[0] == '[') {
                 cnt[0]++;
                 continue;
@@ -7858,8 +7890,13 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
             if (c && !strcmp(c, "copy"))
                 return a ? "a copied audio track" : "a copied video track";
         }
+        if (!maps)
+            return "an output without -map";
     }
     return NULL;
+filter:
+    snprintf(why, sizeof why, "the filter %s", bad);
+    return why;
 }
 
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)

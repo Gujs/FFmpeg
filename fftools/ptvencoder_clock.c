@@ -1264,6 +1264,7 @@ static void rung_follow_loop(VideoCtx *v)
                 have = boot = 1;
             } else if (nextf && black_like(&blk, nextf) >= 0) {   /* no bars, the source's picture is here: black, as rung 0 */
                 av_frame_side_data_free(&blk->side_data, &blk->nb_side_data);
+                av_dict_free(&blk->metadata);        /* (no picture of the source: not its serial either) */
                 av_frame_unref(held); av_frame_move_ref(held, blk); av_frame_free(&blk);
                 have = boot = 1;
             }
@@ -1861,6 +1862,7 @@ void *output_thread(void *arg)
             } else if (sb_wait && black_like(&blk, nextf) >= 0) {   /* no bars came out (a filter swallowed them): the
                                                                      * clock that brings the source on air runs on black */
                 av_frame_side_data_free(&blk->side_data, &blk->nb_side_data);
+                av_dict_free(&blk->metadata);        /* (no picture of the source: not its serial either) */
                 av_frame_unref(held); av_frame_move_ref(held, blk); av_frame_free(&blk);
                 held->pts = av_rescale_q(PTV_SB_BAR_S, (AVRational){ 1, 1 }, v->out_tb);
                 hpic    = av_frame_clone(held);
