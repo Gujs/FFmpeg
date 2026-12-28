@@ -1497,7 +1497,29 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
     return 0;
 }
 
-static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *old)
+/* 2.4 T-691: a bound audio that several PIDs fed (an ad clip's in place of the programme's) is matched on the one the new open
+ * has: the last one, else one it had displaced */
+static void reopen_alias_pick(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, ReopenShape *old)
+{
+    unsigned i, k, n;
+    for (i = 0; i < old_nb && i < PTV_AMOVE_MAX; i++) {
+        int cur = d->amove_from[i] - 1, pick = -1;
+        if (cur < 0 || old[i].alias < 0)
+            continue;
+        for (k = 0; k < PTV_AMOVE_MAX && k < d->ifmt->nb_streams && pick != cur; k++)
+            if ((int)k == cur || (pick < 0 && d->amove_alt[k] == (int)i + 1))
+                for (n = 0; n < nb; n++)
+                    if (nf->streams[n]->id == d->ifmt->streams[k]->id)
+                        pick = k;
+        if (pick >= 0) {
+            const AVDictionaryEntry *pl = av_dict_get(d->ifmt->streams[pick]->metadata, "language", NULL, 0);
+            old[i].alias = d->ifmt->streams[pick]->id;
+            snprintf(old[i].alias_lang, sizeof old[i].alias_lang, "%s", pl ? pl->value : "");
+        }
+    }
+}
+
+static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
 {
     AVFormatContext *nf = NULL;
     AVDictionary *o2 = NULL;
@@ -1528,6 +1550,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     nb = nf->nb_streams;
     while (nb > old_nb && nf->streams[nb - 1]->codecpar->codec_id == AV_CODEC_ID_EPG)
         nb--;
+    reopen_alias_pick(d, nf, nb, old_nb, old);
 
     /* 2.3 T-620: a single input finds its streams by PID; the same streams at the same indices (or a renumber in place, a
      * tail missing, streams added at the end) = the index checks below, exactly as before. PTV_NO_REOPEN_PIDMATCH=1 = off */
@@ -1734,6 +1757,7 @@ accepted:
         atomic_store_explicit(&g_reopen_wc[d->rsync_slot], av_gettime_relative(), memory_order_relaxed);
     memset(d->amove_to, 0, sizeof(d->amove_to));     /* 2.2.1 T-484: new demuxer, new stream indices */
     memset(d->amove_from, 0, sizeof(d->amove_from));
+    memset(d->amove_alt, 0, sizeof(d->amove_alt));
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->amove_last, 0, sizeof(d->amove_last));
     memset(d->amove_run, 0, sizeof(d->amove_run));
@@ -2276,6 +2300,8 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int grown = ni < 64 && (d->grow_new >> ni & 1) && !(d->reopen_new >> ni & 1);   /* T-691: only together with the video */
     int64_t now = av_gettime_relative();
     const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
+    if (d->amove_alt[ni])
+        return;                                /* T-691: it has its track: back on it once the clip's sound has stopped */
     if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
@@ -2290,7 +2316,8 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             const AVStream *os = d->ifmt->streams[oi];
             const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
             int mapped = 0, j;
-            int64_t born = d->amove_seen[ni], olast = d->wrap_wall_last ? d->wrap_wall_last[oi] : 0;
+            int64_t born = d->amove_seen[ni], olast = d->amove_from[oi] ? d->amove_last[d->amove_from[oi] - 1] :
+                                                         d->wrap_wall_last ? d->wrap_wall_last[oi] : 0;
             /* the bound one stopped with the VIDEO's own move to another PID, just now (the takeover takes ~3 s) */
             int with_video = d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc && olast > d->vmove_wc - 5000000;
             /* T-691: back after a pause, together with that move = born anew (an ad clip's PID at a later break, never taken
@@ -2314,12 +2341,13 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             if (was != best) {
                 d->amove_to[was]   = 0;
                 d->amove_seen[was] = 0;
+                d->amove_alt[was]  = best + 1;
             }
             d->amove_to[ni]     = best + 1;
             d->amove_from[best] = ni + 1;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio moved to pid 0x%x (pid 0x%x silent %.1f s) — "
                    "taken over in-process on the same track\n", d->url, ls->id, d->ifmt->streams[was]->id,
-                   (now - d->wrap_wall_last[best]) / 1e6);
+                   (now - (was != best ? d->amove_last[was] : d->wrap_wall_last[best])) / 1e6);
         }
     }
 }
@@ -3016,7 +3044,10 @@ void *demux_thread(void *arg)
                 d->amove_run[si] = awc;
             d->amove_last[si] = awc;
             if (d->amove_from[si]) {
-                int ni = d->amove_from[si] - 1;
+                int ni = d->amove_from[si] - 1, k;
+                for (k = 0; k < PTV_AMOVE_MAX; k++)
+                    if (d->amove_alt[k] == si + 1)
+                        d->amove_alt[k] = 0;
                 d->amove_to[ni] = 0;
                 d->amove_from[si] = 0;
                 d->amove_seen[ni] = 0;
@@ -3024,8 +3055,24 @@ void *demux_thread(void *arg)
                     d->tko_ok[si] = 0;                 /* T-608: the bound PID's own labels from here */
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
-            } else if (d->amove_to[si])
-                pkt->stream_index = d->amove_to[si] - 1;
+            } else {
+                if (d->amove_alt[si]) {            /* T-691: a displaced one flows again and its successor has stopped */
+                    int oi = d->amove_alt[si] - 1, cur = d->amove_from[oi] - 1;
+                    if (awc - d->amove_last[cur] >= 1000000) {
+                        d->amove_to[cur]   = 0;
+                        d->amove_seen[cur] = 0;
+                        d->amove_alt[cur]  = oi + 1;
+                        d->amove_alt[si]   = 0;
+                        d->amove_to[si]    = oi + 1;
+                        d->amove_from[oi]  = si + 1;
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again (pid 0x%x silent %.1f s) — "
+                               "back on its track\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[cur]->id,
+                               (awc - d->amove_last[cur]) / 1e6);
+                    }
+                }
+                if (d->amove_to[si])
+                    pkt->stream_index = d->amove_to[si] - 1;
+            }
         }
         if (pkt->stream_index >= d->nb_streams_open) {
             const AVStream *ls = d->ifmt->streams[pkt->stream_index];
