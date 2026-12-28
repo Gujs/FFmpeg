@@ -2311,6 +2311,17 @@ static int amove_fits(const AVStream *ls, const AVStream *os)
            !PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) && !(nl && ol && strcmp(nl->value, ol->value));
 }
 
+/* 2.4 T-691: bound stream oi feeds no track any more (the track rule bound its output elsewhere): the PIDs that fed it are
+ * streams of their own again */
+static void amove_drop(DemuxArgs *d, int oi)
+{
+    int k;
+    d->amove_from[oi] = 0;
+    for (k = 0; k < PTV_AMOVE_MAX; k++)
+        if (d->amove_to[k] == oi + 1 || d->amove_alt[k] == oi + 1)
+            d->amove_to[k] = d->amove_alt[k] = 0, d->amove_seen[k] = 0;
+}
+
 /* 2.4 T-691: a PID the T-484 rule itself had taken over feeds (or fed) bound stream oi: that rule takes it over once only */
 static int amove_held(const DemuxArgs *d, int oi)
 {
@@ -3085,9 +3096,11 @@ void *demux_thread(void *arg)
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
             } else {
-                if (d->amove_alt[si] && (!reopen_consumed(d, d->amove_alt[si] - 1) ||
-                                         !amove_fits(d->ifmt->streams[si], d->ifmt->streams[d->amove_alt[si] - 1])))
-                    d->amove_alt[si] = 0, d->amove_seen[si] = 0;     /* that stream feeds no track any more, or another sound */
+                int tg = (d->amove_to[si] ? d->amove_to[si] : d->amove_alt[si]) - 1;
+                if (tg >= 0 && !reopen_consumed(d, tg))
+                    amove_drop(d, tg);
+                if (d->amove_alt[si] && !amove_fits(d->ifmt->streams[si], d->ifmt->streams[tg]))
+                    d->amove_alt[si] = 0, d->amove_seen[si] = 0;     /* another sound on that PID now */
                 if (d->amove_alt[si]) {            /* T-691: one that fed the track before arrives anew: back at once; an ad clip's,
                                                     * and any other: only once the one that feeds it has stopped */
                     int oi = d->amove_alt[si] - 1, cur = d->amove_from[oi] - 1;
