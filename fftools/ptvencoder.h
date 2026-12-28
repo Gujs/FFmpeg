@@ -1925,6 +1925,7 @@ typedef struct Input {
     AVRational            geom_sar;
     int                   acq_mode;          /* 2.4.1 T-506: PTV_ACQ_* while acquiring, for the read interrupt (0 = running) */
     int64_t               acq_t0;            /* ... when it began */
+    int                   acq_seen;          /* ... data arrived on this input (any attempt) */
     int                   idx;
     char                  vspec[64];         /* T-506: the first direct video -map of a standby start ("" = the best one) */
     int                   cc_lang_join;      /* 2.2 T-072: its CC track was declared before the source arrived and no
@@ -2171,6 +2172,7 @@ extern _Atomic int64_t g_src_hold_start; /* wall us the hold began (0 = not hold
  * sound from before it is played over the bars). 1 until that picture is on air; also a hold (ptv_src_holding()). */
 extern _Atomic int     g_standby;
 extern _Atomic int64_t g_join_src_us;
+extern _Atomic int64_t g_join_src_per;  /* the bound source's declared picture period, us (0 = none), for the join's first ticks */
 extern int             g_standby_start;  /* this run started on standby (set once, before the threads) */
 static inline int ptv_standby(void)
 {

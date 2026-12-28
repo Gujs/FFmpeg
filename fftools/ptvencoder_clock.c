@@ -1529,6 +1529,7 @@ void *output_thread(void *arg)
         int64_t pm_late_hc = 0;                     /* T-600: content index of its first late picture */
         int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
         int     sb_wait = 0;                        /* 2.4.1 T-506: nextf is the first source picture of a standby start, */
+        int64_t sb_per = 0;                         /* ... its declared period, taken once */
         int64_t sb_wc = 0;                          /* ... since when; its slot is not decided yet */
         int64_t back_run = 0;                       /* T-582: pictures in a row more than PTV_SURPLUS_US behind the cursor */
         if (v->is_master)
@@ -1538,6 +1539,9 @@ void *output_thread(void *arg)
         int fresh = 0, cadence_hold = 0;
         if (v->is_master)
             PTV_HB_OUT(PTV_HB_OUT_LOOP);   /* 1.0.1-pre21 heartbeat: stats-thread loop top */
+        if (g_standby_start && !sb_per && (sb_per = atomic_load_explicit(&g_join_src_per, memory_order_acquire)) &&
+            !v->src_per_us && sb_per < v->tick_dur_us)
+            v->src_per_us = sb_per;                 /* T-506: a faster source, as the live start's probed period (T-413) */
         if (sb_wait && av_gettime_relative() - sb_wc >= PTV_SB_GATHER_US) {
             /* 2.4.1 T-506: the join. The clock runs since the bars began; the first source picture is due once the base
              * cushion stands behind it (what the probe and the decoder's burst have queued already counts), and that

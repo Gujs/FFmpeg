@@ -751,6 +751,7 @@ _Atomic int     g_src_state;
 _Atomic int64_t g_src_hold_start;
 _Atomic int     g_standby;               /* 2.4.1 T-506: see ptvencoder.h */
 _Atomic int64_t g_join_src_us = AV_NOPTS_VALUE;
+_Atomic int64_t g_join_src_per;
 int             g_standby_start;
 _Atomic int64_t g_src_vread_wc;
 _Atomic int64_t g_src_aread_wc;   /* 2.0.0-pre9.8 (T-076): last transcoded-audio packet read (single input) */
@@ -3263,7 +3264,7 @@ static void emit_video(DecodeCtx *d, AVFrame *frame, AVFrame *filt)
                     int il = frame->flags & (AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
                     int va = frame->flags & AV_FRAME_FLAG_INTERLACED ? 4 : 2;
                     int rw = in->w, rh = in->h;
-                    if (src_dar > dst_dar * 1.01)      rh = FFALIGN((int)lrint(in->h * dst_dar / src_dar), va);
+                    if (src_dar > dst_dar * 1.01)      rh = FFMIN(FFALIGN((int)lrint(in->h * dst_dar / src_dar), va), in->h & ~(va - 1));
                     else if (src_dar < dst_dar / 1.01) rw = FFALIGN((int)lrint(in->w * src_dar / dst_dar), 2);
                     sc->width = in->w; sc->height = in->h; sc->format = in->format; sc->flags |= il;
                     if (!d->vf_sws && !(d->vf_sws = sws_alloc_context()))
@@ -4440,6 +4441,7 @@ typedef struct Sel {
     int            n_rules;
 } Sel;
 static const char *og_get(OptionGroup *g, const char *key);
+static const char *standby_plan_no(const OptionGroupList *outs, int filtered);
 static void apply_stream_meta(OptionGroup *g, char t, int idx, AVStream *ost);
 struct Input;
 static int resolve_plan(struct Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose);
@@ -4868,10 +4870,12 @@ static AVRational  g_sb_fps;
 #define PTV_SB_NODATA_US 1000000                 /* nothing received for this long at the start = no source */
 #define PTV_SB_DATA_US   8000000                 /* data but no usable video for this long (+ -regulate) = the same */
 
-static int sb_first_over(const Input *in)
+static int sb_first_over(Input *in)
 {
-    int data = ptv_regulated(in->idx) ? ptv_regulate_seen(in->idx) :
-               in->ifmt && in->ifmt->pb && in->ifmt->pb->bytes_read > 0;
+    int data;
+    if (in->ifmt && in->ifmt->pb && in->ifmt->pb->bytes_read > 0)
+        in->acq_seen = 1;                        /* kept over the attempts: a closed one forgets what it read */
+    data = ptv_regulated(in->idx) ? ptv_regulate_seen(in->idx) : in->acq_seen;
     return av_gettime_relative() - in->acq_t0 >
            (data ? PTV_SB_DATA_US + FFMAX(g_regulate_us, 0) : PTV_SB_NODATA_US);
 }
@@ -4880,7 +4884,7 @@ static int sb_first_over(const Input *in)
  * deadline, any acquire at -t; once live it is the single input's own */
 static int standby_interrupt(void *opaque)
 {
-    const Input *in = opaque;
+    Input *in = opaque;
     if (in->acq_mode && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
         return 1;
     if (in->acq_mode == PTV_ACQ_FIRST && sb_first_over(in))
@@ -4944,6 +4948,8 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
             snprintf(what, sizeof what, "no data (%s)", av_err2str(ret));
             st = 0;
         }
+        if (mode == PTV_ACQ_FIRST)
+            sb_first_over(in);                   /* latch the data evidence before the close */
         if (in->ifmt) avformat_close_input(&in->ifmt);
         if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {
             in->open_ret = AVERROR_EXIT;
@@ -6037,7 +6043,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     }
     if (n_input == 1 && !multiview && is_net_url(inputs[0].url) && !getenv("PTV_NO_WAIT_START")) {
         av_dict_copy(&inputs[0].da.reopen_opts, ins->groups[0].format_opts, 0);
-        if (g_sb_w && !g_bind_report_us && g_hold_render && !getenv("PTV_HOLD_OBSERVE")) {   /* 2.4.1 T-506 */
+        const char *no = g_sb_w ? standby_plan_no(outs, fcomplex || ptv_ladder_on()) : NULL;   /* 2.4.1 T-506 */
+        if (no)
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 -standby not used (%s): the outputs start when the source is there\n", no);
+        if (g_sb_w && !no) {
             inputs[0].idx      = 0;
             inputs[0].acq_mode = PTV_ACQ_FIRST;
             inputs[0].acq_t0   = av_gettime_relative();
@@ -7787,6 +7796,44 @@ static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
             }
     }
     return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0);
+}
+
+/* 2.4.1 T-506: can these outputs start before the source is known? NULL = yes, else why not (the run then waits for the
+ * source, as without -standby). What stands on the source itself cannot: a copied picture or sound (its codec), a map by
+ * stream number or programme, several outputs taking the picture without a filter graph (nothing fits it to them) */
+static const char *standby_plan_no(const OptionGroupList *outs, int filtered)
+{
+    int g, o, nv = 0;
+    if (g_bind_report_us)
+        return "-bind_report";
+    if (!g_rung_follow || getenv("PTV_NO_HOLD") || getenv("PTV_NO_HOLD_RENDER") || getenv("PTV_HOLD_OBSERVE"))
+        return "PTV_NO_RUNG_FOLLOW / PTV_NO_HOLD / PTV_NO_HOLD_RENDER / PTV_HOLD_OBSERVE is set";
+    for (g = 0; g < outs->nb_groups; g++) {
+        OptionGroup *og = &outs->groups[g];
+        int cnt[2] = { 0, 0 };
+        for (o = 0; o < og->nb_opts; o++) {
+            char buf[128];
+            const char *mv = og->opts[o].val, *spec, *c;
+            int optional, fidx, a;
+            if (strcmp(og->opts[o].key, "map"))
+                continue;
+            if (mv[0] == '[') {
+                cnt[0]++;
+                continue;
+            }
+            spec = map_spec(mv, buf, sizeof buf, &optional, &fidx);
+            if (!spec[0] || !strchr("vasdt", spec[0]) || (spec[1] && spec[1] != ':'))
+                return "a -map by stream number or programme";
+            if (spec[0] != 'v' && spec[0] != 'a')
+                continue;
+            a = spec[0] == 'a';
+            c = og_spec(og, "c", spec[0], cnt[a]++);
+            if (c && !strcmp(c, "copy"))
+                return a ? "a copied audio track" : "a copied video track";
+            nv += !a;
+        }
+    }
+    return nv > 1 && !filtered ? "several outputs of the input's picture without a filter graph" : NULL;
 }
 
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)

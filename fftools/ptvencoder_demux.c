@@ -1179,6 +1179,8 @@ int ptv_src_interrupt(void *opaque)
     int64_t vr;
     (void)opaque;
     ptv_acq_heartbeat();
+    if (ptv_standby() && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
+        return 1;                       /* T-506: -t reached on the bars — a source bound but gone again blocks no exit */
     /* 2.0.1 T-360: while the output holds (no fresh frame for 100 ms) the demux thread sits in the read and lavf calls
      * this every <= 100 ms: release the sparse copies on the last picture before the hold here (ptv_vmap_lookup's held
      * rule), on the demux thread itself (the reopen runs on the same thread and the drain never reads d->ifmt) */
@@ -1919,6 +1921,21 @@ static int video_take_over(DemuxArgs *d, int si)
 
 static void decl_reconcile(DemuxArgs *d);
 
+/* T-506: does a decoder open for this stream? Asked before a single input's bind is committed: the decode thread opens the
+ * real one later and could only report a failure (the channel would stay on its bars for good) */
+static int video_decoder_opens(const AVStream *st)
+{
+    const AVCodec *c = avcodec_find_decoder(st->codecpar->codec_id);
+    AVCodecContext *x = c ? avcodec_alloc_context3(c) : NULL;
+    int ret = !c ? AVERROR_DECODER_NOT_FOUND : !x ? AVERROR(ENOMEM) : avcodec_parameters_to_context(x, st->codecpar);
+    if (ret >= 0) {
+        x->pkt_timebase = st->time_base;
+        ret = avcodec_open2(x, c, NULL);
+    }
+    avcodec_free_context(&x);
+    return ret;
+}
+
 static int slot_bind(DemuxArgs *d)
 {
     struct Input *in = d->in;
@@ -1934,6 +1951,17 @@ static int slot_bind(DemuxArgs *d)
         vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (vs < 0)
         return AVERROR_STREAM_NOT_FOUND;   /* (before anything is set up: the caller tries again) */
+    if (d->single) {
+        const AVRational fr = f->streams[vs]->avg_frame_rate;
+        int r = video_decoder_opens(f->streams[vs]);
+        if (r < 0) {
+            av_log(NULL, AV_LOG_ERROR, "[PTV-BIND] in%d: no working decoder for its video (%s: %s) — still on standby, trying "
+                   "again\n", d->rsync_slot, avcodec_get_name(f->streams[vs]->codecpar->codec_id), av_err2str(r));
+            return r;
+        }
+        if (fr.num > 0 && fr.den > 0)
+            atomic_store_explicit(&g_join_src_per, av_rescale(1000000, fr.den, fr.num), memory_order_release);
+    }
     in->wrap_off        = av_calloc(cap, sizeof(*in->wrap_off));
     in->wrap_last       = av_malloc_array(cap, sizeof(*in->wrap_last));
     in->wrap_wall_last  = av_calloc(cap, sizeof(*in->wrap_wall_last));
@@ -2009,7 +2037,7 @@ static int slot_bind(DemuxArgs *d)
         for (si = 0; si < nb; si++)                  /* the declared SCTE-35 PID takes the stream already there */
             if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
                 open_seed(d, si);
-        av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d the source is there: decoders open, its first picture follows the bars\n",
+        av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d the source is there: its first picture follows the bars\n",
                d->rsync_slot);
         return 0;
     }

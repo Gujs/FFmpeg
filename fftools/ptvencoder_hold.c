@@ -307,8 +307,12 @@ void ptv_hold_render(DecodeCtx *d)
         AVFrame *out;
         /* everything leaving the graph now is a hold picture — including a real frame a temporal filter
          * (bwdif) still held from before the outage: it is the frozen picture */
-        while ((out = av_frame_alloc()) && av_buffersink_get_frame(d->fsink[i], out) >= 0)
-            ptv_hold_route(out, i);
+        while ((out = av_frame_alloc()) && av_buffersink_get_frame(d->fsink[i], out) >= 0) {
+            if (ptv_standby() && out->opaque != &ptv_hold_tag)    /* T-506: the source came and stopped again before its */
+                push_frame_q(d->frame_q[i], d->live, &d->framedrop[i], out);   /* first picture was on air: that picture */
+            else                                                  /* keeps its place, it is no bar */
+                ptv_hold_route(out, i);
+        }
         av_frame_free(&out);
     }
 }

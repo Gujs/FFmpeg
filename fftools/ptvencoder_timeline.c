@@ -1555,12 +1555,15 @@ static void tl_pmap_decide(DemuxArgs *d, PtvTimeline *t, int64_t s_new, int64_t 
     int64_t F  = atomic_load_explicit(&g_house_out_us, memory_order_relaxed) - FFMAX(held_us, 0);
     int64_t P  = atomic_load_explicit(&g_rj_prime_us, memory_order_relaxed);
     int64_t bk = atomic_load_explicit(&g_bank_us, memory_order_relaxed);
-    int64_t c, dold, L, x, dn;
+    int64_t c, dold, L, x, dn, h0 = AV_NOPTS_VALUE;
     char why[160];
 
-    if (tk <= 0 || !d->h0 || *d->h0 == AV_NOPTS_VALUE || s_new == AV_NOPTS_VALUE)
+    if (d->h0) {
+        pthread_mutex_lock(d->h0_lock); h0 = *d->h0; pthread_mutex_unlock(d->h0_lock);
+    }
+    if (tk <= 0 || h0 == AV_NOPTS_VALUE || s_new == AV_NOPTS_VALUE)
         return;                                 /* the clock has not started: D = 0 from the first picture */
-    c    = s_new - *d->h0;
+    c    = s_new - h0;
     dold = ptv_pmap_ticks(AV_NOPTS_VALUE);      /* the delay on air now (a label stepped back finds an older segment) */
     L    = c + ptv_pmap_t2us(dold) - (F + tk);
     /* "far ahead" is the clock's own bound (its resync: picture far ahead of the house), ONE rule: the cushion it keeps
