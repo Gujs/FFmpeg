@@ -1942,22 +1942,9 @@ static int slot_bind(DemuxArgs *d)
     AVFormatContext *f = in->ifmt;
     int nb = f->nb_streams, si, j, vs;
     int cap = g_decl_on || d->single ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
+    uint64_t memb;
 
-    for (vs = 0; in->vspec[0] && vs < nb; vs++)      /* T-506: the picture the -map names, as a live start picks it */
-        if (f->streams[vs]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-            avformat_match_stream_specifier(f, f->streams[vs], in->vspec) > 0)
-            break;
-    if (in->vspec[0] && vs == nb) {                  /* it is not there (yet): bars go on, no other picture instead */
-        static int64_t said;
-        if (!said || av_gettime_relative() - said >= 60000000) {
-            said = av_gettime_relative();
-            av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d: no stream matches -map %s — still on standby, trying again\n",
-                   d->rsync_slot, in->vspec);
-        }
-        return AVERROR_STREAM_NOT_FOUND;
-    }
-    if (!in->vspec[0])
-        vs = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    vs = standby_video(in);                          /* (the acquire accepted the source for this very stream) */
     if (vs < 0)
         return AVERROR_STREAM_NOT_FOUND;   /* (before anything is set up: the caller tries again) */
     if (d->single) {
@@ -1981,6 +1968,7 @@ static int slot_bind(DemuxArgs *d)
     }
     in->vstream = d->vstream = vs;
     in->vist    = f->streams[vs];
+    memb        = ptv_prog_mask(f, vs);
     d->wrap_off = in->wrap_off; d->wrap_last = in->wrap_last; d->wrap_wall_last = in->wrap_wall_last;
     d->ts_outl = in->ts_outl; d->edit_us = in->edit_us;
     d->nb_streams_open = nb;
@@ -1995,8 +1983,10 @@ static int slot_bind(DemuxArgs *d)
         int r;
         if (d->astream[j] >= 0 || !d->abind[j][0] || g_decl_on)   /* (declared tracks: reconciled together, below) */
             continue;
-        if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content */
-            si = ptv_bind_audio(f, d->rsync_slot, &br, !d->single, &pk, 1, 0) == 1 ? pk.stream : nb;
+        if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content; T-506: on a
+                                                          * single input within the picture's programme, as standby_adopt */
+            si = memb && ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, d->single ? memb : 0, NULL, 0, &pk, 1, 0) == 1 ?
+                 pk.stream : nb;
         else
             for (si = 0; si < nb; si++)
                 if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&

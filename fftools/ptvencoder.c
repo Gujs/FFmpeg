@@ -4450,7 +4450,7 @@ typedef struct Sel {
     int            n_rules;
 } Sel;
 static const char *og_get(OptionGroup *g, const char *key);
-static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered);
+static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, char *vspec, int vspec_size);
 static void apply_stream_meta(OptionGroup *g, char t, int idx, AVStream *ost);
 struct Input;
 static int resolve_plan(struct Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose);
@@ -4901,6 +4901,20 @@ static int standby_interrupt(void *opaque)
     return ptv_src_interrupt(NULL);
 }
 
+/* T-506: the video a standby start waits for: the one its -map names (as a live start picks it), else the best one */
+int standby_video(const Input *in)
+{
+    AVFormatContext *f = in->ifmt;
+    int vs;
+    if (!in->vspec[0])
+        return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    for (vs = 0; vs < (int)f->nb_streams; vs++)
+        if (f->streams[vs]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+            avformat_match_stream_specifier(f, f->streams[vs], in->vspec) > 0)
+            return vs;
+    return AVERROR_STREAM_NOT_FOUND;
+}
+
 /* mosaic = 1 (2.0.2 T-386): a mosaic slot's acquire, on its own thread — no 300 s PROBING exit and no -wait_input
  * (the coordinator decides with -slot_wait), the slot's own interrupt, AVERROR_EXIT once the coordinator gave up.
  * mode = PTV_ACQ_*, 0 = a single input that waits here. PTV_ACQ_FIRST returns AVERROR(EAGAIN) at its deadline */
@@ -4926,7 +4940,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         av_dict_free(&o);
         if (ret >= 0) ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
         if (ret >= 0) {
-            vs = av_find_best_stream(in->ifmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+            vs = sb ? standby_video(in) : av_find_best_stream(in->ifmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
             if (vs >= 0) {
                 const AVStream *vst = in->ifmt->streams[vs];
                 const AVCodecParameters *par = vst->codecpar;
@@ -4950,7 +4964,9 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
                 }
                 snprintf(what, sizeof what, "video %s pid 0x%x has no known geometry yet (no SPS/PPS "
                          "or keyframe in the probe window)", avcodec_get_name(par->codec_id), vst->id);
-            } else
+            } else if (sb && in->vspec[0])
+                snprintf(what, sizeof what, "no video stream matches -map %s yet", in->vspec);
+            else
                 snprintf(what, sizeof what, "no video stream in the program yet");
             st = 1;
         } else {
@@ -6052,7 +6068,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     }
     if (n_input == 1 && !multiview && is_net_url(inputs[0].url) && !getenv("PTV_NO_WAIT_START")) {
         av_dict_copy(&inputs[0].da.reopen_opts, ins->groups[0].format_opts, 0);
-        const char *no = g_sb_w ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on()) : NULL;   /* 2.4.1 T-506 */
+        const char *no = g_sb_w ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on(), inputs[0].vspec,
+                                                      sizeof inputs[0].vspec) : NULL;   /* 2.4.1 T-506 */
         if (no)
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 -standby not used (%s): the outputs start when the source is there\n", no);
         if (g_sb_w && !no) {
@@ -7810,6 +7827,13 @@ static int decl_video_index(AVFormatContext *f, OptionGroup *outg)
 /* 2.4.1 T-506: the first filter of a graph that is not known to give one picture out per picture in, with its time kept (NULL
  * = none). The bars go through the same graph as the source, on labels of their own: a filter that fills, drops, re-stamps
  * or adds pictures (fps, trim, setpts, movie, color ...) could swallow them, or mix the two up */
+static int deint_by_field(const AVFilterContext *f)
+{
+    int64_t m = 0;                       /* the option as the graph sets it (named, positional or left at its default) */
+    return (av_strstart(f->filter->name, "bwdif", NULL) || av_strstart(f->filter->name, "yadif", NULL)) &&
+           av_opt_get_int((void *)f, "mode", AV_OPT_SEARCH_CHILDREN, &m) >= 0 && (m & 1);
+}
+
 static const char *standby_graph_no(const char *desc)
 {
     static const char *const ok[] = { "null", "format", "split", "hwupload", "hwupload_cuda", "hwdownload", "scale", "scale_cuda",
@@ -7831,6 +7855,11 @@ static const char *standby_graph_no(const char *desc)
             if (n == FF_ARRAY_ELEMS(ok))
                 av_strlcpy(bad, name, sizeof bad);
         }
+    if (s && !bad[0] && (avfilter_graph_segment_create_filters(s, 0) < 0 || avfilter_graph_segment_apply_opts(s, 0) < 0))
+        av_strlcpy(bad, "(not readable)", sizeof bad);
+    for (i = 0; g && !bad[0] && i < g->nb_filters; i++)
+        if (deint_by_field(g->filters[i]))           /* two pictures per picture: the second one's time is in between */
+            snprintf(bad, sizeof bad, "%s in field mode", g->filters[i]->filter->name);
     avfilter_graph_segment_free(&s);
     avfilter_graph_free(&g);
     return bad[0] ? bad : NULL;
@@ -7839,8 +7868,9 @@ static const char *standby_graph_no(const char *desc)
 /* 2.4.1 T-506: can these outputs start before the source is known? NULL = yes, else why not (the run then waits for the
  * source, as without -standby). What stands on the source itself cannot: a copied picture or sound (its codec), a map by
  * stream number or programme or of every audio stream there is, no -map at all, several outputs taking the picture without a
- * filter graph (nothing fits it to them), a filter the bars cannot go through (standby_graph_no) */
-static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered)
+ * filter graph (nothing fits it to them), a filter the bars cannot go through (standby_graph_no).
+ * vspec = the first direct video -map ("" = none): the picture the source has to bring (as resolve_plan) */
+static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, char *vspec, int vspec_size)
 {
     static char why[96];
     const char *bad;
@@ -7889,6 +7919,8 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
                 c = og_spec(og, "c", spec[0], cnt[a]++);
             if (c && !strcmp(c, "copy"))
                 return a ? "a copied audio track" : "a copied video track";
+            if (!a && !vspec[0])
+                av_strlcpy(vspec, spec, vspec_size);
         }
         if (!maps)
             return "an output without -map";
