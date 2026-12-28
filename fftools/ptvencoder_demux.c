@@ -1912,6 +1912,7 @@ static int video_take_over(DemuxArgs *d, int si)
         if (d->in) d->in->vstream = si;
         d->vmove_n = 0;
         d->v_last_wc = now;
+        d->v_flow_wc = now;                      /* it was silent for 2 s or more: flowing from here (T-003) */
         d->vmove_wc  = now;
         return 1;
     }
@@ -2829,7 +2830,8 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             if (!last && si == cur)
                 last = FFMAX(d->a_bind_wc[j], 1);
             if (b < d->pmt_n && (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
-                                           : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
+                                           : last && now - last < 1000000 && !(d->a_seeded >> si & 1) &&
+                                             avcodec_find_decoder(f->streams[si]->codecpar->codec_id)))
                 present |= 1ULL << si;   /* 2.3 T-543: a seeded stream's wall stamp is the video's, not an arrival */
         }
         if (!d->pmt_seen)
