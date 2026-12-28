@@ -1686,6 +1686,7 @@ typedef struct DemuxArgs {
 #define PTV_AMOVE_MAX 64
     int8_t                amove_to[PTV_AMOVE_MAX], amove_from[PTV_AMOVE_MAX];
     int64_t               amove_seen[PTV_AMOVE_MAX];   /* wall time the late-born audio stream's first packet came */
+    int64_t               amove_last[PTV_AMOVE_MAX];   /* 2.4 T-691: ... and its latest: back after a pause = seen anew */
     /* 2.1 T-003 step 1: the source's program and mapped audio, checked once a second from the video path (ptv_src_check) */
     int64_t               src_chk_wc;     /* last check (wall) */
     int64_t               v_flow_wc;      /* the video flowing since (wall; a 1 s pause restarts it) */
@@ -1702,7 +1703,8 @@ typedef struct DemuxArgs {
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
                                            * yet (their wrap_wall_last is the video's: not evidence of arrival) */
-    uint64_t              reopen_new;     /* 2.3 T-620: audio streams a reopen found NEW inside the kept range (T-484 candidates) */
+    uint64_t              reopen_new;     /* 2.3 T-620: audio streams NEW inside the open range (T-484 candidates): found by a reopen, or
+                                          * 2.4 T-691 born late behind a higher index that was adopted first */
     uint32_t              decl_lost;      /* 2.3 T-620 (Codex candidate review M2): declared tracks a reordered reopen unbound —
                                            * decl_reconcile reports what became of them */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */

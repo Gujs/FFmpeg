@@ -5,6 +5,19 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.0-pre5 — 2.4.0-pre4 + the sound follows an ad clip on other PIDs and is back with the picture (T-691)
+
+**T-691: ~12 s of silence at every ad break of a source that puts the clip on other PIDs and starts its labels again after it**
+(Western Bound, ~10 breaks an hour, in every version since 2.2.4; single input and mosaic, both audio paths). Two faults:
+
+- The picture moved to the clip's PID, the sound did not, when the clip's PMT lists its sound ahead of its video: once the video
+  was taken over, that sound was no longer looked at. It is now taken over like any moved sound, at every break.
+- A clip whose sound was not followed (none, or another codec): the pictures' clock steps twice, the sound's once. That one step
+  was taken for the first of the two, and the sound was awaited 5 s for a second, muted, and then late. A sound that is already
+  on the pictures' new clock when they step to it now joins them at once.
+
+The picture itself still needs ~3 s to follow a PID move; the sound is silent for that long, as before.
+
 ## 2.4.0-pre4 — 2.4.0-pre3 + the audio frame sync on by default, `lipsync=` right on slow sources (T-674, T-690), a short repeat is no relabel (T-655), one cushion shrink at most after a wrong one (T-682)
 
 **The audio frame sync (T-643) is the default.** `PTV_AFS=0` brings the classic path back; it stays available.

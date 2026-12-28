@@ -118,6 +118,9 @@ typedef struct TlStream {
     int64_t top_min, top_wc, top_at;          /* ... the 2 s being read: their lowest offset, since when, the last packet */
     int64_t near_wc;                          /* ... muted / offset: its own labels lie at clk_top since then (0 = not) */
     int64_t clk_cand, clk_cand_wc;            /* a new offset its labels as sent settle on (2 s steady: the new truth) */
+    /* 2.4 T-691: an awaited audio that crossed to a place over TL_CLK_US off the pictures' clock may be on their NEXT one: when,
+     * and its reference from before (its labels go out as they come; the video following within TL_MUTE_US joins it) */
+    int64_t ah_wc, ah_ref;
     int64_t big_pub;                          /* T-480: rep_big as last published to the sync check (g_rsx.eo_us) */
     /* 2.4 T-656 (g_afs) */
     struct { int64_t d, w, v; } skew[TL_SKEW_N]; /* its last readings (tl_skew), the newest first; w = the label against its
@@ -400,6 +403,29 @@ static int clk_off(const DemuxArgs *d, const PtvTimeline *t, int si, int64_t s_u
     return 1;
 }
 
+/* The audio took the video's step jv first and is on the video's new path already, not to be awaited there: a step of its own
+ * it is muted or repaired for (T-463/T-480), or 2.4 T-691: it crossed after the video's LAST step to a place that is this new
+ * path's. Two steps of the pictures (into an ad clip on other PIDs, and back) are one of a sound that was not in the clip: it
+ * was awaited 5 s for a second one, muted, then late — ~12 s silent at every break. By the clock, not by jv: the video's step
+ * is measured from its last picture and its own silence is in it. Called with the video's new run classified */
+static int took_step(const DemuxArgs *d, const PtvTimeline *t, int si, int64_t jv)
+{
+    const TlStream *s = &t->st[si];
+    int64_t us = s->last_us, wc = s->last_wc, off;
+    int i;
+    if (own_off(s))
+        return llabs(own_off(s) + jv) < TL_SAME_US;
+    if (!s->ah_wc || !s->ok || t->open_wc - s->ah_wc > TL_MUTE_US)
+        return 0;
+    for (i = t->nheld - 1; i >= 0; i--)
+        if (t->held[i].si == si && t->held[i].s_us != AV_NOPTS_VALUE) {
+            us = t->held[i].s_us;
+            wc = t->held[i].wc;
+            break;
+        }
+    return clk_off(d, t, si, us, wc, 1, &off) && llabs(off + s->clk_ref - s->ah_ref) <= TL_CLK_US;
+}
+
 /* 2.3 T-673: the stream's own labels (less any offset held on it) lie where its sound lies on time: not ahead of clk_top, at
  * most TL_BIG_US behind it. off = clk_off()'s */
 static int clk_near(const TlStream *s, int64_t off)
@@ -471,6 +497,7 @@ static void undo_big_repair(PtvTimeline *t, TlStream *s, int si)
     s->rep_big     = 0;
     s->mute        = 0;
     s->mute_rep    = 0;
+    s->ah_wc       = 0;
     s->new_last_us = s->last_us;
     for (i = 0; i < t->nheld; i++)
         if (t->held[i].si == si && t->held[i].path != 2 && t->held[i].s_us != AV_NOPTS_VALUE) {
@@ -1221,8 +1248,7 @@ static int tl_video_alone(const DemuxArgs *d, const PtvTimeline *t)
     int vdec = jv < -TL_BIG_US || (!nowall && jv - vsil > TL_BIG_US);
     /* an audio repaired for the same step first is evidence by itself (no wall evidence under a bank: no win_big) */
     for (si = 0; si < t->nst && !vdec; si++)
-        if (t->st[si].dense && si != vs && llabs(jv) > TL_BIG_US && own_off(&t->st[si]) &&
-            llabs(own_off(&t->st[si]) + jv) < TL_SAME_US)
+        if (t->st[si].dense && si != vs && llabs(jv) > TL_BIG_US && took_step(d, t, si, jv))
             vdec = 1;
     for (si = 0; si < t->nst && vdec; si++) {
         const TlStream *s = &t->st[si];
@@ -1232,7 +1258,7 @@ static int tl_video_alone(const DemuxArgs *d, const PtvTimeline *t)
          * labels as sent, lip sync -3 s for good — vt-ap-own) */
         if (s->dense && si != vs && d->ifmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
             jv > 0 && s->ok && s->open_us > v->new_first_us - TL_BIG_US &&
-            !(own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US))   /* T-480: not an audio that took this very step
+            !took_step(d, t, si, jv))   /* T-480: not an audio that took this very step
                                                                      * first (muted on its raw clock: its path is on
                                                                      * the new labels already — vt-nowall-afwd) */
             vdec = 0;
@@ -1575,7 +1601,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 continue;
             /* it stepped first, alone, and was repaired as a clock of its own: the video now follows by the same step —
              * the audio is on the new path already, undo its repair (its held packets are new content: path 3) */
-            if (own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US) {
+            if (took_step(d, t, si, jv)) {
                 undo_big_repair(t, s, si);
                 continue;
             }
@@ -1936,7 +1962,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
                 int64_t tol = FFMAX(TL_SAME_US, llabs(jv) / 1000);
                 /* T-481: the rest of a hole it kept alone (the partner count above took ja + hk) is its crossing */
                 if (llabs(ja) < TL_BIG_US && llabs(ja - jv) > tol && !(hk && llabs(ja + hk - jv) <= tol) &&
-                    !(own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US)) {
+                    !took_step(d, t, si, jv)) {
                     s->res        = 0;
                     s->old_end_us = s->new_last_us;   /* its old path ends after the hiccup's packets */
                 }
@@ -1944,7 +1970,7 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
             if (!s->dense || si == vs || s->res == 1 || s->await_more || d->ifmt->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
                 !((flowing(t, s) && !sil_out) || has_held(t, si)))
                 continue;
-            if (own_off(s) && llabs(own_off(s) + jv) < TL_SAME_US) {
+            if (took_step(d, t, si, jv)) {
                 undo_big_repair(t, s, si);    /* it stepped first, alone: on the new path already (another audio crossed) */
                 continue;
             }
@@ -2196,6 +2222,11 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
         }
         av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d stream %d: crossed after the video's step %+.3f s (%+.3f s off it)\n",
                d->rsync_slot, si, s->await_j / 1e6, (s_us - (s->last_us + e + s->step_us)) / 1e6);
+        {
+            int64_t off = 0;
+            s->ah_wc  = s->clk_ok && clk_off(d, t, si, s_us, nw, 0, &off) && llabs(off) > TL_CLK_US ? nw : 0;   /* T-691 */
+            s->ah_ref = s->clk_ref;
+        }
         s->ok = 0;                            /* crossed: re-seeded on its new path by this packet, labels as they come */
         path_take(s, s_us, nw);
         s->await_j = s->strag_until_wc = 0;

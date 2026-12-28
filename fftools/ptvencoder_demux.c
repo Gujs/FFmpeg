@@ -1731,6 +1731,7 @@ accepted:
     memset(d->amove_to, 0, sizeof(d->amove_to));     /* 2.2.1 T-484: new demuxer, new stream indices */
     memset(d->amove_from, 0, sizeof(d->amove_from));
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
+    memset(d->amove_last, 0, sizeof(d->amove_last));
     memset(d->tko_ok, 0, sizeof(d->tko_ok));         /* 2.3 T-608: a new demuxer's labels are a new domain */
     memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
     memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
@@ -2149,8 +2150,14 @@ static void open_grow(DemuxArgs *d, int top)
         return;
     d->nb_streams_open = top + 1;
     ptv_tl_grow(d->tl, d->nb_streams_open);
-    for (k = os; k <= top && k < (int)f->nb_streams; k++)
+    for (k = os; k <= top && k < (int)f->nb_streams; k++) {
         open_seed(d, k);
+        /* 2.4 T-691: an audio born ahead of the adopted stream is inside the open range from here on, where the late-born
+         * check (T-484) no longer sees it: Western Bound's ad clip lists its sound ahead of its video — the video moved to
+         * the clip, its sound never did */
+        if (k < 64 && k != top && f->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+            d->reopen_new |= 1ULL << k;
+    }
 }
 
 /* 2.3 T-543 (design step 7): after an in-process reopen the declared tracks are assigned again on the new layout by the
@@ -2259,8 +2266,10 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int ni = si_new, oi, best = -1;
     int64_t now = av_gettime_relative();
     const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
-    if (!d->amove_seen[ni])
+    /* T-691: back after a pause = seen anew (the clip's PID at the next break, never taken over at the last one) */
+    if (!d->amove_seen[ni] || now - d->amove_last[ni] > 1000000)
         d->amove_seen[ni] = now;
+    d->amove_last[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
      * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream
