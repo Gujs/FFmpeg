@@ -1945,7 +1945,7 @@ static int slot_bind(DemuxArgs *d)
     AVFormatContext *f = in->ifmt;
     int nb = f->nb_streams, si, j, vs;
     int cap = g_decl_on || d->single ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
-    uint64_t memb;
+    uint64_t memb, dec;
 
     vs = standby_video(in);                          /* (the acquire accepted the source for this very stream) */
     if (vs < 0)
@@ -1971,11 +1971,11 @@ static int slot_bind(DemuxArgs *d)
     }
     in->vstream = d->vstream = vs;
     in->vist    = f->streams[vs];
-    memb        = ptv_prog_mask(f, vs);
-    for (si = 0; si < FFMIN(nb, 64); si++)       /* a rule picks what can be decoded (these tracks are all transcoded) */
+    dec = memb  = ptv_prog_mask(f, vs);
+    for (si = 0; si < FFMIN(nb, 64); si++)
         if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
             !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
-            memb &= ~(1ULL << si);
+            dec &= ~(1ULL << si);
     d->wrap_off = in->wrap_off; d->wrap_last = in->wrap_last; d->wrap_wall_last = in->wrap_wall_last;
     d->ts_outl = in->ts_outl; d->edit_us = in->edit_us;
     d->nb_streams_open = nb;
@@ -1990,12 +1990,19 @@ static int slot_bind(DemuxArgs *d)
         int r;
         if (d->astream[j] >= 0 || !d->abind[j][0] || g_decl_on)   /* (declared tracks: reconciled together, below) */
             continue;
-        if (ptv_bind_parse(d->abind[j], &br) > 0)        /* 2.2: an audio rule (spec §7) picks by content; T-506,
-                                                          * T-695: within the picture's programme, as resolve_plan */
-            si = (!d->single || memb || br.kind == PTV_BIND_PID || br.kind == PTV_BIND_INDEX) &&
-                 ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, d->single || nb <= 64 ? memb : 0, NULL, 0, &pk, 1, 0) == 1 ?
-                 pk.stream : nb;
-        else
+        if (ptv_bind_parse(d->abind[j], &br) > 0) {      /* 2.2: an audio rule (spec §7) picks by content; T-506,
+                                                          * T-695: within the picture's programme, as resolve_plan.
+                                                          * What can be decoded first. Only such: a single input's
+                                                          * track waits for one (standby_adopt); a mosaic's is bound
+                                                          * all the same, its PID may change to a codec we decode */
+            si = nb;
+            if ((dec || br.kind == PTV_BIND_PID || br.kind == PTV_BIND_INDEX) && (d->single || nb <= 64) &&
+                ptv_bind_audio_in(f, d->rsync_slot, &br, !d->single, dec, NULL, 0, &pk, 1, 0) == 1)
+                si = pk.stream;
+            else if (!d->single &&
+                     ptv_bind_audio_in(f, d->rsync_slot, &br, 1, nb <= 64 ? memb : 0, NULL, 0, &pk, 1, 0) == 1)
+                si = pk.stream;
+        } else
             for (si = 0; si < nb; si++)
                 if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
                     avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) > 0)
@@ -2322,10 +2329,11 @@ static void decl_reconcile(DemuxArgs *d)
         if (j < 32) {
             d->aid_set  &= ~(1u << j);             /* identity taken again on the new layout (its language may differ) */
             d->a_orphan &= ~(1u << j);
-            d->a_silent &= ~(1u << j);
         }
         if (si == was && f->streams[si]->codecpar->codec_id == d->acodec[j])
-            continue;
+            continue;                              /* (logged silent = still so, until its own packet comes) */
+        if (j < 32)
+            d->a_silent &= ~(1u << j);
         if (audio_bind_send(d, f, j, si) < 0) {
             d->astream[j] = -1;
             continue;
