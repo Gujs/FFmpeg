@@ -2330,12 +2330,10 @@ static void decl_reconcile(DemuxArgs *d)
             d->aid_set  &= ~(1u << j);             /* identity taken again on the new layout (its language may differ) */
             d->a_orphan &= ~(1u << j);
         }
-        if (j < 32 && d->a_silent_pid[j] != f->streams[si]->id)
+        if (j < 32 && d->a_silent_pid[j] != f->streams[si]->id)   /* the mark is one PID's, whatever its codec */
             d->a_silent &= ~(1u << j);
         if (si == was && f->streams[si]->codecpar->codec_id == d->acodec[j])
             continue;                              /* (the same PID logged silent = still so, until its own packet comes) */
-        if (j < 32)
-            d->a_silent &= ~(1u << j);
         if (audio_bind_send(d, f, j, si) < 0) {
             d->astream[j] = -1;
             continue;
