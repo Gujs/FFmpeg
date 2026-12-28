@@ -1732,6 +1732,8 @@ accepted:
     memset(d->amove_from, 0, sizeof(d->amove_from));
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->amove_last, 0, sizeof(d->amove_last));
+    memset(d->amove_run, 0, sizeof(d->amove_run));
+    d->vmove_wc = 0;
     memset(d->tko_ok, 0, sizeof(d->tko_ok));         /* 2.3 T-608: a new demuxer's labels are a new domain */
     memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
     memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
@@ -1866,6 +1868,7 @@ static int video_take_over(DemuxArgs *d, int si)
         if (d->in) d->in->vstream = si;
         d->vmove_n = 0;
         d->v_last_wc = now;
+        d->vmove_wc  = now;
         return 1;
     }
     d->vmove_force = 1;
@@ -2266,10 +2269,15 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int ni = si_new, oi, best = -1;
     int64_t now = av_gettime_relative();
     const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
-    /* T-691: back after a pause = seen anew (the clip's PID at the next break, never taken over at the last one) */
-    if (!d->amove_seen[ni] || now - d->amove_last[ni] > 1000000)
+    if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
+    if (!d->amove_run[ni] || now - d->amove_last[ni] > 1000000)
+        d->amove_run[ni] = now;
     d->amove_last[ni] = now;
+    /* T-691: back after a pause while the VIDEO has just moved PID = seen anew (an ad clip's PID at a later break, never taken
+     * over at the one before). Without the video's move it stays the stream that once ran next to the bound one (Codex 1.4) */
+    if (d->vmove_wc && now - d->vmove_wc < 5000000)
+        d->amove_seen[ni] = d->amove_run[ni];
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
      * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream

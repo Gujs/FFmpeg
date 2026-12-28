@@ -407,23 +407,28 @@ static int clk_off(const DemuxArgs *d, const PtvTimeline *t, int si, int64_t s_u
  * it is muted or repaired for (T-463/T-480), or 2.4 T-691: it crossed after the video's LAST step to a place that is this new
  * path's. Two steps of the pictures (into an ad clip on other PIDs, and back) are one of a sound that was not in the clip: it
  * was awaited 5 s for a second one, muted, then late — ~12 s silent at every break. By the clock, not by jv: the video's step
- * is measured from its last picture and its own silence is in it. Called with the video's new run classified */
+ * is measured from its last picture and its own silence is in it. Only when this step is the video's move to another PID (a
+ * sound that merely comes late reads the same, Codex 1.1), no newer step is awaited (1.3), and EVERY packet the window keeps of
+ * it is on the new path: they all go out on the new offset (1.2). Called with the video's new run classified */
 static int took_step(const DemuxArgs *d, const PtvTimeline *t, int si, int64_t jv)
 {
     const TlStream *s = &t->st[si];
-    int64_t us = s->last_us, wc = s->last_wc, off;
-    int i;
+    int64_t off;
+    int i, n = 0;
     if (own_off(s))
         return llabs(own_off(s) + jv) < TL_SAME_US;
-    if (!s->ah_wc || !s->ok || t->open_wc - s->ah_wc > TL_MUTE_US)
+    if (!s->ah_wc || !s->ok || s->await_j || t->open_wc - s->ah_wc > TL_MUTE_US ||
+        d->vmove_wc < FFMAX(s->ah_wc, t->open_wc - 1000000))
         return 0;
-    for (i = t->nheld - 1; i >= 0; i--)
-        if (t->held[i].si == si && t->held[i].s_us != AV_NOPTS_VALUE) {
-            us = t->held[i].s_us;
-            wc = t->held[i].wc;
-            break;
-        }
-    return clk_off(d, t, si, us, wc, 1, &off) && llabs(off + s->clk_ref - s->ah_ref) <= TL_CLK_US;
+    for (i = 0; i < t->nheld; i++) {
+        const TlPkt *h = &t->held[i];
+        if (h->si != si || h->path == 2 || h->s_us == AV_NOPTS_VALUE)
+            continue;
+        n++;
+        if (!clk_off(d, t, si, h->s_us, h->wc, 1, &off) || llabs(off + s->clk_ref - s->ah_ref) > TL_CLK_US)
+            return 0;
+    }
+    return n || (clk_off(d, t, si, s->last_us, s->last_wc, 1, &off) && llabs(off + s->clk_ref - s->ah_ref) <= TL_CLK_US);
 }
 
 /* 2.3 T-673: the stream's own labels (less any offset held on it) lie where its sound lies on time: not ahead of clk_top, at
@@ -2078,6 +2083,10 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
             s->last_us = s->old_end_us;
         s->res = 0;
     }
+    if (prog_event) {
+        for (si = 0; si < t->nst; si++)       /* T-691: a place from before this step says nothing about the next one */
+            t->st[si].ah_wc = 0;
+    }
     if (prog_event) {                         /* a stream joining late must not bring back what the event erased */
         t->er_lo = erase > 0 ? va : 0;
         t->er_hi = erase > 0 ? vb : 0;
@@ -2313,6 +2322,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
             s->er_past = 1;                   /* past it (a later restart may reuse these source times) */
     }
     if (!s->ok) {
+        s->ah_wc = 0;
         path_take(s, s_us, nw);
         return tl_out(d, t, si, pkt);
     }
@@ -2483,7 +2493,7 @@ void ptv_tl_cut(DemuxArgs *d, int64_t cut_us)
         return;
     k_move(d, t, -cut_us);
     for (si = 0; si < t->nst; si++)
-        t->st[si].ok = 0;
+        t->st[si].ok = t->st[si].ah_wc = 0;
 }
 
 /* the copy path: dense copies take the video's placement while the map settles — within 30 s of a program event, or
