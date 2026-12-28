@@ -1733,6 +1733,7 @@ accepted:
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->amove_last, 0, sizeof(d->amove_last));
     memset(d->amove_run, 0, sizeof(d->amove_run));
+    ptv_tl_reopened(d->tl);
     d->vmove_wc = 0;
     memset(d->tko_ok, 0, sizeof(d->tko_ok));         /* 2.3 T-608: a new demuxer's labels are a new domain */
     memset(d->tko_phys, 0xff, sizeof(d->tko_phys));
@@ -2274,10 +2275,6 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     if (!d->amove_run[ni] || now - d->amove_last[ni] > 1000000)
         d->amove_run[ni] = now;
     d->amove_last[ni] = now;
-    /* T-691: back after a pause while the VIDEO has just moved PID = seen anew (an ad clip's PID at a later break, never taken
-     * over at the one before). Without the video's move it stays the stream that once ran next to the bound one (Codex 1.4) */
-    if (d->vmove_wc && now - d->vmove_wc < 5000000)
-        d->amove_seen[ni] = d->amove_run[ni];
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
      * after the bound one's last packet, the bound one feeds an output track, the language is the same when
      * both carry one, no role gained (2.3 T-620; an exact role first: Codex 3rd re-check H1); the FIRST such stream
@@ -2288,12 +2285,18 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
             const AVStream *os = d->ifmt->streams[oi];
             const AVDictionaryEntry *ol = av_dict_get(os->metadata, "language", NULL, 0);
             int mapped = 0, j;
+            int64_t born = d->amove_seen[ni], olast = d->wrap_wall_last ? d->wrap_wall_last[oi] : 0;
+            /* T-691: back after a pause, and the bound one stopped with the VIDEO's own move to another PID just now = born anew
+             * (an ad clip's PID at a later break, never taken over at the one before). Else it stays the stream that once ran
+             * next to the bound one, however it pauses (Codex) */
+            if (d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc)
+                born = d->amove_run[ni];
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
             if (!mapped || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
                 os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
-                !d->wrap_wall_last || !d->wrap_wall_last[oi] || now - d->wrap_wall_last[oi] < 2000000 ||
-                d->amove_seen[ni] < d->wrap_wall_last[oi] || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
+                !olast || now - olast < 2000000 ||
+                born < olast || now - born < 1000000 || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
                 (exact && ptv_audio_role(ls) != ptv_audio_role(os)) ||
                 (nl && ol && strcmp(nl->value, ol->value)))   /* T-620 candidate review H2: the same role */
                 continue;
