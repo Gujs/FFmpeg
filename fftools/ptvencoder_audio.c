@@ -3451,6 +3451,7 @@ static void slot_bind_audio(AudioState *a, AVPacket *pkt)
     pkt->opaque = NULL;
     if (!b)
         return;
+    a->no_dec = 1;                       /* (until one is open, below) */
     if (!(c = avcodec_find_decoder(b->par->codec_id)) || !(nc = avcodec_alloc_context3(c)) ||
         avcodec_parameters_to_context(nc, b->par) < 0) {
         av_log(NULL, AV_LOG_ERROR, "[PTV-BIND] a%d(in%d): no decoder for %s — the track stays silent\n",
@@ -3466,6 +3467,7 @@ static void slot_bind_audio(AudioState *a, AVPacket *pkt)
     }
     avcodec_free_context(&a->dec);
     a->dec = nc;
+    a->no_dec = 0;
     a->ist_tb = a->ist_pkt_tb = b->tb;
     if (a->ist_par)
         avcodec_parameters_copy(a->ist_par, b->par);
@@ -4594,6 +4596,10 @@ void *audio_thread(void *arg)
                 continue;
             }
             hold_fill_quantum(a);
+            continue;
+        }
+        if (pkt && a->no_dec) {                  /* T-506: a codec we cannot decode never reaches the previous one's decoder */
+            av_packet_free(&pkt);
             continue;
         }
         a->wd_pkts++;

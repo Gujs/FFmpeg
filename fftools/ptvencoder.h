@@ -1499,6 +1499,7 @@ typedef struct AudioState {
     int64_t          wev_cons_last_us;                /* conservation diag: last logged A−V unevidenced
                                                        * deletion imbalance (µs) */
     int64_t          wev_cons_log_wc;                 /* conservation diag log rate limit (10s) */
+    int  no_dec;                         /* T-506: the last bind found no working decoder: packets are dropped, the track is silent */
     int              slot_deferred;               /* 2.0.2 T-386: a mosaic slot not live at the start — the track
                                                   * carries silence on the house axis until the slot binds */
     int64_t          pump_next;                   /* 2.0.2 T-386: next silent sample of a deferred track (output
