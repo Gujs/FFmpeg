@@ -4929,23 +4929,30 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         AVDictionary *o = NULL;
         char what[192];
         int ret, st, vs, wait_s;
-        int64_t now, waited, at0 = av_gettime_relative();
+        int64_t now, waited, at0 = av_gettime_relative(), psize;
 
         attempt++;
         av_dict_copy(&o, opts, 0);                /* open consumes recognized entries: fresh copy per try */
+        if (!(in->ifmt = avformat_alloc_context())) { av_dict_free(&o); return AVERROR(ENOMEM); }
+        psize = in->ifmt->probesize;
         if (nogeo) {                              /* T-554: lavf's own window (5-8 s) misses the keyframe of a long GOP again and
                                                    * again (Winnies_Playhouse, 8.3 s apart). The look ends as soon as every
                                                    * stream is known, so only this source pays for the longer one */
-            av_dict_set(&o, "analyzeduration", "20000000", AV_DICT_DONT_OVERWRITE);
+            int64_t look = 20000000;
+            if (!mode && g_wait_input_us > 0)     /* never past -wait_input / -bind_report */
+                look = av_clip64(g_wait_input_us - (at0 - t0), 1000000, look);
+            av_dict_set_int(&o, "analyzeduration", look, AV_DICT_DONT_OVERWRITE);
             av_dict_set(&o, "probesize", "20000000", AV_DICT_DONT_OVERWRITE);
         }
-        if (!(in->ifmt = avformat_alloc_context())) { av_dict_free(&o); return AVERROR(ENOMEM); }
         in->ifmt->interrupt_callback = sb ? (AVIOInterruptCB){ standby_interrupt, in } :
                                        mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
                                               : (AVIOInterruptCB){ ptv_src_interrupt, NULL };   /* 2.0.0-pre5 */
         ret = avformat_open_input(&in->ifmt, in->url, NULL, &o);
         av_dict_free(&o);
         if (ret >= 0) ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        if (ret >= 0 && nogeo && !av_dict_get(opts, "probesize", NULL, 0))
+            in->ifmt->probesize = psize;          /* the look only: while the channel runs it bounds how much lavf holds back
+                                                   * for a stream it cannot identify (T-073; review of T-554) */
         if (ret >= 0) {
             vs = sb ? standby_video(in) : av_find_best_stream(in->ifmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
             if (vs >= 0) {
@@ -4988,7 +4995,8 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
             in->open_ret = AVERROR_EXIT;
             return in->open_ret;
         }
-        if (sb && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
+        if ((sb || mosaic) && atomic_load_explicit(&g_t_stop, memory_order_relaxed))   /* mosaic: a slot without a source
+                                                   * kept the process alive after -t (review of T-554) */
             return in->open_ret = AVERROR_EXIT;
         if (mode == PTV_ACQ_FIRST && sb_first_over(in)) {
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d no source at the start: %s after %.1f s on %s\n", idx, what,
@@ -5028,7 +5036,8 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         }
         if (!wait_s && now - at0 < 1000000 && mode != PTV_ACQ_FIRST)
             av_usleep((unsigned)(1000000 - (now - at0)));
-        for (; wait_s > 0 && !(mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)); wait_s--) {
+        for (; wait_s > 0 && !(mosaic && (atomic_load_explicit(&in->acq_abort, memory_order_relaxed) ||
+                                          atomic_load_explicit(&g_t_stop, memory_order_relaxed))); wait_s--) {
             ptv_acq_heartbeat();                     /* backoff in 1 s steps: the heartbeat keeps going */
             av_usleep(1000000);
         }
@@ -5798,8 +5807,8 @@ static int is_std_rate(AVRational r, double tol)
 }
 
 /* T-554: a mosaic's own rate — every tile shares one clock, so it runs at the family most live slots belong to (25 / 50 ->
- * 25, 29.97 / 59.94 / 30 / 60 -> 29.97; a tie = 29.97), as the launcher chose it from its probe. 0 = no slot is of either */
-static int mosaic_rate(const Input *in, int n, AVRational *out)
+ * 25, 29.97 / 59.94 / 30 / 60 -> 29.97; a tie = 29.97; no slot of either = 25), as the launcher chose it from its probe */
+static AVRational mosaic_rate(const Input *in, int n)
 {
     int k, i, pal = 0, ntsc = 0;
     for (k = 0; k < n; k++) {
@@ -5813,12 +5822,10 @@ static int mosaic_rate(const Input *in, int n, AVRational *out)
             ntsc += fabs(v - i * 29.97) <= 0.6;
         }
     }
-    if (!pal && !ntsc) return 0;
-    *out = ntsc >= pal ? (AVRational){ 30000, 1001 } : (AVRational){ 25, 1 };
     if (pal && ntsc)
         av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] mosaic of %d slot(s) at 25 / 50 and %d at 29.97 / 59.94: no rate is smooth "
                "for both\n", pal, ntsc);
-    return 1;
+    return ntsc && ntsc >= pal ? (AVRational){ 30000, 1001 } : (AVRational){ 25, 1 };
 }
 
 static int resolve_out_rate(const char *opt, AVRational src, enum AVFieldOrder fo, int field_deint, AVRational *out)
@@ -6302,8 +6309,9 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         int fdeint = vchain && (strstr(vchain, "send_field") ||   /* bwdif / yadif (+ _cuda) in field mode */
                                 (strstr(vchain, "dif") && strstr(vchain, "mode=1")));
         int isfield = rate_str && !strcmp(rate_str, "field");
-        int mrate = multiview && mosaic_rate(inputs, n_input, &src_fps);
         const char *tsf = getenv("PTV_TEST_SRC_FPS");   /* TEST-ONLY: the probed source rate (a probe's odd reading) */
+        if (multiview)
+            src_fps = mosaic_rate(inputs, n_input);
         if (tsf && av_parse_video_rate(&src_fps, tsf) < 0)
             src_fps = (AVRational){ 25, 1 };
         if (resolve_out_rate(rate_str, src_fps, fo, fdeint, &out_fps) < 0) {
@@ -6312,7 +6320,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         }
         av_log(NULL, AV_LOG_INFO, "[PTV-RATE] output %d/%d (%.3f fps): -r %s, %s %d/%d (%.3f fps, %s)%s\n",
                out_fps.num, out_fps.den, av_q2d(out_fps), rate_str ? rate_str : "(source)",
-               mrate ? "mosaic" : vist ? "source" : "standby", src_fps.num, src_fps.den, av_q2d(src_fps),
+               multiview ? "mosaic" : vist ? "source" : "standby", src_fps.num, src_fps.den, av_q2d(src_fps),
                fo == AV_FIELD_PROGRESSIVE ? "progressive" : fo == AV_FIELD_UNKNOWN ? "field order unknown" : "interlaced",
                isfield && !fdeint ? " — no field-rate deinterlacer in the video chain (bwdif mode=send_field): the source rate"
                                   : "");
@@ -6320,7 +6328,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
          * picture 20 ms after a regular one (AlrightTV, 25p) reads r_frame_rate 50 and an average of 29 — a house
          * clock at 29 repeats ~4 pictures a second. A rate taken from the source that is no standard rate is
          * suspect: say so once, the channel's rate belongs in its configuration (-r / SV_FPS). */
-        if (vist && !mrate && (!rate_str || !strcmp(rate_str, "source")) && src_fps.num > 0 && !is_std_rate(src_fps, 0.01))
+        if (vist && !multiview && (!rate_str || !strcmp(rate_str, "source")) && src_fps.num > 0 && !is_std_rate(src_fps, 0.01))
             av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] the source rate %.3f fps is no standard rate (r_frame_rate %d/%d): "
                    "the start-up estimate may be off on an irregular source — set the channel's rate (-r <rate>, SV_FPS)\n",
                    av_q2d(src_fps), vist->r_frame_rate.num, vist->r_frame_rate.den);
