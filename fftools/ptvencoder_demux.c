@@ -1505,6 +1505,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
     unsigned i, nb, extra = 0;
     int renum = 0, resized = 0, dcl = d->single && decl_any(d), *pm_inv = NULL, *pm = NULL;
     uint64_t rn_keep = d->reopen_new;          /* T-620 re-check M2: take-over candidates survive a reopen */
+    uint64_t gn_keep = d->grow_new;            /* T-691: the same */
     uint64_t rn_seed = 0;                      /* Fable L-a: paired new PIDs join the program clock */
     if (!(nf = avformat_alloc_context()))
         return AVERROR(ENOMEM);
@@ -1598,9 +1599,12 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, const ReopenShape *o
                 rn_pair &= (1ULL << d->nb_streams_open) - 1;
             rn_keep = rn_pair;
             rn_seed = rn_pair;
+            gn_keep = 0;
             for (i = 0; i < old_nb && i < 64; i++)
-                if ((d->reopen_new >> i & 1) && perm[i] >= 0 && perm[i] < 64)
-                    rn_keep |= 1ULL << perm[i];
+                if (perm[i] >= 0 && perm[i] < 64) {
+                    rn_keep |= (d->reopen_new >> i & 1) << perm[i];
+                    gn_keep |= (d->grow_new   >> i & 1) << perm[i];
+                }
             pm = perm;                        /* freed after the swap (the new streams inside the range are seeded) */
             pm_inv = inv;
             goto accepted;
@@ -1740,6 +1744,7 @@ accepted:
     memset(d->late_wc, 0, sizeof(d->late_wc));        /* 2.3 T-543 (merged review L1): evidence of the old open */
     d->a_seeded = 0;
     d->reopen_new = rn_keep;
+    d->grow_new   = gn_keep;
     for (i = 0; i < 64 && rn_seed; i++)
         if (rn_seed >> i & 1)
             audio_seed(d, i);
@@ -2160,7 +2165,7 @@ static void open_grow(DemuxArgs *d, int top)
          * check (T-484) no longer sees it: Western Bound's ad clip lists its sound ahead of its video — the video moved to
          * the clip, its sound never did */
         if (k < 64 && k != top && f->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
-            d->reopen_new |= 1ULL << k;
+            d->grow_new |= 1ULL << k;
     }
 }
 
@@ -2268,11 +2273,13 @@ static void audio_seed(DemuxArgs *d, int si)
 static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
 {
     int ni = si_new, oi, best = -1;
+    int grown = ni < 64 && (d->grow_new >> ni & 1) && !(d->reopen_new >> ni & 1);   /* T-691: only together with the video */
     int64_t now = av_gettime_relative();
     const AVDictionaryEntry *nl = av_dict_get(ls->metadata, "language", NULL, 0);
     if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
-    if (!d->amove_run[ni] || now - d->amove_last[ni] > 1000000)
+    if (!d->amove_run[ni] || now - d->amove_last[ni] > 10000000)   /* longer than the window below: a stream that ran
+                                                                          * across the bound one's stop is never born anew */
         d->amove_run[ni] = now;
     d->amove_last[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
@@ -2296,7 +2303,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
                 born = d->amove_run[ni];
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
-            if (!mapped || (near && !with_video) || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+            if (!mapped || ((near || grown) && !with_video) || os->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
                 os->codecpar->codec_id != ls->codecpar->codec_id || d->amove_from[oi] ||
                 !olast || now - olast < 2000000 ||
                 born < olast || now - born < 1000000 || PTV_ROLE_GAINS(ptv_audio_role(ls), ptv_audio_role(os)) ||
@@ -3082,7 +3089,7 @@ void *demux_thread(void *arg)
             continue;
         }
         /* 2.3 T-620 (Fable M1): an audio a reopen found new inside the kept range is still a T-484 take-over candidate */
-        if (pkt->stream_index < 64 && (d->reopen_new >> pkt->stream_index & 1) && d->reopen && !decl_any(d) &&
+        if (pkt->stream_index < 64 && ((d->reopen_new | d->grow_new) >> pkt->stream_index & 1) && d->reopen && !decl_any(d) &&
             !d->amove_to[pkt->stream_index] && !reopen_consumed(d, pkt->stream_index))   /* re-check H1: not bound */
             audio_move_check(d, pkt->stream_index, d->ifmt->streams[pkt->stream_index]);
         /* 2.3 T-543: an audio stream inside the open count that feeds no track (born late but behind a higher index adopted
