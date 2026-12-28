@@ -1512,9 +1512,10 @@ static void reopen_alias_pick(const DemuxArgs *d, const AVFormatContext *nf, uns
             if ((int)k != cur && d->amove_alt[k] != (int)i + 1)
                 continue;
             for (n = 0; n < nb; n++)
-                if (nf->streams[n]->id == d->amove_pid[k].id) {      /* a clip's: with its language, else no evidence */
+                if (nf->streams[n]->id == d->amove_pid[k].id) {      /* a clip's: the same sound, else no evidence */
                     const AVDictionaryEntry *l = av_dict_get(nf->streams[n]->metadata, "language", NULL, 0);
-                    here |= !clip || !strcmp(l ? l->value : "", d->amove_pid[k].lang);
+                    here |= !clip || (!strcmp(l ? l->value : "", d->amove_pid[k].lang) &&
+                                      !PTV_ROLE_GAINS(ptv_audio_role(nf->streams[n]), old[i].role));
                 }
             q = here ? ((int)k == cur ? 4 : clip ? 2 : 3) : !clip;
             if (q > rank) {
@@ -2708,8 +2709,10 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         for (si = 0; si < d->nb_streams_open && si < 64; si++) {
             int64_t last = d->wrap_wall_last ? d->wrap_wall_last[si] : 0;
             int k;
-            if (si < PTV_AMOVE_MAX && d->amove_to[si])
-                continue;                    /* T-620 (Codex re-check H1): its packets go on as the bound stream's (T-484) */
+            if (si < PTV_AMOVE_MAX && (d->amove_to[si] ||
+                                       (d->amove_alt[si] && reopen_consumed(d, d->amove_alt[si] - 1))))
+                continue;                    /* T-620 (Codex re-check H1): its packets go on as the bound stream's (T-484);
+                                              * T-691: so will a linked one's */
             if (r.decl) {   /* 2.3 T-543 (merged review H1): a stream another track feeds is that track's */
                 for (k = 0; k < d->n_audio && (k == j || d->astream[k] != si); k++) ;
                 if (k < d->n_audio)
@@ -3082,8 +3085,9 @@ void *demux_thread(void *arg)
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
             } else {
-                if (d->amove_alt[si] && !amove_fits(d->ifmt->streams[si], d->ifmt->streams[d->amove_alt[si] - 1]))
-                    d->amove_alt[si] = 0, d->amove_seen[si] = 0;     /* another sound on that PID now */
+                if (d->amove_alt[si] && (!reopen_consumed(d, d->amove_alt[si] - 1) ||
+                                         !amove_fits(d->ifmt->streams[si], d->ifmt->streams[d->amove_alt[si] - 1])))
+                    d->amove_alt[si] = 0, d->amove_seen[si] = 0;     /* that stream feeds no track any more, or another sound */
                 if (d->amove_alt[si]) {            /* T-691: one that fed the track before arrives anew: back at once; an ad clip's,
                                                     * and any other: only once the one that feeds it has stopped */
                     int oi = d->amove_alt[si] - 1, cur = d->amove_from[oi] - 1;
