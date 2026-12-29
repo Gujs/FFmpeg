@@ -24,6 +24,23 @@ subtitles; `-ladder` widths may be `auto` and the rungs above the source's heigh
 sound that comes after its picture is taken (was: silent for the run); a source that comes back tagged `und` instead of untagged is the
 same source (was: exit 4); AC-3 and other copies lose nothing at the join of a start on bars (T-703).
 
+## 2.4.0 — release (= 2.4.0-pre5)
+
+The first stable release of the 2.4 line. Same running code as 2.4.0-pre5: only the version and these notes change.
+Against 2.3.0 (details in the 2.4.0-pre1 .. pre5 sections):
+- **the audio frame sync is the default** (T-643): sound is placed on the house clock by its own label, one fixed delay for
+  picture and sound; what comes too late is dropped, a hole is silent. `PTV_AFS=0` brings the classic path of 2.3 back
+- it ends the sound that drifts seconds late on a source whose sound labels step back and return in parts (T-712): the
+  classic path's sync check took the return for a placement error and moved the sound by it, every time, with `lipsync=` at 0.
+  2.2.x and 2.3.0 have it; so does `PTV_AFS=0`
+- the sound follows an ad clip that comes on other PIDs and is back with the picture (T-691)
+- a lasting step of the sound's labels is answered on real sources (T-686), a short repeat is no relabel (T-655)
+- a track that is silent because all its sound comes too late says so (T-685); mosaic slots with late or silent sound (T-683)
+- `lipsync=` is right after a step and on slow sources (T-681, T-674, T-690)
+Known: a mosaic slot can stay on bars after an outage when a read timeout falls into the reopen that succeeds (T-708, in 2.3.0
+too; fixed in 2.4.1); `lipsync=` can read `--` for hours after a step of the sound's labels that was not answered, with the
+sound in sync (T-668).
+
 ## 2.4.0-pre5 — 2.4.0-pre4 + the sound follows an ad clip on other PIDs and is back with the picture (T-691)
 
 **T-691: no sound during an ad clip that comes on other PIDs, and up to ~12 s after a short one** (Western Bound, 5-10 breaks an
