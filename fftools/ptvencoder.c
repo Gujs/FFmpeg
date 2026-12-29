@@ -8063,7 +8063,7 @@ static void plan_defer(Input *inputs, Sel *s)
         a->stream = -1;
         a->adec   = NULL;
         a->deferred = 1;
-        if (!a->bind_spec[0]) {                          /* a classic -map: that audio stream, by its number */
+        if (!a->bind_spec[0]) {                          /* ... one -map of several: that audio stream, by its number */
             for (k = rel = 0; k < a->plan; k++)
                 rel += g_plan_fmt->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
             snprintf(a->bind_spec, sizeof a->bind_spec, "a:%d", rel);
@@ -8365,6 +8365,14 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 a->filter = og_spec(outg, "filter", t, idx);     /* -filter:a:N (else global -af) */
                 a->ac = acs ? atoi(acs) : 0;                      /* 0 = default stereo */
                 a->adec = avcodec_find_decoder(kfmt->streams[si]->codecpar->codec_id);
+                if (lay) {                                        /* T-554: it waits for what the -map names (a language), ... */
+                    int k, n = 0;
+                    for (k = 0; k < (int)kfmt->nb_streams; k++)
+                        n += kfmt->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+                             avformat_match_stream_specifier(kfmt, kfmt->streams[k], spec) > 0;
+                    if (n == 1)
+                        av_strlcpy(a->bind_spec, spec, sizeof a->bind_spec);
+                }
             } else if (s->n_copy < PTV_MAX_PASS) {
                 s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si;   /* over the cap -> copy */
             }

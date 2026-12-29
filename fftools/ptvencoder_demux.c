@@ -1992,7 +1992,8 @@ static int want_adopt(DemuxArgs *d, int si)
 
 /* 2.4.1 T-554: the stream (of those in mask) for track j, planned from the saved layout by an audio rule: what its rule picks
  * in the planned language and role, not one another track of the same plan has. fb: nothing there, and it is the first
- * track: the rule's main sound (it is a memory, not a declaration: a changed language must not leave the channel silent).
+ * track: the rule's main sound (it is a memory, not a declaration: a changed language must not leave the channel silent),
+ * of the streams no other track is planned for, if there is one.
  * -1 = none, -2 = not such a track */
 static int plan_pick(DemuxArgs *d, AVFormatContext *f, int j, uint64_t mask, int fb)
 {
@@ -2015,6 +2016,20 @@ static int plan_pick(DemuxArgs *d, AVFormatContext *f, int j, uint64_t mask, int
     if (!fb || j || (r.kind != PTV_BIND_LANGS && r.kind != PTV_BIND_MAIN))
         return -1;
     r.kind = PTV_BIND_MAIN;
+    {
+        uint64_t m = mask;
+        for (i = 0; i < FFMIN((int)f->nb_streams, 64); i++) {
+            char l[8];
+            int k, role;
+            if (!(m >> i & 1) || ptv_bind_ident(f, FFMAX(d->rsync_slot, 0), i, l, &role) < 0)
+                continue;
+            for (k = 1; k < d->n_audio; k++)
+                if ((d->aplan >> k & 1) && !strcmp(d->aplan_lang[k], l) && d->aplan_role[k] == role)
+                    m &= ~(1ULL << i);
+        }
+        if (m && ptv_bind_audio_in(f, FFMAX(d->rsync_slot, 0), &r, !d->single, m, NULL, 0, &pk, 1, 0) == 1)
+            return pk.stream;
+    }
     return ptv_bind_audio_in(f, FFMAX(d->rsync_slot, 0), &r, !d->single, mask, NULL, 0, &pk, 1, 0) == 1 ? pk.stream : -1;
 }
 
@@ -2069,7 +2084,7 @@ static int slot_bind(DemuxArgs *d)
         int r;
         if (d->astream[j] >= 0 || !d->abind[j][0] || g_decl_on)   /* (declared tracks: reconciled together, below) */
             continue;
-        if ((r = plan_pick(d, f, j, dec, 1)) != -2)
+        if ((r = plan_pick(d, f, j, dec, 0)) != -2)      /* (the main sound instead: 1 s later, standby_adopt) */
             si = r < 0 ? nb : r;
         else if (ptv_bind_parse(d->abind[j], &br) > 0) {      /* 2.2: an audio rule (spec §7) picks by content; T-506,
                                                           * T-695: within the picture's programme, as resolve_plan.
