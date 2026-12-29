@@ -1831,7 +1831,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
             if (!d->single) {                  /* T-554: a slot's planned subtitle waits for its stream (want_scan), one nobody
                                                 * uses is not missed; anything else = retried, as before */
                 if (old[m].type == AVMEDIA_TYPE_AUDIO || old[m].type == AVMEDIA_TYPE_VIDEO) {
-                    decl = 0;
+                    decl = !reopen_consumed(d, (int)m);      /* (what it uses is on its own PIDs: above) */
                     continue;
                 }
                 for (pi = 0, decl = !reopen_consumed(d, (int)m); pi < d->n_pass && !decl; pi++)
@@ -1852,15 +1852,16 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
             for (pi = 0; pi < d->n_audio && !dcl; pi++)
                 if (d->astream[pi] >= (int)nb)
                     track_waits(d, pi);
-            int miss_a = 0, miss_d = 0;
+            int miss_a = 0, miss_d = 0, miss_u = 0;
             for (m = nb; m < old_nb; m++) {
-                if (old[m].type == AVMEDIA_TYPE_AUDIO) miss_a++;
+                if (!d->single && (old[m].type == AVMEDIA_TYPE_AUDIO || old[m].type == AVMEDIA_TYPE_VIDEO)) miss_u++;
+                else if (old[m].type == AVMEDIA_TYPE_AUDIO) miss_a++;
                 else                                   miss_d++;
             }
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back without %s%s%s (%u of %u streams) — %s\n",
                    FFMAX(d->rsync_slot, 0), miss_d ? "its declared copies (SCTE-35, subtitles)" : "", miss_d && miss_a ? " and " : "",
-                   miss_a ? "declared-audio sources" : "", nb, old_nb,
-                   miss_a ? "the declared tracks are assigned again, their PIDs stay" :
+                   miss_a ? "declared-audio sources" : miss_u && !miss_d ? "a sound it does not use" : "", nb, old_nb,
+                   miss_a ? "the declared tracks are assigned again, their PIDs stay" : !miss_d ? "resumed" :
                             "their PIDs stay, empty until the source sends them again");
             d->nb_streams_open = nb;
             ptv_tl_shrink(d->tl, nb, d->vstream);   /* its slots past nb = streams that have not started */
