@@ -2907,9 +2907,11 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
         for (k = 0; k + 2 < sd->size; k += 3) {
             const uint8_t *c3 = sd->data + k;
             int hi = c3[1] & 0x7f, lo = c3[2] & 0x7f;
-            if (!(c3[0] & 4) || (c3[0] & 3) != 0 || !(av_popcount(c3[2]) & 1) || !(av_popcount(c3[1]) & 1))
+            if (!(c3[0] & 4) || (c3[0] & 3) != 0 || !(av_popcount(c3[2]) & 1))
                 continue;
             real |= hi | lo;                       /* null padding is no caption */
+            if (!(av_popcount(c3[1]) & 1))
+                continue;
             if (hi != 0x14 && hi != 0x15)          /* 0x1c = the second channel (CC2): cc_dec shows the first */
                 continue;
             if (lo == 0x20)                        t->mode608 = 1;   /* RCL: pop-on */

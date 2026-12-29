@@ -3110,8 +3110,8 @@ static int decl_cc_missing(DemuxArgs *d, int64_t now)
         return 0;
     if (n != d->decl_cc_n)
         d->decl_cc_us = 0;
-    else if (d->decl_cc_wc && now - d->v_last_wc < 1000000)      /* only time with video counts: an outage says nothing */
-        d->decl_cc_us += FFMIN(now - d->decl_cc_wc, 1500000);
+    else if (d->decl_cc_wc && now - d->v_last_wc < 5000000)      /* only time with video counts (it may come in bursts): an outage says nothing */
+        d->decl_cc_us += FFMIN(now - d->decl_cc_wc, 5000000);
     d->decl_cc_n  = n;
     d->decl_cc_wc = now;
     return d->decl_cc_us < lim ? 0 : FFMAX(1, (int)(d->decl_cc_us / 60000000));
