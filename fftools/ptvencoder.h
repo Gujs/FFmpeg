@@ -1539,6 +1539,7 @@ typedef struct PassStream {
                                        * d->ifmt (NULL while a LOST reopen closes the input: SIGSEGV, fixture 2026-10-14) */
     int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
     char       want_lang[256];        /* ... stream: type (0 = none planned), codec, language(s), role; then PID and channels decide */
+    int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's */
     int        want_ch, want_idx;     /* ... its channels (audio, 0 = not known); its number in the saved layout (logs) */
     const char *cname;                /* 2.0.0-pre20: codec name for the master thread's fill logs (same reason) */
     int        declared;              /* 2.2 D37: a declared track (-map d:scte35): in_index -1 = waiting for its source */
@@ -1565,7 +1566,8 @@ typedef struct PassStream {
      * emits a fresh frame — stamped earlier it met the stale hold-grown house_skew: 18.6 s late after a 20 s
      * outage, held in the gate until its queue overflowed, ~18.6 s of real AC-3 lost (sync_ac3_gap_20) */
 #define PTV_PARK_MAX 128
-    AVPacket  *park[PTV_PARK_MAX];
+#define PTV_PARK_SB  512     /* T-554: at the join of a start on bars: the probe's whole backlog comes at once (AC-3: 16 s) */
+    AVPacket  *park[PTV_PARK_SB];
     int        npark;
     int        fill_cls_seq0;         /* 2.0.0-pre8.5: g_rj_cls_seq when this copy's hold fill began */
     /* 2.0.0-pre9.4 (T-083): damage while video flows — silent frames put into gaps, overlapping frames dropped */

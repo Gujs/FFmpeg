@@ -4451,6 +4451,7 @@ typedef struct Sel {
     int            copy_input[PTV_MAX_PASS]; /* source input index per copy stream (multiview) */
     char           copy_olang[PTV_MAX_PASS][8];  /* 2.2: a rule's copy — output language ("" = the source's) */
     char           copy_klang[PTV_MAX_PASS][8];  /* ... and the language that places its PID */
+    int            copy_any[PTV_MAX_PASS];       /* 2.4.1 T-554: by a classic -map: from any programme */
     int            copy_decl[PTV_MAX_PASS];      /* 2.2 D37: declared by a rule (-map d:scte35): may be absent */
     int            n_copy;
     PtvBindRule    rules[PTV_MAX_AUDIO];  /* 2.2: the audio rules of this output (the track strings point in here) */
@@ -6797,6 +6798,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 pass[n_pass].want_disp = ist->disposition;
                 pass[n_pass].want_ch   = ipar->ch_layout.nb_channels;
                 pass[n_pass].want_idx  = ist->index;
+                pass[n_pass].want_any  = sel[0].copy_any[si];
                 av_strlcpy(pass[n_pass].want_lang, lang ? lang->value : "", sizeof pass[n_pass].want_lang);
             }
             pass[n_pass].in_tb    = itb;
@@ -7996,13 +7998,14 @@ static const char *standby_graph_no(const char *desc)
     return bad[0] ? bad : NULL;
 }
 
-/* T-554: the saved layout has a sound whose channels were never known: a rule that picks by them cannot be planned on it */
-static int plan_ch_unknown(void)
+/* T-554: the saved layout has a sound whose channels (or rate) were never known: a -map that picks by them cannot be planned */
+static int plan_ch_unknown(int rate)
 {
     int i;
     for (i = 0; g_plan_fmt && i < (int)g_plan_fmt->nb_streams; i++)
         if (g_plan_fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
-            !g_plan_fmt->streams[i]->codecpar->ch_layout.nb_channels)
+            (!g_plan_fmt->streams[i]->codecpar->ch_layout.nb_channels ||
+             (rate && !g_plan_fmt->streams[i]->codecpar->sample_rate)))
             return 1;
     return 0;
 }
@@ -8051,8 +8054,12 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
             if (spec[0] != 'v' && spec[0] != 'a')
                 continue;
             a = spec[0] == 'a';
-            if (a && lay && (av_strstart(spec, "a:multich", NULL) || strstr(spec, ":u")) && plan_ch_unknown())
-                return "the saved layout does not know the channels of every sound";
+            if (a && lay) {                          /* :u = a part of its own (not of m:language:und) */
+                const char *u = strstr(spec, ":u");
+                u = u && (!u[2] || u[2] == ':') ? u : NULL;
+                if ((u || av_strstart(spec, "a:multich", NULL)) && plan_ch_unknown(!!u))
+                    return "the saved layout does not know the format of every sound";
+            }
             if (a && ptv_bind_parse(spec, &r) > 0) {
                 if (!lay && r.kind != PTV_BIND_MAIN && r.kind != PTV_BIND_LANG && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
                     return "an audio rule that makes one track per source track";
@@ -8381,7 +8388,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 return AVERROR(EINVAL);
             }
             if (codec && !strcmp(codec, "copy")) {
-                if (s->n_copy < PTV_MAX_PASS) { s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si; }
+                if (s->n_copy < PTV_MAX_PASS) { s->copy_any[s->n_copy] = 1; s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si; }
             } else if (mt == AVMEDIA_TYPE_VIDEO && s->vstream < 0 && fidx == 0) {
                 s->vstream = si; s->venc = codec; s->vbr = og_spec(outg, "b", t, idx);
                 s->vdec = avcodec_find_decoder(kfmt->streams[si]->codecpar->codec_id);
@@ -8401,6 +8408,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     a->map = n > 1 ? o + 1 : 0;
                 }
             } else if (s->n_copy < PTV_MAX_PASS) {
+                s->copy_any[s->n_copy] = 1;
                 s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si;   /* over the cap -> copy */
             }
         }
