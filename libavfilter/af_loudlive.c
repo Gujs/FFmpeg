@@ -135,7 +135,12 @@ static void update_gain(AVFilterContext *ctx)
         loudness   = memory_loudness(s);
         /* the first minute: up to 6 dB over the time heard so far */
         step    = s->heard < 600 ? FFMAX(s->slew * 0.1, 6. / s->heard) : s->slew * 0.1;
-        s->base = s->heard <= 30 ? loudness : s->base + av_clipd(loudness - s->base, -step, step);
+        if (s->heard == 1)
+            s->base  = loudness;
+        else if (s->heard <= 30)
+            s->base += s->alpha * (loudness - s->base);
+        else
+            s->base += av_clipd(loudness - s->base, -step, step);
     }
     if (s->mem_nb) {
         /* the short-term window is not full yet: steer on the integrated loudness alone */
@@ -148,7 +153,8 @@ static void update_gain(AVFilterContext *ctx)
         if (shortterm > s->floor && shortterm >= s->base - 10.) {
             double rel = s->base - shortterm + av_clipd(shortterm - s->base, -lra2, lra2);
 
-            s->rel += s->alpha * (rel - s->rel);
+            if (rel < s->rel || momentary > s->floor)   /* no raise in a pause */
+                s->rel += s->alpha * (rel - s->rel);
         } else if (s->rel < 0.) {   /* what a loud passage before it left */
             s->rel -= s->alpha * s->rel;
         }
