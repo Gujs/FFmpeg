@@ -224,6 +224,20 @@ void ptv_tl_shrink(PtvTimeline *t, int nb_streams, int vs)
     t->nst = nb_streams;
 }
 
+/* 2.4.1 T-554: a cell's source was opened again with another stream at si: the packets held of the old one would go to it */
+void ptv_tl_drop(PtvTimeline *t, int si)
+{
+    int i, n = 0;
+    for (i = 0; t && i < t->nheld; i++) {
+        if (t->held[i].si == si)
+            av_packet_free(&t->held[i].pkt);
+        else
+            t->held[n++] = t->held[i];
+    }
+    if (t)
+        t->nheld = n;
+}
+
 /* 2.3 T-620: a reopen found the open layout's streams at other indices (matched by PID): each stream's state moves to its
  * new index (perm[i] = the new index of old stream i, -1 = not found), its held packets follow it (or are dropped with it),
  * a window's trigger follows its stream (gone: the video). Every other slot is a stream that has not started. Returns <0

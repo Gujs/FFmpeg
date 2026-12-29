@@ -1614,9 +1614,15 @@ static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassS
     if (now.type != was->type || now.codec_id != was->codec_id)
         return 0;
     same = now.id == was->id && !strcmp(now.lang, was->lang);
-    if (ps->want_sub)                            /* its rule; one that stands in for the language asked for stays until that comes */
+    for (j = 0; j < d->n_pass && !same; j++)     /* another PID now: one that a copy is pinned to is that copy's */
+        if (&d->pass[j] != ps && d->pass[j].want_any == 2 && d->pass[j].want_pid == now.id)
+            return 0;
+    if (ps->want_sub) {                          /* its rule; the same one stands in for the language asked for until that comes,
+                                                  * a new one only after want_scan's 3 s */
+        j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang);
         return ptv_prog_member(nf, d->vstream, si) &&
-               ((j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) == si || (same && lang < 0));
+               (lang >= 0 ? j == si : same || (j == si && !strcmp(no_und(now.lang), no_und(ps->want_lang))));
+    }
     if (ps->want_any == 2)                       /* pinned to its PID */
         return now.id == ps->want_pid;
     for (j = 0; j < (int)nf->nb_streams && !same; j++)
@@ -1874,7 +1880,11 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
         pthread_mutex_lock(&d->pass_lock);
         pass_release(&d->pass[i]);
         pthread_mutex_unlock(&d->pass_lock);
+        ptv_tl_drop(d->tl, si);                  /* what the timeline holds of the old one is nobody's */
     }
+    for (i = 0; i < nb && !d->single; i++)       /* nor a packet of a subtitle or data stream no copy carries: one may be bound here */
+        if (old[i].type != AVMEDIA_TYPE_VIDEO && old[i].type != AVMEDIA_TYPE_AUDIO && !reopen_consumed(d, i))
+            ptv_tl_drop(d->tl, i);
 accepted:
     if (extra || resized)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back reshaped%s%s — rejoined in-process: the mapped streams carry "
@@ -2093,13 +2103,14 @@ static int want_score(const PassStream *ps, const AVStream *st)
 }
 
 /* what -map K:s:main picks for copy ps in the source as it is now, of the codec the output has; *sure = in the language asked for,
- * or the planned one. -1 = nothing (or another copy has it) */
+ * or the planned one. -1 = nothing (or another copy has it; or this one carries a stream, and the language asked for is not there) */
 static int want_sub_pick(const DemuxArgs *d, const PassStream *ps, int *sure)
 {
     const AVDictionaryEntry *lg;
     int lang, j, si;
-    if (!ps->want_sub || ps->in_index >= 0 ||
-        (si = ptv_sub_main(d->ifmt, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) < 0 || si >= d->nb_streams_cap)
+    if (!ps->want_sub ||
+        (si = ptv_sub_main(d->ifmt, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) < 0 || si >= d->nb_streams_cap ||
+        (ps->in_index >= 0 && lang < 0))
         return -1;
     for (j = 0; j < d->n_pass; j++)
         if (d->pass[j].in_index == si)
@@ -2196,7 +2207,8 @@ static void want_scan(DemuxArgs *d)
         want_take(d, bp, bsi);
         top = FFMAX(top, bsi);
     }
-    for (pi = 0; pi < d->n_pass; pi++) {           /* a cell's one subtitle: another language when its own has not come in 3 s */
+    for (pi = 0; pi < d->n_pass; pi++) {           /* a cell's one subtitle: another language when its own has not come in 3 s,
+                                                    * its own again when that comes */
         PassStream *ps = &d->pass[pi];
         int sure = 0;
         const int64_t now = av_gettime_relative();
@@ -2206,6 +2218,11 @@ static void want_scan(DemuxArgs *d)
             ps->want_sub_wc = ps->want_sub_wc ? ps->want_sub_wc : now;
         else {
             ps->want_sub_wc = 0;
+            if (ps->in_index >= 0) {               /* one that stood in: what is held of it does not follow the change */
+                pass_lock_take(d);
+                pass_release(ps);
+                pass_lock_give(d);
+            }
             want_take(d, pi, si);
             top = FFMAX(top, si);
         }
