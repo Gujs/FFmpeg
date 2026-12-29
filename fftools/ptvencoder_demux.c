@@ -1464,6 +1464,9 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
         av_free(sv);
         return r;
     }
+    for (i = 0; i < old_nb; i++)                 /* T-554: nor what is held of a subtitle or data stream nobody carries */
+        if (tlp[i] >= 0 && old[i].type != AVMEDIA_TYPE_VIDEO && old[i].type != AVMEDIA_TYPE_AUDIO && !reopen_consumed(d, i))
+            ptv_tl_drop(d->tl, tlp[i]);
     for (i = 0; i < old_nb && i < (unsigned)cap; i++) {
         sv[i].off  = d->wrap_off[i];
         sv[i].last = d->wrap_last[i];
@@ -2103,14 +2106,15 @@ static int want_score(const PassStream *ps, const AVStream *st)
 }
 
 /* what -map K:s:main picks for copy ps in the source as it is now, of the codec the output has; *sure = in the language asked for,
- * or the planned one. -1 = nothing (or another copy has it; or this one carries a stream, and the language asked for is not there) */
+ * or the planned one. -1 = nothing (or another copy has it; or this one carries a stream of the
+ * programme, and the language asked for is not there) */
 static int want_sub_pick(const DemuxArgs *d, const PassStream *ps, int *sure)
 {
     const AVDictionaryEntry *lg;
     int lang, j, si;
     if (!ps->want_sub ||
         (si = ptv_sub_main(d->ifmt, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) < 0 || si >= d->nb_streams_cap ||
-        (ps->in_index >= 0 && lang < 0))
+        (ps->in_index >= 0 && lang < 0 && ptv_prog_member(d->ifmt, d->vstream, ps->in_index)))
         return -1;
     for (j = 0; j < d->n_pass; j++)
         if (d->pass[j].in_index == si)
@@ -2128,6 +2132,8 @@ static void want_take(DemuxArgs *d, int pi, int si)
         d->wrap_last[d->vstream] != AV_NOPTS_VALUE)
         audio_seed(d, si);                         /* born after the join: the program clock's state, before its first packet */
     pass_lock_take(d);                             /* the master scans in_index under it */
+    if (d->pass[pi].in_index >= 0)
+        pass_release(&d->pass[pi]);                /* one that stood in: what is held of it does not follow the change */
     d->pass[pi].in_index = si;
     d->pass[pi].in_tb    = st->time_base;
     pass_lock_give(d);
@@ -2162,12 +2168,12 @@ static int want_adopt(DemuxArgs *d, int si)
         int sure;
         if (d->pass[pi].in_index == si)
             return 0;                              /* one stream, one output */
-        if (d->pass[pi].in_index >= 0)
-            continue;
         if (want_sub_pick(d, &d->pass[pi], &sure) == si && sure) {
             want_take(d, pi, si);
             return 1;
         }
+        if (d->pass[pi].in_index >= 0)
+            continue;
         if ((sc = want_score(&d->pass[pi], f->streams[si])) <= bs || !want_member(d, d->pass[pi].want_any, si))
             continue;
         for (i = 0; f->streams[si]->id != d->pass[pi].want_pid && i < (int)f->nb_streams; i++)
@@ -2218,11 +2224,6 @@ static void want_scan(DemuxArgs *d)
             ps->want_sub_wc = ps->want_sub_wc ? ps->want_sub_wc : now;
         else {
             ps->want_sub_wc = 0;
-            if (ps->in_index >= 0) {               /* one that stood in: what is held of it does not follow the change */
-                pass_lock_take(d);
-                pass_release(ps);
-                pass_lock_give(d);
-            }
             want_take(d, pi, si);
             top = FFMAX(top, si);
         }

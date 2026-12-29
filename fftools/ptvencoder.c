@@ -7012,7 +7012,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
              * ~1/day for a SCTE-35 PID a moment late) — no per-channel setting, and no PID for a source that never had one */
             pass[n_pass].declared = sel[0].copy_decl[si] || pass[n_pass].is_scte;
             pass[n_pass].cname    = avcodec_get_name(ipar->codec_id);
-            if (ist && (sidx < 0 || multiview)) {    /* 2.4.1 T-554: the stream it waits for (a cell's: after an outage too) */
+            if (ist && (sidx < 0 || multiview || sel[0].copy_sub[si])) {   /* 2.4.1 T-554: the stream it waits for (a cell's:
+                                                      * after an outage too; a rule's: another one standing in for it) */
                 pass[n_pass].want_type = ipar->codec_type;
                 pass[n_pass].want_id   = ipar->codec_id;
                 pass[n_pass].want_pid  = ist->id;
