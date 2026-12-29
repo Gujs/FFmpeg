@@ -89,7 +89,9 @@ typedef struct Layout {
     /* the job, under g_lk */
     char     job[LAYOUT_BODY];
     int      job_set, job_change, job_cc, job_gen;   /* waiting; may replace another layout; captions seen */
-    unsigned    built;                           /* checksum of the streams this run was built from (0 = no file) */
+    int         cc_known;                        /* the saved layout has captions, seen in the last 90 days */
+    unsigned    built, saved;                    /* checksum of the streams this run was built from (0 = no file) / the file has now */
+    int         restarted;                       /* this start is this input's corrective restart */
     _Atomic int late;                            /* this run started without this input and its layout is not checked yet */
 } Layout;
 
@@ -100,8 +102,9 @@ static int64_t         g_first_us = 60000000, g_change_us = 600000000, g_again_u
 /* the corrective restart; the writer thread's own after ptv_plan_arm() */
 char                 **g_plan_argv;              /* this run's command (main) */
 static char           *g_plan_sig, *g_plan_live; /* what this run puts out, one line per fact; its inputs live at the start */
-static unsigned        g_plan_late, g_plan_saved, g_plan_new;    /* inputs missing at the start; of them, those saved since; of
-                                                  * those, the ones that carry something else than this run was built from */
+static unsigned        g_plan_late, g_plan_saved, g_plan_new, g_plan_odd;   /* inputs missing at the start; of them, those saved
+                                                  * since; of those, the ones that carry something else than this run was built
+                                                  * from; the same, but this run is already their corrective restart */
 static int64_t         g_plan_diff_wc;           /* the outputs differ since (0 = no) */
 
 /* one warning in the life of the process, whatever goes wrong first */
@@ -315,6 +318,29 @@ static unsigned plan_id(void)
     return c;
 }
 
+/* the restart= lines of a file that other channels on this source have not taken yet, into dst; own = this one's too (a start
+ * reads it, *own = it is there) */
+static int marks(const char *file, char *dst, int sz, int *own)
+{
+    const char *p = file;
+    const time_t now = time(NULL);
+    int n = 0;
+    if (own)
+        *own = 0;
+    for (dst[0] = 0; (p = strstr(p, "\nrestart=")); ) {
+        long long at = 0;
+        unsigned id = 0;
+        if (sscanf(++p, "restart=%lld %x", &at, &id) != 2 || now < at || now - at > LAYOUT_MARK_S)
+            continue;
+        if (id == plan_id()) {
+            if (own)
+                *own = 1;
+        } else if (n < sz - 40)
+            n += snprintf(dst + n, sz - n, "restart=%lld %08x\n", at, id);
+    }
+    return n;
+}
+
 /* one input's job, under the directory's lock. 0 = done or nothing to do; *saved: 1 = the file says what the
  * job says, 2 = and that is not what this run was built from */
 static int layout_store(int k, char *body, int change, int cc, int gen, int *saved)
@@ -322,7 +348,7 @@ static int layout_store(int k, char *body, int change, int cc, int gen, int *sav
     static int expired;
     static char old[LAYOUT_MAX], new[LAYOUT_MAX];    /* the writer thread's own */
     Layout *l = &g_l[k];
-    char path[1200], tmp[1200], lock[1200], day[16] = "-", *oc;
+    char path[1200], tmp[1200], lock[1200], day[16] = "-", keep[256] = "", *oc;
     const char *why = NULL;                      /* what the log says, once the lock is free */
     struct stat sb = { 0 };
     struct tm tm;
@@ -358,6 +384,8 @@ static int layout_store(int k, char *body, int change, int cc, int gen, int *sav
     if (cc && gmtime_r(&now, &tm))
         strftime(day, sizeof day, "%Y-%m-%d", &tm);
     n = snprintf(new, sizeof new, LAYOUT_HEAD "%s\n%scaptions=%s\n", l->input, body, day);
+    if (have && n < (int)sizeof new && body_crc(old) == body_crc(new) && marks(old, keep, sizeof keep, NULL))
+        n += snprintf(new + n, sizeof new - n, "%s", keep);
     if (n >= (int)sizeof new - 32) {
         ret = AVERROR(ENOSPC);
         goto out;
@@ -372,7 +400,7 @@ static int layout_store(int k, char *body, int change, int cc, int gen, int *sav
     } else {                                     /* (the same: the daily refresh) */
         const char *a = strstr(old, "\ncaptions="), *b = strstr(new, "\ncaptions=");
         if (a && b && a - old == b - new && !strncmp(old, new, a - old))
-            why = a[10] == '-' ? "captions seen, saved" : NULL;
+            why = a[10] == '-' && b[10] != '-' ? "captions seen, saved" : NULL;
         else if (!change)
             goto out;                            /* another layout, not for long enough (or said once already) */
         else
@@ -390,7 +418,9 @@ static int layout_store(int k, char *body, int change, int cc, int gen, int *sav
     } else
         done = in_file = 1;
 out:
-    *saved = in_file ? 1 + (l->built != body_crc(new)) : 0;
+    if (in_file)
+        l->saved = body_crc(new);
+    *saved = in_file ? 1 + (l->built != l->saved) : 0;
     if (cc && in_file)                           /* else the next post says it again */
         atomic_store_explicit(&l->cc_n, 0, memory_order_relaxed);
     close(fd);                                   /* releases the lock: a log nobody reads must not hold the others */
@@ -401,10 +431,12 @@ out:
     return ret;
 }
 
-/* the file of input k gets its restart= line (its last one): the next start is built from it */
+/* the file of input k gets this channel's restart= line: the next start is built from it. Not when another channel has written
+ * another layout there since */
 static int layout_mark(int k)
 {
-    static char buf[LAYOUT_MAX + 64];
+    static char buf[LAYOUT_MAX + 320];
+    char keep[256];
     Layout *l = &g_l[k];
     char path[1200], tmp[1200], lock[1200], *p;
     struct stat sb = { 0 };
@@ -418,8 +450,15 @@ static int layout_mark(int k)
     if (ret < 0)
         ret = AVERROR(errno);
     else if ((ret = n = layout_read(path, l->input, buf, LAYOUT_MAX, &sb)) >= 0) {
+        marks(buf, keep, sizeof keep, NULL);
         if ((p = strstr(buf, "\nrestart=")))
             n = p + 1 - buf;
+        buf[n] = 0;
+        if (body_crc(buf) != l->saved) {
+            close(fd);
+            return AVERROR(EAGAIN);
+        }
+        n += snprintf(buf + n, sizeof buf - n, "%s", keep);
         n += snprintf(buf + n, sizeof buf - n, "restart=%lld %08x\n", (long long)time(NULL), plan_id());
         n += snprintf(buf + n, sizeof buf - n, "end crc=0x%08x\n", text_crc(buf, n));
         if (n >= LAYOUT_MAX - 1)
@@ -509,14 +548,14 @@ static int plan_ask(char *buf, int sz)
     return ret;
 }
 
-/* the first line of a that b does not have, among those the inputs with a new layout can change; *len = its length (NULL = none) */
-static const char *plan_diff(const char *a, const char *b, int *len)
+/* the first line of a that b does not have, among those the inputs of mask can change; *len = its length (NULL = none) */
+static const char *plan_diff(const char *a, const char *b, unsigned mask, int *len)
 {
     const char *w, *o;
     int k;
-    for (w = a; *w; w += *len + (w[*len] == '\n')) {
+    for (w = a; mask && *w; w += *len + (w[*len] == '\n')) {
         *len = strcspn(w, "\n");
-        if (sscanf(w, "in%d ", &k) == 1 ? k < 0 || k >= PTV_MAX_INPUT || !(g_plan_new >> k & 1) :
+        if (sscanf(w, "in%d ", &k) == 1 ? k < 0 || k >= PTV_MAX_INPUT || !(mask >> k & 1) :
             strncmp(w, "rate ", 5) && strncmp(w, "size ", 5) && strncmp(w, "graph ", 6))
             continue;
         for (o = b; *o && (strncmp(o, w, *len) || o[*len] != '\n'); o += strcspn(o, "\n"), o += *o == '\n') ;
@@ -531,8 +570,10 @@ static void plan_check(void)
 {
     static char buf[32768];
     const char *a, *b;
+    int lc;
+    const unsigned mask = g_plan_new | g_plan_odd;
     int la = 0, lb = 0, all = g_plan_saved == g_plan_late;
-    int ret = g_plan_new ? plan_ask(buf, sizeof buf) : 0;    /* (all as this run was built: nothing to ask) */
+    int ret = mask ? plan_ask(buf, sizeof buf) : 0;    /* (all as this run was built: nothing to ask) */
     if (ret < 0) {
         av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] cannot tell whether the outputs fit the source (%s): the run stays as it is\n",
                av_err2str(ret));
@@ -540,17 +581,24 @@ static void plan_check(void)
         g_plan_diff_wc = 0;
         return;
     }
-    a = g_plan_new ? plan_diff(g_plan_sig, buf, &la) : NULL;
-    b = g_plan_new ? plan_diff(buf, g_plan_sig, &lb) : NULL;
+    a = mask ? plan_diff(g_plan_sig, buf, mask, &la) : NULL;
+    b = mask ? plan_diff(buf, g_plan_sig, mask, &lb) : NULL;
     if (!a && !b) {
         av_log(NULL, AV_LOG_INFO, "[PTV-LAYOUT] the outputs are the ones the source gives%s\n", all ? "" : " (some inputs are still missing)");
         atomic_store_explicit(&g_layout_state, all ? 2 : 1, memory_order_relaxed);
         g_plan_diff_wc = 0;
         return;
     }
+    ret = plan_diff(g_plan_sig, buf, g_plan_new, &lc) || plan_diff(buf, g_plan_sig, g_plan_new, &lc);
     av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] the outputs are not the ones the source gives: now '%.*s', from the source '%.*s'%s\n",
-           a ? la : 1, a ? a : "-", b ? lb : 1, b ? b : "-", all ? "" : " — waiting up to 3 min for the other late inputs");
+           a ? la : 1, a ? a : "-", b ? lb : 1, b ? b : "-",
+           !ret ? " — right after a corrective restart for it: the run stays as it is" :
+           all ? "" : " — waiting up to 3 min for the other late inputs");
     atomic_store_explicit(&g_layout_state, 3, memory_order_relaxed);
+    if (!ret) {                                  /* a source that looks different each time must not restart for ever */
+        g_plan_diff_wc = 0;
+        return;
+    }
     if (!g_plan_diff_wc)
         g_plan_diff_wc = av_gettime_relative();
 }
@@ -561,8 +609,13 @@ static void plan_restart(void)
     g_plan_diff_wc = 0;
     for (k = 0; k < PTV_MAX_INPUT; k++)
         if ((g_plan_new >> k & 1) && (ret = layout_mark(k)) < 0) {
-            av_log(NULL, AV_LOG_ERROR, "[PTV-LAYOUT] in%d no corrective restart, its layout cannot be written: %s\n", k, av_err2str(ret));
-            atomic_store_explicit(&g_layout_state, 4, memory_order_relaxed);
+            if (ret == AVERROR(EAGAIN))
+                av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in%d no corrective restart: another channel on this source sees it "
+                       "differently and has saved that\n", k);
+            else
+                av_log(NULL, AV_LOG_ERROR, "[PTV-LAYOUT] in%d no corrective restart, its layout cannot be written: %s\n", k,
+                       av_err2str(ret));
+            atomic_store_explicit(&g_layout_state, ret == AVERROR(EAGAIN) ? 5 : 4, memory_order_relaxed);
             return;
         }
     av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] corrective restart: exiting 5, the next start builds its outputs from the saved layout\n");
@@ -628,7 +681,7 @@ static void *layout_thread(void *arg)
                 atomic_store_explicit(&g_layout_state, 4, memory_order_relaxed);
         } else if (saved && atomic_exchange_explicit(&g_l[k].late, 0, memory_order_relaxed)) {
             g_plan_saved |= 1U << k;
-            g_plan_new   |= (unsigned)(saved == 2) << k;
+            *(g_l[k].restarted ? &g_plan_odd : &g_plan_new) |= (unsigned)(saved == 2) << k;
             plan_check();
         }
         pthread_mutex_lock(&g_lk);
@@ -960,6 +1013,18 @@ static int load_stream(AVFormatContext *f, const char *w, int len, int *best)
     return 0;
 }
 
+/* did input k's saved layout, as this start read it, have captions? (-cc_auto) */
+int ptv_layout_captions(int k)
+{
+    return k >= 0 && k < PTV_MAX_INPUT && g_l[k].cc_known;
+}
+
+/* the caller does not build on the layout it loaded */
+void ptv_layout_unused(int k)
+{
+    g_l[k].built = g_l[k].restarted = 0;
+}
+
 /* input k's saved layout as a format context that was never opened: it is only ever asked what the source carries (T-554
  * step 4). best = the picture a start without a -map picks. *restart = saved for this very start (the corrective restart).
  * NULL = no file, a damaged or an expired one */
@@ -967,7 +1032,7 @@ AVFormatContext *ptv_layout_load(int k, int *best, int *restart)
 {
     Layout *l;
     AVFormatContext *f = NULL;
-    char path[1200], *buf, *w;
+    char path[1200], others[256], *buf, *w;
     struct stat sb = { 0 };
     time_t now = time(NULL);
     int n, len, ret = 0;
@@ -984,12 +1049,16 @@ AVFormatContext *ptv_layout_load(int k, int *best, int *restart)
         av_free(buf);
         return NULL;
     }
-    if ((w = strstr(buf, "\nrestart="))) {
-        long long at = 0;
-        unsigned id = 0;
-        *restart = sscanf(w + 9, "%lld %x", &at, &id) == 2 && now >= at && now - at <= LAYOUT_MARK_S && id == plan_id();
+    marks(buf, others, sizeof others, restart);
+    l->built     = body_crc(buf);
+    l->restarted = *restart;
+    if ((w = strstr(buf, "\ncaptions=")) && is_day(w + 10)) {
+        char day[11];
+        struct tm tm;
+        const time_t old = now - LAYOUT_EXPIRE_S;
+        if (gmtime_r(&old, &tm) && strftime(day, sizeof day, "%Y-%m-%d", &tm))
+            l->cc_known = strncmp(w + 10, day, 10) >= 0;
     }
-    l->built = body_crc(buf);
     if (!(f = avformat_alloc_context()))
         ret = AVERROR(ENOMEM);
     for (w = buf; !ret && *w; w += len + (w[len] == '\n')) {
@@ -1003,6 +1072,9 @@ AVFormatContext *ptv_layout_load(int k, int *best, int *restart)
         av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in%d the saved source layout is not used (%s): %s\n", k, av_err2str(ret), path);
         avformat_free_context(f);
         f = NULL;
+        l->cc_known = 0;
+        ptv_layout_unused(k);
+        *restart = 0;
     }
     av_free(buf);
     return f;

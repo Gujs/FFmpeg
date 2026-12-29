@@ -3581,7 +3581,8 @@ static void cc_tap_ordered(DecodeCtx *d, AVFrame *frame)
     if (!d->cc.on) {
         if (d->cc_off_seen < 10 && (d->cc_off_seen += real) >= 10)
             av_log(NULL, AV_LOG_WARNING, "[PTV-CC] in%d the source carries EIA-608 captions (A/53) but -cc_extract "
-                   "is not set for it — no teletext is made from them\n", d->hb_slot);
+                   "is not set for it — no teletext is made from them%s\n", d->hb_slot,
+                   g_layout_dir ? " (-cc_auto: from the next start on)" : "");
         if (!d->cc.strip)
             return;
     }
@@ -4451,11 +4452,13 @@ typedef struct Sel {
     int            copy_input[PTV_MAX_PASS]; /* source input index per copy stream (multiview) */
     char           copy_olang[PTV_MAX_PASS][8];  /* 2.2: a rule's copy — output language ("" = the source's) */
     char           copy_klang[PTV_MAX_PASS][8];  /* ... and the language that places its PID */
+    unsigned       sub_rule;              /* 2.4.1 T-554: inputs whose subtitle a -map K:s:main picked */
     int            copy_any[PTV_MAX_PASS];       /* 2.4.1 T-554: by a classic -map: from any programme */
     int            copy_decl[PTV_MAX_PASS];      /* 2.2 D37: declared by a rule (-map d:scte35): may be absent */
     int            n_copy;
     PtvBindRule    rules[PTV_MAX_AUDIO];  /* 2.2: the audio rules of this output (the track strings point in here) */
     int            n_rules;
+    char           cc_olang[PTV_MAX_INPUT][8];   /* 2.4.1 T-554: s:main's label, for the track made from captions instead */
 } Sel;
 static const char *og_get(OptionGroup *g, const char *key);
 static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, int lay, char *vspec, int vspec_size);
@@ -4505,7 +4508,7 @@ typedef struct Rung {
 static int cc_setup(CcCtx *cc, CcTap *tap, AVThreadMessageQueue **cc_q,
                     const AVCodec *cdec, const AVCodec *cenc,
                     AVFormatContext *vin, Rung *rung, int n_rung, OptionGroupList *outs,
-                    int slot, int sidx, int first, int multi)
+                    int slot, int sidx, int first, int multi, const char *olang)
 {
     /* the cc_* options configure the extraction for the WHOLE ladder, so they are read from
      * the first output group (like -cc_extract itself). On multiview they apply to every
@@ -4709,6 +4712,7 @@ static int cc_setup(CcCtx *cc, CcTap *tap, AVThreadMessageQueue **cc_q,
          * applied — and it deliberately runs AFTER the source-derived language above, so the
          * operator's virtual code wins on the wire while the G0 subset stays derived from the
          * REAL language (a slot tagged "mva" must still render its Spanish correctly). */
+        if (olang[0]) av_dict_set(&os->metadata, "language", olang, 0);   /* s:main's label */
         apply_stream_meta(&outs->groups[r], 's', sidx, os);
         cc->ost[r] = os;
     }
@@ -4918,6 +4922,60 @@ static int standby_interrupt(void *opaque)
     if (in->acq_mode == PTV_ACQ_FIRST && sb_first_over(in))
         return 1;
     return ptv_src_interrupt(NULL);
+}
+
+/* 2.4.1 T-554: does the size of the outputs follow the source's? Read from the graph's scale filters: 0 = no, given in
+ * numbers; 1 = its shape (a side of -2, force_original_aspect_ratio); 2 = its size (none, or an expression) */
+static int graph_size_follows(const char *graph)
+{
+    const char *p = graph ? graph : "";
+    int ret = 0, sized = 0;
+    while (*p) {
+        int q = 0, name, pos = 0;
+        p += strspn(p, " \n\t,;");
+        while (*p == '[')
+            p += strcspn(p, "]") + (strchr(p, ']') != NULL), p += strspn(p, " \n\t");
+        name = !strncmp(p, "scale", 5);
+        p += strcspn(p, "=,;[");
+        while (*p == '=' || *p == ':') {         /* one option */
+            const char *v = ++p, *e = NULL;
+            char key[40] = "";
+            int n, foar;
+            for (; *p && (q || !strchr(":,;[", *p)); p++) {
+                if (*p == '\\' && p[1])
+                    p++;
+                else if (*p == '\'')
+                    q ^= 1;
+                else if (*p == '=' && !e && !q)
+                    e = p;
+            }
+            if (e) {
+                snprintf(key, sizeof key, "%.*s", (int)(e - v), v);
+                v = e + 1;
+            } else
+                snprintf(key, sizeof key, "%s", pos < 2 ? "w" : "");
+            pos++;
+            v += strspn(v, "'");
+            for (n = p - v; n > 0 && v[n - 1] == '\''; n--) ;
+            foar = !strcmp(key, "force_original_aspect_ratio");
+            if (!name || n <= 0 || (!foar && strcmp(key, "w") && strcmp(key, "h") && strcmp(key, "width") && strcmp(key, "height") &&
+                                    strcmp(key, "s") && strcmp(key, "size")))
+                continue;
+            if (foar) {
+                if (strncmp(v, "disable", 7) && *v != '0')
+                    ret = FFMAX(ret, 1);
+                continue;
+            }
+            sized = 1;
+            if (*v == '-' && n > 1 && strspn(v + 1, "0123456789") >= n - 1)
+                ret = FFMAX(ret, 1);
+            else if (*v == '0' || !av_isdigit(*v) || strspn(v, "0123456789x") < n)
+                ret = 2;
+        }
+        while (*p == '[')
+            p += strcspn(p, "]") + (strchr(p, ']') != NULL);
+    }
+    return sized ? ret : 2;
 }
 
 /* T-506: the video a standby start waits for: the one its -map names (as a live start picks it), else the best one */
@@ -6189,12 +6247,15 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         if (no)
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 %s not used (%s): the outputs start when the source is there\n",
                    g_plan_fmt ? "the saved source layout" : "-standby", no);
+        if (no)
+            ptv_layout_unused(0);
         if (g_plan_fmt && !no && inputs[0].vspec[0])
             lbest = plan_video(g_plan_fmt, inputs[0].vspec);
         if (g_plan_fmt && !no && (lbest < 0 || !plan_video_ok(g_plan_fmt->streams[lbest]))) {
             av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in0 the saved source layout is not used (no usable video %s)\n", inputs[0].vspec);
             avformat_free_context(g_plan_fmt);
             g_plan_fmt = NULL;
+            ptv_layout_unused(0);
             inputs[0].vspec[0] = 0;
             no = g_sb_w ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on(), 0, inputs[0].vspec,
                                           sizeof inputs[0].vspec) : NULL;
@@ -6255,6 +6316,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (inputs[k].plan && !plan_video_ok(inputs[k].plan->streams[inputs[k].plan_v])) {
                 avformat_free_context(inputs[k].plan);
                 inputs[k].plan = NULL;
+                ptv_layout_unused(k);
             }
             if (inputs[k].plan && first < 0)
                 first = k;
@@ -6300,7 +6362,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d WAITING (slot %d): placeholder %dx%d cell, silent audio "
                        "track until its source arrives%s\n", k, k, cp->width, cp->height,
                        inputs[k].plan ? " (its saved layout)" : "");
-                if (cc_want[k])          /* 2.2 T-072 (D37): its CC track is declared now, empty until the slot joins */
+                if (cc_want[k] && !inputs[k].plan && !og_get(&outs->groups[0], "cc_auto"))   /* 2.2 T-072 (D37): its CC track is declared now, empty until the slot joins */
                     av_log(NULL, AV_LOG_INFO, "[PTV-CC] slot %d not live at the start: its CC track is declared, "
                            "empty until the slot joins\n", k);
             }
@@ -6353,6 +6415,28 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
      * Every rung resolves the same input streams, so only the first one narrates. */
     for (r = 0; r < n_rung; r++)
         if ((ret = resolve_plan(inputs, n_input, &outs->groups[r], &sel[r], r == 0)) < 0) goto end;
+    if (cc_on) {                             /* 2.4.1 T-554: the inputs whose captions become a track, now that they are known */
+        const char *ca = og_get(&outs->groups[0], "cc_auto");
+        n_cc = 0;
+        for (k = 0; k < n_input; k++) {
+            int sub = sel[0].sub_rule >> k & 1, i;
+            if (!cc_want[k])
+                continue;
+            if (ca && atoi(ca)) {            /* where they were seen before, and no subtitle is there */
+                const AVFormatContext *f = plan_fmt(&inputs[k]);
+                for (i = 0; f && i < (int)f->nb_streams; i++)
+                    sub |= f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+                sub |= !ptv_layout_captions(k);
+                av_log(NULL, AV_LOG_INFO, "[PTV-CC] in%d -cc_auto: %s\n", k, !sub ? "captions seen before: a teletext track" :
+                       ptv_layout_captions(k) ? "it has subtitles: none made from captions" : "no captions seen so far: no track");
+            }
+            cc_want[k] = !sub;
+            if (cc_want[k])
+                cc_sidx[k] = n_cc++;
+        }
+        n_cc_req = n_cc;
+        cc_on = n_cc > 0;
+    }
     if (g_standby_start && !fcomplex && n_rung == 1 && !sel[0].vf)
         sel[0].vf = "null";      /* T-506: the graph input is where a source of another size is fitted (T-406) */
 
@@ -6869,7 +6953,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
              * ~1/day for a SCTE-35 PID a moment late) — no per-channel setting, and no PID for a source that never had one */
             pass[n_pass].declared = sel[0].copy_decl[si] || pass[n_pass].is_scte;
             pass[n_pass].cname    = avcodec_get_name(ipar->codec_id);
-            if (sidx < 0 && ist) {                   /* 2.4.1 T-554: the stream it waits for */
+            if (ist && (sidx < 0 || (multiview && ipar->codec_type == AVMEDIA_TYPE_SUBTITLE))) {   /* 2.4.1 T-554: the stream it
+                                                      * waits for (a cell's subtitle: after an outage too) */
                 pass[n_pass].want_type = ipar->codec_type;
                 pass[n_pass].want_id   = ipar->codec_id;
                 pass[n_pass].want_pid  = ist->id;
@@ -6954,7 +7039,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (!cc_want[kk]) continue;
             cc_slot[ci] = kk;
             ret = cc_setup(&cc[ci], &inputs[kk].dc.cc, &cc_q[ci], cc_dec_codec, cc_enc_codec,
-                           plan_fmt(&inputs[kk]), rung, n_rung, outs, kk, cc_sidx[kk], !ci, multiview);
+                           plan_fmt(&inputs[kk]), rung, n_rung, outs, kk, cc_sidx[kk], !ci, multiview, sel[0].cc_olang[kk]);
             if (ret < 0) goto end;
             ccl = og_get(&outs->groups[0], "cc_lang");
             if (inputs[kk].deferred && (!ccl || !ccl[0])) {
@@ -7105,10 +7190,10 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         }
         av_bprint_init(&b, 0, AV_BPRINT_SIZE_UNLIMITED);
         av_bprintf(&b, "rate %d/%d\ngraph %s\n", out_fps.num, out_fps.den, graph ? graph : "-");
-        if (!multiview && (!graph || !strstr(graph, "scale")))      /* nothing fits the picture: its size is the output's */
+        k = multiview ? 0 : graph_size_follows(graph);
+        if (k == 2)                      /* the size of the picture is the output's */
             av_bprintf(&b, "size %dx%d %d:%d\n", vdec->width, vdec->height, vdec->sample_aspect_ratio.num, vdec->sample_aspect_ratio.den);
-        else if (!multiview && (strstr(graph, "=-") || strstr(graph, ":-") || strstr(graph, "iw") || strstr(graph, "ih") ||
-                                strstr(graph, "aspect_ratio"))) {   /* an output size that follows the picture's shape */
+        else if (k) {                    /* its shape is */
             const AVRational sar = vdec->sample_aspect_ratio.num > 0 ? vdec->sample_aspect_ratio : (AVRational){ 1, 1 };
             AVRational q;
             av_reduce(&q.num, &q.den, vdec->width, vdec->height, 1 << 20);
@@ -7117,9 +7202,12 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         for (k = 0; k < plan_n; k++) {
             const AVStream *os = ent[k].ost[0];
             const AVDictionaryEntry *wl = av_dict_get(os->metadata, "language", NULL, 0);
+            int nth = 0, i;
             if (!ent[k].cls)
                 continue;
-            av_bprintf(&b, "in%d %s=%d %s %s %s disp=%x", ent[k].in_idx, pidp.on ? "pid" : "stream", pidp.on ? os->id : os->index, pid_cls_name[ent[k].cls < PTV_PID_CLASSES ? ent[k].cls : 3],
+            for (i = 0; i < k; i++)      /* (PIDs given in one row over all inputs: another input's say nothing here) */
+                nth += ent[i].cls == ent[k].cls && ent[i].in_idx == ent[k].in_idx;
+            av_bprintf(&b, "in%d %s=%d %s %s %s disp=%x", ent[k].in_idx, pidp.ver == 2 ? "pid" : "nth", pidp.ver == 2 ? os->id : nth, pid_cls_name[ent[k].cls < PTV_PID_CLASSES ? ent[k].cls : 3],
                        avcodec_get_name(os->codecpar->codec_id), wl && wl->value[0] && strcmp(wl->value, "und") ? wl->value : "-", (unsigned)os->disposition);
             if (ent[k].cls == 1)
                 av_bprintf(&b, " %dch", os->codecpar->ch_layout.nb_channels);
@@ -7806,6 +7894,7 @@ static const OptionDef ptv_options[] = {
     { "t",                OPT_TYPE_STRING, OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "duration", "sec" },
     { "an",               OPT_TYPE_BOOL,   OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "no audio" },
     { "cc_extract",       OPT_TYPE_BOOL,   OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "extract EIA-608 closed captions to a DVB-teletext subtitle stream" },
+    { "cc_auto",          OPT_TYPE_BOOL,   OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "with -cc_extract: only for an input without subtitles whose captions were seen in an earlier run (-layout_dir)" },
     { "cc_slots",         OPT_TYPE_STRING, OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "multiview: which inputs to extract CC from (default: all)", "list" },
     { "cc_lang",          OPT_TYPE_STRING, OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "language of the extracted CC stream (default: from audio)", "iso639-2" },
     { "cc_page",          OPT_TYPE_STRING, OPT_PERFILE | OPT_OUTPUT, { .off = 0 }, "teletext page for the extracted CC (default 0x88)", "page" },
@@ -8289,7 +8378,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
     }
 
     for (o = 0; o < outg->nb_opts; o++) {              /* explicit -map plan */
-        char buf[128]; int optional, fidx, targeted, isrule, lay; const char *spec, *mv = outg->opts[o].val;
+        char buf[128]; int optional, fidx, targeted, isrule, lay; const char *spec, *rest, *mv = outg->opts[o].val;
         AVFormatContext *kfmt;
         if (strcmp(outg->opts[o].key, "map")) continue;
         if (mv[0] == '[') {                            /* filter-output label = this rung's video */
@@ -8439,6 +8528,45 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                 av_strlcpy(a->olang, pk[j].lang, sizeof a->olang);
                 av_strlcpy(a->klang, pk[j].key_lang, sizeof a->klang);
             }
+            continue;
+        }
+        /* 2.4.1 T-554: -map K:s:main[,label=mva][,lang=hrv] — the input's one subtitle track: the first in that language, else
+         * the first (what the launcher's probe picked for a mosaic cell). None = nothing, or its captions (-cc_extract) */
+        if (av_strstart(spec, "s:main", &rest) && (!*rest || *rest == ',')) {
+            char rb[128], *sp = NULL, *tok;
+            const char *label = NULL, *want = NULL;
+            int first = -1, pref = -1;
+            av_strlcpy(rb, rest, sizeof rb);
+            for (tok = av_strtok(rb, ",", &sp); tok; tok = av_strtok(NULL, ",", &sp))
+                if (av_strstart(tok, "label=", &label) || av_strstart(tok, "lang=", &want))
+                    continue;
+                else {
+                    av_log(NULL, AV_LOG_ERROR, "-map %s: malformed subtitle rule (s:main, then ,label= ,lang= )\n", mv);
+                    return AVERROR(EINVAL);
+                }
+            for (si = 0; kfmt && si < (int)kfmt->nb_streams; si++) {
+                const AVDictionaryEntry *l = av_dict_get(kfmt->streams[si]->metadata, "language", NULL, 0);
+                const enum AVCodecID id = kfmt->streams[si]->codecpar->codec_id;
+                if (id != AV_CODEC_ID_DVB_SUBTITLE && id != AV_CODEC_ID_DVB_TELETEXT && id != AV_CODEC_ID_ARIB_CAPTION &&
+                    id != AV_CODEC_ID_HDMV_PGS_SUBTITLE)
+                    continue;
+                if (first < 0)
+                    first = si;
+                if (pref < 0 && want && l && !strcmp(l->value, want))
+                    pref = si;
+            }
+            si = pref >= 0 ? pref : first;
+            if (si >= 0 && s->n_copy < PTV_MAX_PASS) {
+                if (label)
+                    av_strlcpy(s->copy_olang[s->n_copy], label, sizeof s->copy_olang[0]);
+                s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si;
+                s->sub_rule |= 1U << fidx;
+            }
+            if (label)
+                av_strlcpy(s->cc_olang[fidx], label, sizeof s->cc_olang[0]);
+            if (verbose)
+                av_log(NULL, AV_LOG_INFO, "[PTV-BIND] %d:s:main → in%d %s%s\n", fidx, fidx, si >= 0 ? avcodec_get_name(kfmt->streams[si]->codecpar->codec_id) :
+                       "no subtitle", si >= 0 ? pref >= 0 ? " (its language)" : " (the first)" : "");
             continue;
         }
         /* 2.2 (spec §8.2 / D37, fixed track set): -map K:d:scte35 — the SCTE-35 PID is declared at the start; the source's
@@ -8655,8 +8783,9 @@ int main(int argc, char **argv)
     g_plan_only = !!getenv("PTV_PLAN_ONLY");   /* 2.4.1 T-554: asked by a running channel (plan_ask) */
     if (g_plan_only) {                       /* nothing of the channel's: not its sockets, not its files */
         const char *p = getenv("PTV_PLAN_LIVE");
+        const long top = sysconf(_SC_OPEN_MAX);
         int fd, k, n, d, fo;
-        for (fd = 3; fd < 4096; fd++)
+        for (fd = 3; fd < (top > 0 ? FFMIN(top, 65536) : 65536); fd++)
             close(fd);
         for (; p && sscanf(p, "%d:%d/%d:%d", &k, &n, &d, &fo) == 4; p = (p = strchr(p, ',')) ? p + 1 : NULL)
             if (k >= 0 && k < PTV_MAX_INPUT) {

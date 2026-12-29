@@ -1148,6 +1148,11 @@ static int ptv_audio_role(const AVStream *st)
 
 #define PTV_REOPEN_RESHAPED AVERROR(EPROTO)   /* single input: the source came back different */
 
+static const char *no_und(const char *l)             /* no language and "und" are the same thing */
+{
+    return l && strcmp(l, "und") ? l : "";
+}
+
 static void reopen_shape_fill(ReopenShape *sh, const AVStream *st)
 {
     const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
@@ -1156,7 +1161,7 @@ static void reopen_shape_fill(ReopenShape *sh, const AVStream *st)
     sh->codec_id = st->codecpar->codec_id;
     sh->w        = st->codecpar->width;
     sh->h        = st->codecpar->height;
-    snprintf(sh->lang, sizeof sh->lang, "%s", lg ? lg->value : "");
+    snprintf(sh->lang, sizeof sh->lang, "%s", no_und(lg ? lg->value : NULL));
     sh->tb       = st->time_base;
     sh->alias    = -1;
     sh->alias_lang[0] = 0;
@@ -1555,7 +1560,7 @@ static void reopen_alias_pick(const DemuxArgs *d, const AVFormatContext *nf, uns
             for (n = 0; n < nb; n++)
                 if (nf->streams[n]->id == d->amove_pid[k].id) {      /* a clip's: the same sound, else no evidence */
                     const AVDictionaryEntry *l = av_dict_get(nf->streams[n]->metadata, "language", NULL, 0);
-                    here |= !clip || (!strcmp(l ? l->value : "", d->amove_pid[k].lang) &&
+                    here |= !clip || (!strcmp(no_und(l ? l->value : NULL), d->amove_pid[k].lang) &&
                                       !PTV_ROLE_GAINS(ptv_audio_role(nf->streams[n]), old[i].role));
                 }
             q = here ? ((int)k == cur ? 4 : clip ? 2 : 3) : !clip;
@@ -1718,6 +1723,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
             goto bad;
         if (d->single && now.id != old[i].id)
             renum++;
+        if (!d->single && (extra || nb < old_nb) && now.id != old[i].id && now.id != old[i].alias && reopen_consumed(d, i))
+            goto bad;                        /* T-554: a slot back with more or fewer streams: by type alone only when what
+                                              * it uses is on its own PIDs (else a missing sound lets the next one in) */
         if (d->single && reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) {   /* Codex fix re-check L1 */
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 copied pid 0x%x came back as pid 0x%x %s (was %s)\n", old[i].id,
                    now.id, avcodec_get_name(now.codec_id), avcodec_get_name(old[i].codec_id));
@@ -1749,10 +1757,12 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                 decl = d->pass[pi].declared && d->pass[pi].in_index == (int)m;
             if (!d->single) {                  /* T-554: a slot's planned subtitle waits for its stream (want_scan), one nobody
                                                 * uses is not missed; anything else = retried, as before */
+                if (old[m].type == AVMEDIA_TYPE_AUDIO || old[m].type == AVMEDIA_TYPE_VIDEO) {
+                    decl = 0;
+                    continue;
+                }
                 for (pi = 0, decl = !reopen_consumed(d, (int)m); pi < d->n_pass && !decl; pi++)
                     decl = d->pass[pi].want_type && d->pass[pi].in_index == (int)m;
-                for (pi = 0; pi < d->n_audio && decl; pi++)
-                    decl = d->astream[pi] != (int)m;
                 continue;
             }
             if (!decl && dcl)                  /* 2.3 T-543: missing audio of a declared channel — re-assigned below */
@@ -2002,11 +2012,6 @@ static int video_decoder_opens(const AVStream *st)
     }
     avcodec_free_context(&x);
     return ret;
-}
-
-static const char *no_und(const char *l)             /* no language and "und" are the same thing */
-{
-    return l && strcmp(l, "und") ? l : "";
 }
 
 /* 2.4.1 T-554: does stream st suit a copy that was planned from the saved layout and waits? 0 = no: another codec, language or
@@ -2796,7 +2801,7 @@ static int standby_adopt(DemuxArgs *d, int si)
     uint64_t memb = 0, any = 0;
     int64_t now = av_gettime_relative();
     int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
-    if (!g_standby_start || !d->single)
+    if (!g_standby_start && d->single)   /* (a mosaic slot that joined late too: only its unbound tracks are looked at) */
         return 0;
     for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !(d->aplan_fb >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
@@ -2826,7 +2831,7 @@ static int standby_adopt(DemuxArgs *d, int si)
             if (pp != si)
                 continue;
         } else if (ptv_bind_parse(d->abind[j], &r) > 0 ? (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX) ||
-                                                  ptv_bind_audio_in(f, slot, &r, 0, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
+                                                  ptv_bind_audio_in(f, slot, &r, !d->single, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
                                                 : !in_a_pmt(f, si) || avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
             continue;
         ptv_tl_grow(d->tl, si + 1);
@@ -3334,7 +3339,7 @@ void *demux_thread(void *arg)
                                                                 * late-born; T-691: matched per attempt (reopen_alias_pick) */
                     const AVDictionaryEntry *pl = av_dict_get(d->ifmt->streams[oi]->metadata, "language", NULL, 0);
                     d->amove_pid[oi].id = d->ifmt->streams[oi]->id;   /* Fable L-c; candidate review H1: its own language, the */
-                    snprintf(d->amove_pid[oi].lang, sizeof d->amove_pid[oi].lang, "%s", pl ? pl->value : "");   /* original's kept */
+                    snprintf(d->amove_pid[oi].lang, sizeof d->amove_pid[oi].lang, "%s", no_und(pl ? pl->value : NULL));   /* original's kept */
                     if (d->amove_alt[oi] && !(d->amove_clip >> oi & 1) &&      /* T-691: the programme's PID behind a clip's: a */
                         (d->amove_clip >> (d->amove_from[d->amove_alt[oi] - 1] - 1) & 1))     /* T-484 candidate after it */
                         d->reopen_new |= 1ULL << oi;
