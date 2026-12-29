@@ -1606,6 +1606,18 @@ static void pass_release(PassStream *ps)
     ps->npark = ps->nvwait = 0;
 }
 
+/* is the picture in a programme just now? Not in a PMT that is not complete, nor between a PAT and its new PMT: then a cell's
+ * subtitle stays as it is */
+static int picture_listed(const AVFormatContext *f, int vstream)
+{
+    unsigned i, k;
+    for (i = 0; i < f->nb_programs; i++)
+        for (k = 0; k < f->programs[i]->nb_stream_indexes; k++)
+            if ((int)f->programs[i]->stream_index[k] == vstream)
+                return 1;
+    return !f->nb_programs;
+}
+
 /* a mosaic cell was opened again as nf: is the stream at the place of copy ps still the one it carries (was = what stood there)?
  * no = the copy waits, want_scan finds its stream, wherever it is now */
 static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassStream *ps, const ReopenShape *was)
@@ -1622,6 +1634,8 @@ static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassS
             return 0;
     if (ps->want_sub) {                          /* its rule; the same one stands in for the language asked for until that comes,
                                                   * a new one only after want_scan's 3 s */
+        if (!picture_listed(nf, d->vstream))
+            return same;
         j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang);
         return ptv_prog_member(nf, d->vstream, si) &&
                (lang >= 0 ? j == si : same || (j == si && !strcmp(no_und(now.lang), no_und(ps->want_lang))));
@@ -2107,19 +2121,6 @@ static int want_score(const PassStream *ps, const AVStream *st)
            4 * (st->id == ps->want_pid);
 }
 
-/* is the picture in a programme just now? Not in a PMT that is not complete, nor between a PAT and its new PMT: then a cell's
- * subtitle stays as it is */
-static int picture_listed(const DemuxArgs *d)
-{
-    const AVFormatContext *f = d->ifmt;
-    unsigned i, k;
-    for (i = 0; i < f->nb_programs; i++)
-        for (k = 0; k < f->programs[i]->nb_stream_indexes; k++)
-            if ((int)f->programs[i]->stream_index[k] == d->vstream)
-                return 1;
-    return !f->nb_programs;
-}
-
 /* what -map K:s:main picks for copy ps in the source as it is now, of the codec the output has; *sure = in the language asked for,
  * or the planned one. -1 = nothing (or another copy has it; or this one carries a stream, and the
  * language asked for is not there) */
@@ -2127,7 +2128,7 @@ static int want_sub_pick(const DemuxArgs *d, const PassStream *ps, int *sure)
 {
     const AVDictionaryEntry *lg;
     int lang, j, si;
-    if (!ps->want_sub || !picture_listed(d) ||
+    if (!ps->want_sub || !picture_listed(d->ifmt, d->vstream) ||
         (si = ptv_sub_main(d->ifmt, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) < 0 || si >= d->nb_streams_cap ||
         (ps->in_index >= 0 && lang < 0))
         return -1;
@@ -2213,7 +2214,7 @@ static void want_scan(DemuxArgs *d)
     int nb = FFMIN((int)f->nb_streams, d->nb_streams_cap), pi, si, j, top = -1;
     for (pi = 0; pi < d->n_pass; pi++) {           /* the PMT took it from the picture's programme: another one may still send it */
         PassStream *ps = &d->pass[pi];
-        if (!ps->want_sub || ps->in_index < 0 || !picture_listed(d) || ptv_prog_member(f, d->vstream, ps->in_index))
+        if (!ps->want_sub || ps->in_index < 0 || !picture_listed(f, d->vstream) || ptv_prog_member(f, d->vstream, ps->in_index))
             continue;
         av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d pid 0x%x is no longer in the programme — its copy #%d waits for "
                "another subtitle\n", FFMAX(d->rsync_slot, 0), f->streams[ps->in_index]->id, pi);
