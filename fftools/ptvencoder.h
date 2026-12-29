@@ -277,7 +277,7 @@ typedef struct DlvGate {
 #define PTV_ASK(id, us) ((void *)(intptr_t)((id) << 24 | (us)))     /* us < 16 s */
 #define PTV_CC_PEND       8               /* T-326: such captions waiting for their place in display order */
 #define PTV_CC_PEND_BYTES 96              /* ... cc_data of one picture: up to 31 triplets */
-typedef struct PtvSlotBind { AVCodecParameters *par; AVRational tb, avg; } PtvSlotBind;
+typedef struct PtvSlotBind { AVCodecParameters *par; AVRational tb, avg; int layout_n; } PtvSlotBind;   /* layout_n: ptv_layout_bind */
 
 /* A/V PLL redesign Phase A probe (always built; feeds the [PTV-AVSYNC] offset=): per-input ring recording, for each DISTINCT
  * video content the cell displayed, the output time it went out at — (abs source pts → out_v, both
@@ -1537,6 +1537,8 @@ typedef struct PassStream {
     int        in_index;              /* input stream index being copied 1:1 (within that input) */
     int        is_scte;               /* 2.0.0-pre20: SCTE-35, set at bind — the master thread's vwait_drain must not read
                                        * d->ifmt (NULL while a LOST reopen closes the input: SIGSEGV, fixture 2026-10-14) */
+    int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
+    char       want_lang[8];          /* ... stream: type (0 = none planned), codec, language; then role and PID decide */
     const char *cname;                /* 2.0.0-pre20: codec name for the master thread's fill logs (same reason) */
     int        declared;              /* 2.2 D37: a declared track (-map d:scte35): in_index -1 = waiting for its source */
     AVStream  *ost[PTV_MAX_RUNG];     /* output stream in each muxer (fan-out) */
@@ -1853,6 +1855,9 @@ typedef struct DemuxArgs {
     VOutRing             *mv_vring;         /* 2.0.0 T-342: multiview — this slot's displayed content ring (sparse copies) */
     struct Input    *in;                      /* 2.0.2 T-386: its input (a deferred slot acquires + binds here) */
     char             abind[PTV_MAX_AUDIO][128];  /* ... each track's -map specifier, resolved at the bind */
+    char             aplan_lang[PTV_MAX_AUDIO][8];   /* 2.4.1 T-554: planned from the saved layout: the language and role ... */
+    int              aplan_role[PTV_MAX_AUDIO];      /* ... the rule picked there (aplan bit j) — it waits for these */
+    unsigned         aplan;
     char             aid_lang[PTV_MAX_AUDIO][8];  /* 2.2 T-427: a rule track's identity (relabelled language + role), from */
     int              aid_role[PTV_MAX_AUDIO];     /* ... its first bind: a re-bind stays inside it (spec D36) */
     unsigned         aid_set, a_orphan;           /* ... identity taken (bit j); nothing in its group logged (bit j) */
@@ -2170,7 +2175,7 @@ void ptv_graph_push(DecodeCtx *d, int i, AVFrame *out);
  * (hstack) drops the tag, a temporal one (bwdif) gives them out behind the first source picture — the label tells */
 #define PTV_SB_BAR_S (-100000000LL)
 int  ptv_hold_is_bar(const AVFrame *f, AVRational tb);
-int  ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us);   /* 2.4.1 T-506: the shape of the bars before any source picture */
+int  ptv_hold_standby(DecodeCtx *d, int w, int h, AVRational sar, int fmt, int64_t tick_us);   /* 2.4.1 T-506: the shape of the bars before any source picture */
 extern int64_t         g_freeze_max_us;  /* 2.0.0-pre6: -freeze_max, 0 = inf */
 extern int64_t         g_fallback_rebind_us;   /* 2.0.0-pre7: -fallback_rebind, 0 = off */
 extern int64_t         g_lost_after_us;  /* -lost_after (default 30 s); pre3: observe only */
@@ -2224,8 +2229,11 @@ char *ptv_regulate_start(const char *url, int64_t delay_us, int k);
 void  ptv_regulate_stop(void);
 /* 2.4.1 T-554: the saved source layout (ptvencoder_layout.c) */
 extern const char *g_layout_dir;          /* -layout_dir (NULL = off) */
+AVFormatContext *ptv_layout_load(int k, int *best);   /* the saved layout as a context never opened; NULL = none */
 void  ptv_layout_input(int k, const char *url);   /* input k's address as given, before the regulator */
 void  ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, int64_t now);   /* its demux thread, 1/s */
+int   ptv_layout_bind(int k);             /* its video moves to another stream: the number of the decoder for it ... */
+void  ptv_layout_decoder(int k, int n);   /* ... and that one is open */
 void  ptv_layout_frame(int k, const AVFrame *f, int cc);   /* a decoded picture; cc = with real EIA-608 data */
 int   ptv_regulate_on(int k);           /* 2.3 T-552: input k is read through a regulator */
 int   ptv_regulate_unregulated(void);   /* 2.2 T-444: inputs passing unregulated now (no clock), for the status line */

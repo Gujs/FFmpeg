@@ -3516,6 +3516,7 @@ static void slot_bind_video(DecodeCtx *d, AVPacket *pkt)
     }
     d->vdec   = nc;
     d->ist_tb = b->tb;
+    ptv_layout_decoder(d->hb_slot, b->layout_n);
     if (b->avg.num > 0 && b->avg.den > 0)
         d->in_pps_decl = (int)(av_q2d(b->avg) + 0.5);
     av_log(NULL, AV_LOG_INFO, "[PTV-BIND] in%d video %s %dx%d decoder open (slot %d)\n", d->hb_slot, vd->name,
@@ -4425,6 +4426,7 @@ typedef struct AOutSpec {
     const char    *filter;                /* -filter:a:N (NULL = global -af) */
     int            ac;                    /* -ac:a:N output channels (0 = default stereo) */
     const char    *lang;                  /* source language (override -metadata later) */
+    int            plan;                  /* 2.4.1 T-554: its stream in the saved layout (plan_fmt), when deferred and planned from it; else -1 */
     int            deferred;              /* 2.0.2 T-386: the slot was not live at the start (stream = -1) */
     char           bind_spec[128];        /* ... the -map stream specifier, resolved when the slot binds */
     int            rule;                  /* 2.2: produced by an audio rule (spec §7); its tags below, not -metadata:s:a:N */
@@ -4444,6 +4446,7 @@ typedef struct Sel {
     AOutSpec       aout[PTV_MAX_AUDIO];   /* transcoded audio output tracks */
     int            n_aout;
     int            copy[PTV_MAX_PASS];    /* ALL copy: audio (5.1/2ch) + sub + data + scte */
+    int            copy_plan[PTV_MAX_PASS];  /* 2.4.1 T-554: its stream in the saved layout (copy[] is -1 then); -1 = none */
     int            copy_input[PTV_MAX_PASS]; /* source input index per copy stream (multiview) */
     char           copy_olang[PTV_MAX_PASS][8];  /* 2.2: a rule's copy — output language ("" = the source's) */
     char           copy_klang[PTV_MAX_PASS][8];  /* ... and the language that places its PID */
@@ -4453,7 +4456,7 @@ typedef struct Sel {
     int            n_rules;
 } Sel;
 static const char *og_get(OptionGroup *g, const char *key);
-static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, char *vspec, int vspec_size);
+static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, int lay, char *vspec, int vspec_size);
 static void apply_stream_meta(OptionGroup *g, char t, int idx, AVStream *ost);
 struct Input;
 static int resolve_plan(struct Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose);
@@ -4875,7 +4878,16 @@ static int slot_interrupt(void *opaque)
 
 /* 2.4.1 T-506 (-standby): the format assumed while a single input has no source yet */
 static int         g_sb_w, g_sb_h;               /* 0 = -standby not given */
-static AVRational  g_sb_fps;
+static AVRational  g_sb_fps, g_sb_sar = { 1, 1 };
+/* 2.4.1 T-554: the single input's saved layout while its source is absent at the start. Only the planning reads it (rungs,
+ * tracks, rate, PIDs), through plan_fmt(): the outputs come from the same code as with the live source. Never opened,
+ * never an input's own context */
+static AVFormatContext *g_plan_fmt;
+static AVStream        *g_plan_vst;              /* its picture */
+static AVFormatContext *plan_fmt(const Input *in)
+{
+    return in->ifmt ? in->ifmt : g_plan_fmt;
+}
 #define PTV_ACQ_SLOT    1                        /* a mosaic slot (2.0.2 T-386) */
 #define PTV_ACQ_FIRST   2                        /* -standby: the bounded look before the outputs are built */
 #define PTV_ACQ_STANDBY 3                        /* -standby: behind the running bars, until the source is live */
@@ -4905,15 +4917,20 @@ static int standby_interrupt(void *opaque)
 }
 
 /* T-506: the video a standby start waits for: the one its -map names (as a live start picks it), else the best one */
+static int plan_video(AVFormatContext *f, const char *vspec);
 int standby_video(const Input *in)
 {
-    AVFormatContext *f = in->ifmt;
+    return plan_video(in->ifmt, in->vspec);
+}
+
+static int plan_video(AVFormatContext *f, const char *vspec)
+{
     int vs;
-    if (!in->vspec[0])
+    if (!vspec[0])
         return av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     for (vs = 0; vs < (int)f->nb_streams; vs++)
         if (f->streams[vs]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-            avformat_match_stream_specifier(f, f->streams[vs], in->vspec) > 0)
+            avformat_match_stream_specifier(f, f->streams[vs], vspec) > 0)
             return vs;
     return AVERROR_STREAM_NOT_FOUND;
 }
@@ -5896,6 +5913,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     AVBufferRef     *hw_device = NULL;
     AudioState       as[PTV_MAX_AUDIO];        /* one per transcoded audio track */
     int              asrc[PTV_MAX_AUDIO];      /* input-local stream feeding each as[] */
+    int              aplan[PTV_MAX_AUDIO], pass_plan[PTV_MAX_PASS];   /* 2.4.1 T-554: ... in the saved layout (-1 = none) */
     int              asrc_in[PTV_MAX_AUDIO];   /* source input index feeding each as[] */
     const char      *alang[PTV_MAX_AUDIO];     /* 2.2: a rule's relabelled language (PID placement); NULL = the source's */
     char             pass_olang[PTV_MAX_PASS][8], pass_klang[PTV_MAX_PASS][8];   /* 2.2: the same for a rule's copy */
@@ -6114,11 +6132,23 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     }
     if (n_input == 1 && !multiview && is_net_url(inputs[0].url) && !getenv("PTV_NO_WAIT_START")) {
         av_dict_copy(&inputs[0].da.reopen_opts, ins->groups[0].format_opts, 0);
-        const char *no = g_sb_w ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on(), inputs[0].vspec,
-                                                      sizeof inputs[0].vspec) : NULL;   /* 2.4.1 T-506 */
+        int lbest = -1;
+        const char *no;
+        g_plan_fmt = ptv_layout_load(0, &lbest);         /* 2.4.1 T-554: over the -standby format, where there is one */
+        no = g_sb_w || g_plan_fmt ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on(), !!g_plan_fmt, inputs[0].vspec,
+                                                    sizeof inputs[0].vspec) : NULL;   /* 2.4.1 T-506 */
         if (no)
-            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 -standby not used (%s): the outputs start when the source is there\n", no);
-        if (g_sb_w && !no) {
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 %s not used (%s): the outputs start when the source is there\n",
+                   g_plan_fmt ? "the saved source layout" : "-standby", no);
+        if (g_plan_fmt && !no && inputs[0].vspec[0] && (lbest = plan_video(g_plan_fmt, inputs[0].vspec)) < 0) {
+            av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in0 the saved source layout has no video %s — not used\n", inputs[0].vspec);
+            avformat_free_context(g_plan_fmt);
+            g_plan_fmt = NULL;
+            inputs[0].vspec[0] = 0;
+            no = g_sb_w ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on(), 0, inputs[0].vspec,
+                                          sizeof inputs[0].vspec) : NULL;
+        }
+        if ((g_sb_w || g_plan_fmt) && !no) {
             inputs[0].idx      = 0;
             inputs[0].acq_mode = PTV_ACQ_FIRST;
             inputs[0].acq_t0   = av_gettime_relative();
@@ -6126,15 +6156,28 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (ret == AVERROR(EAGAIN)) {
                 g_standby_start     = 1;
                 inputs[0].deferred  = 1;
+                if (g_plan_fmt) {
+                    const AVRational a = (g_plan_vst = g_plan_fmt->streams[lbest])->avg_frame_rate, b = g_plan_vst->r_frame_rate;
+                    g_sb_w   = g_plan_vst->codecpar->width;
+                    g_sb_h   = g_plan_vst->codecpar->height;
+                    g_sb_fps = a.num ? a : b.num ? b : g_sb_fps.num ? g_sb_fps : (AVRational){ 25, 1 };
+                    if (g_plan_vst->sample_aspect_ratio.num > 0)
+                        g_sb_sar = g_plan_vst->sample_aspect_ratio;
+                }
                 inputs[0].geom_w    = g_sb_w; inputs[0].geom_h = g_sb_h;
                 inputs[0].geom_fmt  = AV_PIX_FMT_YUV420P;
-                inputs[0].geom_sar  = (AVRational){ 1, 1 };
+                inputs[0].geom_sar  = g_sb_sar;
                 inputs[0].vstream   = -1;
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 STANDBY: the outputs start now with bars and silence at "
-                       "%dx%d %.3f fps (-standby); the source joins when it arrives\n", g_sb_w, g_sb_h, av_q2d(g_sb_fps));
+                       "%dx%d %.3f fps (%s); the source joins when it arrives\n", g_sb_w, g_sb_h, av_q2d(g_sb_fps),
+                       g_plan_fmt ? "its saved layout" : "-standby");
             } else if (ret < 0)
                 goto end;
         } else if ((ret = input_acquire(&inputs[0], 0, ins->groups[0].format_opts)) < 0) goto end;
+        if (inputs[0].ifmt && g_plan_fmt) {              /* the source is there: it says what it carries */
+            avformat_free_context(g_plan_fmt);
+            g_plan_fmt = NULL;
+        }
         if (inputs[0].ifmt)
             av_dump_format(inputs[0].ifmt, 0, inputs[0].url, 0);
     } else if (multiview && !getenv("PTV_NO_SLOT_WAIT")) {
@@ -6215,7 +6258,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         const AVStream *vst = vs >= 0 ? inputs[0].ifmt->streams[vs] : NULL;
         if ((ret = ptv_ladder_finish(outs, multiview ? n_input : 1, sbs ? g_sb_w : vst ? vst->codecpar->width : 0,
                                      sbs ? g_sb_h : vst ? vst->codecpar->height : 0,
-                                     sbs ? (AVRational){ 1, 1 } : vst ? av_guess_sample_aspect_ratio(inputs[0].ifmt, (AVStream *)vst, NULL)
+                                     sbs ? g_sb_sar : vst ? av_guess_sample_aspect_ratio(inputs[0].ifmt, (AVStream *)vst, NULL)
                                          : (AVRational){ 0, 1 },
                                      hwdev && strstr(hwdev, "cuda") != NULL, &fcomplex)) < 0)
             goto end;
@@ -6311,7 +6354,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         const char *rate_str = og_get(&outs->groups[0], "r");
         AVRational src_fps = !vist ? g_sb_fps : vist->avg_frame_rate.num ? vist->avg_frame_rate
                            : vist->r_frame_rate.num ? vist->r_frame_rate : (AVRational){25, 1};
-        enum AVFieldOrder fo = vist ? vist->codecpar->field_order : AV_FIELD_PROGRESSIVE;
+        enum AVFieldOrder fo = vist ? vist->codecpar->field_order : g_plan_vst ? g_plan_vst->codecpar->field_order : AV_FIELD_PROGRESSIVE;
         const char *vchain = fcomplex ? fcomplex : sel[0].vf;
         int fdeint = vchain && (strstr(vchain, "send_field") ||   /* bwdif / yadif (+ _cuda) in field mode */
                                 (strstr(vchain, "dif") && strstr(vchain, "mode=1")));
@@ -6505,6 +6548,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         /* 2.0.2 T-386: a deferred slot's track has no source stream yet — an AAC decoder with default parameters
          * (48 kHz stereo, mpegts time base) stands in until the slot binds; the track is silent until then */
         AVStream      *kist = spec->deferred ? NULL : inputs[spec->input].ifmt->streams[spec->stream];
+        AVStream      *kplan = spec->plan >= 0 ? plan_fmt(&inputs[spec->input])->streams[spec->plan] : kist;   /* what it will be */
         AVRational     ktb  = kist ? kist->time_base : (AVRational){ 1, 90000 };
         const AVCodec *kdecoder = spec->deferred ? avcodec_find_decoder(AV_CODEC_ID_AAC) : spec->adec ? spec->adec
                                 : avcodec_find_decoder(kist->codecpar->codec_id);
@@ -6594,7 +6638,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (!aos) { ret = AVERROR(ENOMEM); goto end; }
             avcodec_parameters_from_context(aos->codecpar, a->enc[r]);
             aos->time_base = a->enc[r]->time_base;
-            if (kist && (klang = av_dict_get(kist->metadata, "language", NULL, 0)))
+            if (kplan && (klang = av_dict_get(kplan->metadata, "language", NULL, 0)))
                 av_dict_set(&aos->metadata, "language", klang->value, 0);
             if (spec->rule) {                                    /* 2.2: a rule's track carries its own tags (§7.2) */
                 if (spec->olang[0]) av_dict_set(&aos->metadata, "language", spec->olang, 0);
@@ -6667,6 +6711,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             a->fg_in_fmt  = AV_SAMPLE_FMT_NONE;
         }
         asrc[n_audio]    = spec->stream;
+        aplan[n_audio]   = spec->plan;
         asrc_in[n_audio] = spec->input;
         alang[n_audio]   = spec->rule && spec->klang[0] ? spec->klang : NULL;
         n_audio++;
@@ -6705,7 +6750,9 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             AVRational itb;
             if (sel[0].copy_input[si] != kk) continue;
             sidx = sel[0].copy[si];
-            ist  = sidx >= 0 ? inputs[kk].ifmt->streams[sidx] : NULL;
+            pass_plan[n_pass] = sel[0].copy_plan[si];
+            ist  = sidx >= 0 ? inputs[kk].ifmt->streams[sidx] :
+                   pass_plan[n_pass] >= 0 ? plan_fmt(&inputs[kk])->streams[pass_plan[n_pass]] : NULL;
             if (!ist) {                              /* 2.2 D37: a declared SCTE-35 PID, no source stream yet */
                 phpar = avcodec_parameters_alloc();
                 if (!phpar) { ret = AVERROR(ENOMEM); goto end; }
@@ -6732,6 +6779,13 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
              * ~1/day for a SCTE-35 PID a moment late) — no per-channel setting, and no PID for a source that never had one */
             pass[n_pass].declared = sel[0].copy_decl[si] || pass[n_pass].is_scte;
             pass[n_pass].cname    = avcodec_get_name(ipar->codec_id);
+            if (sidx < 0 && ist) {                   /* 2.4.1 T-554: the stream it waits for */
+                pass[n_pass].want_type = ipar->codec_type;
+                pass[n_pass].want_id   = ipar->codec_id;
+                pass[n_pass].want_pid  = ist->id;
+                pass[n_pass].want_disp = ist->disposition;
+                av_strlcpy(pass[n_pass].want_lang, lang ? lang->value : "", sizeof pass[n_pass].want_lang);
+            }
             pass[n_pass].in_tb    = itb;
             pass[n_pass].last_dts = AV_NOPTS_VALUE;
             pass[n_pass].gated    = (ipar->codec_type == AVMEDIA_TYPE_AUDIO);  /* §7.5a: dense AC-3/MP2 ride the gate; sparse subs/data/SCTE-35 bypass */
@@ -6806,7 +6860,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (!cc_want[kk]) continue;
             cc_slot[ci] = kk;
             ret = cc_setup(&cc[ci], &inputs[kk].dc.cc, &cc_q[ci], cc_dec_codec, cc_enc_codec,
-                           inputs[kk].ifmt, rung, n_rung, outs, kk, cc_sidx[kk], !ci, multiview);
+                           plan_fmt(&inputs[kk]), rung, n_rung, outs, kk, cc_sidx[kk], !ci, multiview);
             if (ret < 0) goto end;
             ccl = og_get(&outs->groups[0], "cc_lang");
             if (inputs[kk].deferred && (!ccl || !ccl[0])) {
@@ -6838,13 +6892,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 for (r = 0; r < n_rung; r++) e->ost[r] = rung[r].vc.ost;
                 e->cls = 0; e->mapped = 1; e->ord = 0;
                 e->codec   = avcodec_get_name(rung[0].vc.ost->codecpar->codec_id);
-                e->src_pid = vist ? vist->id : -1;          /* 2.0.2 T-386: the first live slot (slot 0 may wait) */
+                e->src_pid = vist ? vist->id : g_plan_vst ? g_plan_vst->id : -1;          /* 2.0.2 T-386: the first live slot (slot 0 may wait) */
                 e->src_idx = multiview ? -1 : inputs[0].vstream;
                 if (multiview) snprintf(e->srcs, sizeof e->srcs, "mosaic");
                 else           snprintf(e->srcs, sizeof e->srcs, "in#0:%d", inputs[0].vstream);
             }
             for (k = 0; k < n_audio; k++) {          /* transcoded audio, in -map order */
-                AVStream *ist = asrc[k] >= 0 ? inputs[asrc_in[k]].ifmt->streams[asrc[k]] : NULL;   /* T-386: deferred */
+                AVStream *ist = asrc[k] >= 0 ? inputs[asrc_in[k]].ifmt->streams[asrc[k]] :   /* T-386: deferred */
+                                aplan[k] >= 0 ? plan_fmt(&inputs[asrc_in[k]])->streams[aplan[k]] : NULL;
                 AVDictionaryEntry *lg = ist ? av_dict_get(ist->metadata, "language", NULL, 0) : NULL;
                 PidEnt *e = &ent[n++];
                 for (r = 0; r < n_rung; r++) e->ost[r] = as[k].ost[r];
@@ -6857,7 +6912,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 e->ad      = ist && !!(ist->disposition & (AV_DISPOSITION_VISUAL_IMPAIRED |
                                                            AV_DISPOSITION_DESCRIPTIONS));
                 e->src_pid = ist ? ist->id : -1; e->in_idx = asrc_in[k]; e->src_idx = asrc[k];
-                if (ist) snprintf(e->srcs, sizeof e->srcs, "in#%d:%d", asrc_in[k], asrc[k]);
+                if (asrc[k] >= 0) snprintf(e->srcs, sizeof e->srcs, "in#%d:%d", asrc_in[k], asrc[k]);
                 else     snprintf(e->srcs, sizeof e->srcs, "in#%d:(late)", asrc_in[k]);
             }
             for (k = 0; k < n_cc; k++) {             /* CC->teletext, in -cc_slots slot order */
@@ -6873,7 +6928,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 snprintf(e->srcs, sizeof e->srcs, "cc in#%d", cc_slot[k]);
             }
             for (k = 0; k < n_pass; k++) {           /* copies: sorted by CONTENT, not by source order */
-                AVStream *ist = pass[k].in_index >= 0 ? inputs[pass[k].input].ifmt->streams[pass[k].in_index] : NULL;
+                AVStream *ist = pass[k].in_index >= 0 ? inputs[pass[k].input].ifmt->streams[pass[k].in_index] :
+                                pass_plan[k] >= 0 ? plan_fmt(&inputs[pass[k].input])->streams[pass_plan[k]] : NULL;
                 AVDictionaryEntry *lg = ist ? av_dict_get(ist->metadata, "language", NULL, 0) : NULL;
                 PidEnt *e = &ent[n++];
                 for (r = 0; r < n_rung; r++) e->ost[r] = pass[k].ost[r];
@@ -6904,7 +6960,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                                                      AV_DISPOSITION_DESCRIPTIONS));
                 }
                 e->src_pid = ist->id; e->in_idx = pass[k].input; e->src_idx = pass[k].in_index;
-                snprintf(e->srcs, sizeof e->srcs, "in#%d:%d", pass[k].input, pass[k].in_index);
+                if (pass[k].in_index >= 0) snprintf(e->srcs, sizeof e->srcs, "in#%d:%d", pass[k].input, pass[k].in_index);
+                else                       snprintf(e->srcs, sizeof e->srcs, "in#%d:(late)", pass[k].input);
             }
             if ((ret = pid_plan_apply(&pidp, ent, n, rung, n_rung, multiview)) < 0) goto end;
             /* 2.2 T-071: -bind_report — what this command puts on the wire, one line per output stream in PID order,
@@ -7263,10 +7320,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             d->gate[r]  = delivery_on ? &rung[r].gate : NULL;   /* §7.5a: dense copied audio rides the gate */
         }
         d->n_audio = 0;
+        d->aplan   = 0;
         for (k = 0; k < n_audio; k++)
             if (asrc_in[k] == kk) {
                 d->audio_q[d->n_audio] = audio_q[k]; d->astream[d->n_audio] = asrc[k];
                 av_strlcpy(d->abind[d->n_audio], as[k].bind_spec, sizeof d->abind[0]);   /* 2.0.2 T-386 */
+                if (aplan[k] >= 0 && ptv_bind_ident(g_plan_fmt, kk, aplan[k], d->aplan_lang[d->n_audio],
+                                                    &d->aplan_role[d->n_audio]) >= 0)   /* 2.4.1 T-554 */
+                    d->aplan |= 1u << d->n_audio;
                 d->aglobal[d->n_audio] = k;   /* pre15: global track index — keys the per-track
                                                * published atomics (pad ledger, decode watermark, fill) */
                 d->n_audio++;
@@ -7326,7 +7387,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     if (g_standby_start) {      /* 2.4.1 T-506: the run begins as a hold — the bars are its picture from the first tick */
         int64_t nw = av_gettime_relative();
-        if ((ret = ptv_hold_standby(&inputs[0].dc, g_sb_w, g_sb_h, inputs[0].geom_fmt,
+        if ((ret = ptv_hold_standby(&inputs[0].dc, g_sb_w, g_sb_h, g_sb_sar, inputs[0].geom_fmt,
                                     av_rescale(1000000, out_fps.den, out_fps.num))) < 0) goto end;
         atomic_store_explicit(&g_src_hold_start, nw, memory_order_relaxed);
         atomic_store_explicit(&g_src_state, 1, memory_order_relaxed);
@@ -7528,6 +7589,7 @@ end:
         if (inputs[k].tl_map.on)
             pthread_mutex_destroy(&inputs[k].tl_map.lock);
     }
+    avformat_free_context(g_plan_fmt);
     av_buffer_unref(&hw_device);
     cuda_dev_join();                                     /* 2.2 T-435: made but not taken (no CUDA filter, early exit) */
     av_buffer_unref(&g_cudadev.dev);
@@ -7565,7 +7627,7 @@ static const OptionDef ptv_options[] = {
     { "audio_dedup_chan_strict", OPT_TYPE_BOOL, 0,                   { .off = 0 }, "audio rules: the channel count also splits duplicate groups" },
     { "bind_report",      OPT_TYPE_STRING, 0,                        { .off = 0 }, "dry run: open the inputs (waiting at most this long), print every output stream with its PID and source, exit without encoding", "dur" },
     { "regulate",         OPT_TYPE_STRING, 0,                        { .off = 0 }, "read every udp:// input at its PCR time + this delay (absorbs burst-and-gap delivery; default 0.5s, 0 = off)", "dur" },
-    { "layout_dir",       OPT_TYPE_STRING, 0,                        { .off = 0 }, "remember what each udp input carries in one small file per address in this directory (written after 60 s of a steady source; nothing reads it yet)", "dir" },
+    { "layout_dir",       OPT_TYPE_STRING, 0,                        { .off = 0 }, "remember what each udp input carries in one small file per address in this directory (written after 60 s of a steady source); a start without the source then builds the outputs from it, on bars and silence", "dir" },
     { "standby",          OPT_TYPE_STRING, 0,                        { .off = 0 }, "single input: no source at the start = bars and silence at once in this format, the source joins later", "WxH@rate" },
     { "wait_input",       OPT_TYPE_STRING, 0,                        { .off = 0 }, "give up if the input has no video after this long (default inf)", "dur" },
     { "stall_min",        OPT_TYPE_STRING, 0,                        { .off = 0 }, "content gone + input silent this long = STALLED (default 3s)", "dur" },
@@ -7920,8 +7982,9 @@ static const char *standby_graph_no(const char *desc)
  * source, as without -standby). What stands on the source itself cannot: a copied picture or sound (its codec), a map by
  * stream number or programme or of every audio stream there is, no -map at all, several outputs taking the picture without a
  * filter graph (nothing fits it to them), a filter the bars cannot go through (standby_graph_no).
+ * lay = the saved layout stands for the source (T-554): the sound it lists can be planned track by track, copied too.
  * vspec = the first direct video -map ("" = none): the picture the source has to bring (as resolve_plan) */
-static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, char *vspec, int vspec_size)
+static const char *standby_plan_no(const OptionGroupList *outs, const char *fcomplex, int filtered, int lay, char *vspec, int vspec_size)
 {
     static char why[96];
     const char *bad;
@@ -7960,15 +8023,15 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
                 continue;
             a = spec[0] == 'a';
             if (a && ptv_bind_parse(spec, &r) > 0) {
-                if (r.kind != PTV_BIND_MAIN && r.kind != PTV_BIND_LANG && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
+                if (!lay && r.kind != PTV_BIND_MAIN && r.kind != PTV_BIND_LANG && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
                     return "an audio rule that makes one track per source track";
                 c = r.c ? r.c : og_spec(og, "c", 'a', -1);
                 cnt[1]++;                            /* (numbered with the others, as resolve_plan does) */
-            } else if (a && (spec[1] != ':' || !spec[2] || strspn(spec + 2, "0123456789") != strlen(spec + 2)))
+            } else if (a && !lay && (spec[1] != ':' || !spec[2] || strspn(spec + 2, "0123456789") != strlen(spec + 2)))
                 return "a -map of every audio stream";
             else
                 c = og_spec(og, "c", spec[0], cnt[a]++);
-            if (c && !strcmp(c, "copy"))
+            if (c && !strcmp(c, "copy") && !(a && lay))
                 return a ? "a copied audio track" : "a copied video track";
             if (!a && (spec[1] != ':' || !spec[2] || strspn(spec + 2, "0123456789") != strlen(spec + 2)))
                 return "a -map of every video stream";
@@ -7984,6 +8047,36 @@ static const char *standby_plan_no(const OptionGroupList *outs, const char *fcom
 filter:
     snprintf(why, sizeof why, "the filter %s", bad);
     return why;
+}
+
+/* 2.4.1 T-554: the plan was made on the saved layout: every track and copy keeps its stream there as what it waits for, and
+ * has no source yet */
+static void plan_defer(Input *inputs, Sel *s)
+{
+    int i, k, rel;
+    for (i = 0; i < s->n_aout; i++) {
+        AOutSpec *a = &s->aout[i];
+        a->plan = -1;
+        if (inputs[a->input].ifmt || a->stream < 0)
+            continue;
+        a->plan   = a->stream;
+        a->stream = -1;
+        a->adec   = NULL;
+        a->deferred = 1;
+        if (!a->bind_spec[0]) {                          /* a classic -map: that audio stream, by its number */
+            for (k = rel = 0; k < a->plan; k++)
+                rel += g_plan_fmt->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+            snprintf(a->bind_spec, sizeof a->bind_spec, "a:%d", rel);
+        }
+    }
+    for (i = 0; i < s->n_copy; i++) {
+        s->copy_plan[i] = -1;
+        if (inputs[s->copy_input[i]].ifmt || s->copy[i] < 0)
+            continue;
+        s->copy_plan[i] = s->copy[i];
+        s->copy[i]      = -1;
+        s->copy_decl[i] = 1;
+    }
 }
 
 static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, int verbose)
@@ -8028,11 +8121,12 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
         }
         s->venc = og_get(outg, "c:v"); if (!s->venc) s->venc = og_get(outg, "c");
         s->vbr  = og_get(outg, "b:v"); if (!s->vbr)  s->vbr  = og_get(outg, "b");
+        plan_defer(inputs, s);
         return 0;
     }
 
     for (o = 0; o < outg->nb_opts; o++) {              /* explicit -map plan */
-        char buf[128]; int optional, fidx, targeted, isrule; const char *spec, *mv = outg->opts[o].val;
+        char buf[128]; int optional, fidx, targeted, isrule, lay; const char *spec, *mv = outg->opts[o].val;
         AVFormatContext *kfmt;
         if (strcmp(outg->opts[o].key, "map")) continue;
         if (mv[0] == '[') {                            /* filter-output label = this rung's video */
@@ -8046,7 +8140,8 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             av_log(NULL, AV_LOG_ERROR, "-map %s: input %d out of range (%d input(s))\n", mv, fidx, n_input);
             return AVERROR(EINVAL);
         }
-        kfmt = inputs[fidx].ifmt;
+        kfmt = plan_fmt(&inputs[fidx]);
+        lay  = !inputs[fidx].ifmt && kfmt;             /* T-554: planned as if the saved layout were the source */
         /* 2.2: an audio rule (spec §7.2) resolves here to source streams, each then handled like a -map K:a:N; its
          * per-track settings come from the rule's options, else the output's -c:a / -b:a / -ac / -filter:a (never the
          * index-addressed forms: a rule's track count is not known in advance) */
@@ -8055,7 +8150,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             PtvBindPick  pk[PTV_MAX_AUDIO + PTV_MAX_PASS];
             const char  *codec = br->c ? br->c : og_spec(outg, "c", 'a', -1);
             const char  *acs   = br->ac ? br->ac : og_spec(outg, "ac", 'a', -1);
-            int          np, j, def = inputs[fidx].deferred, fb = -1, fbheld = 0;
+            int          np, j, def = inputs[fidx].deferred && !(lay && !br->decl), fb = -1, fbheld = 0;
             if (isrule < 0) {
                 av_log(NULL, AV_LOG_ERROR, "-map %s: malformed audio rule (a:main | a:langs | a:lang=xxx | a:multich | "
                        "a:pid=0x.. | a:index=N, then ,c= ,b= ,ac= ,af= ,lang= ,label= ,title= ,default=1)\n", mv);
@@ -8199,7 +8294,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             }
             continue;
         }
-        if (inputs[fidx].deferred) {
+        if (inputs[fidx].deferred && !(lay && spec[0] != 'v')) {
             /* 2.0.2 T-386: a slot not live at the start has no streams yet. Its audio map becomes a placeholder track
              * (the encoder and the output stream exist from the start, silent until the slot binds; numbered like a
              * real one, so -c:a:N / -metadata:s:a:N stay on their tracks); other maps of it are skipped (subtitle /
@@ -8275,6 +8370,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             }
         }
     }
+    plan_defer(inputs, s);
     return 0;
 }
 

@@ -3,7 +3,7 @@
  *
  *   -layout_dir <dir>    one small text file per input address in <dir>: what the source carries, as the encoder sees it.
  *
- * A start without the source needs to know what the outputs will carry; the file is that memory (nothing reads it yet).
+ * A start without the source needs to know what the outputs will carry; the file is that memory (ptv_layout_load).
  * Every input writes its own file, a mosaic one per cell:
  *
  *   ptvlayout 1
@@ -61,6 +61,7 @@ typedef struct Layout {
     _Atomic int     cc_n;                        /* pictures with real EIA-608 data since the file last got that */
     _Atomic int64_t geom, sar;                   /* the last decoded picture: width << 32 | height; num << 32 | den (0 = none) */
     _Atomic int64_t geom_wc;                     /* ... when */
+    _Atomic int     bind_n, dec_n;               /* the last decoder the demux thread asked for / the decode thread has opened */
     const void *bf, *bst;                        /* the bound video: its context and stream ... */
     int64_t    bind_wc;                          /* ... since: only pictures decoded 2 s later are its own (the queues) */
     AVRational fps, rfps;                        /* the bound video's last known rates (a PID born later has none) */
@@ -380,7 +381,7 @@ void ptv_layout_input(int k, const char *url)
 {
     static int started;
     static const char *const q[] = { "localport", "local_port", "localaddr", "local_rtpport", "localrtpport",
-                                     "sources", "block" };
+                                     "sources", "block", "connect" };
     const char *ts = getenv("PTV_TEST_LAYOUT_S");    /* TEST-ONLY: seconds for a first file; a change takes 3 times that */
     const char *p;
     char proto[16] = "", host[1024] = "", *c;
@@ -442,10 +443,26 @@ void ptv_layout_frame(int k, const AVFrame *f, int cc)
     atomic_store_explicit(&g_l[k].geom_wc, av_gettime_relative(), memory_order_release);
 }
 
+/* the video moves to another stream (demux thread, ahead of its first packet) / its decoder is there (decode thread): what
+ * was decoded before belongs to the old one, however long the queue is */
+int ptv_layout_bind(int k)
+{
+    return k >= 0 && k < PTV_MAX_INPUT ? atomic_fetch_add_explicit(&g_l[k].bind_n, 1, memory_order_relaxed) + 1 : 0;
+}
+
+void ptv_layout_decoder(int k, int n)
+{
+    if (k < 0 || k >= PTV_MAX_INPUT)
+        return;
+    atomic_store_explicit(&g_l[k].geom, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_l[k].dec_n, n, memory_order_release);
+}
+
 /* the size of the bound video's pictures as decoded, 0 = none of this very stream yet */
 static int64_t own_geom(Layout *l)
 {
-    return atomic_load_explicit(&l->geom_wc, memory_order_acquire) > l->bind_wc + 2000000 ?
+    return atomic_load_explicit(&l->dec_n, memory_order_acquire) == atomic_load_explicit(&l->bind_n, memory_order_relaxed) &&
+           atomic_load_explicit(&l->geom_wc, memory_order_acquire) > l->bind_wc + 2000000 ?
            atomic_load_explicit(&l->geom, memory_order_relaxed) : 0;
 }
 
@@ -495,6 +512,14 @@ static int add_stream(AVBPrint *b, AVFormatContext *f, Layout *l, int si, int bo
     return 0;
 }
 
+/* a picture a start can be planned on: decodable here and of a known size */
+static int usable(AVFormatContext *f, Layout *l, int si, int bound)
+{
+    const AVCodecParameters *p = f->streams[si]->codecpar;
+    return p->codec_type == AVMEDIA_TYPE_VIDEO && avcodec_find_decoder(p->codec_id) &&
+           (p->width > 0 || (si == bound && own_geom(l)));
+}
+
 /* every stream of the source: by programme in the order of its PMT, then those in no programme — all of them without a
  * PMT, else only PSI / SI PIDs (the EIT): any other is gone from the PMT */
 static int layout_body(AVBPrint *b, AVFormatContext *f, Layout *l, int bound)
@@ -521,11 +546,10 @@ static int layout_body(AVBPrint *b, AVFormatContext *f, Layout *l, int bound)
     }
     si = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, &dec, 0);   /* as resolve_plan asks */
     for (k = 0; k < n; k++)
-        if (order[k] == si)
+        if (order[k] == si && usable(f, l, si, bound))
             best = si;
-    for (k = 0; k < n && best < 0; k++)          /* that one left the PMT */
-        if (f->streams[order[k]]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-            avcodec_find_decoder(f->streams[order[k]]->codecpar->codec_id))
+    for (k = 0; k < n && best < 0; k++)          /* that one left the PMT, or nothing of it is known */
+        if (usable(f, l, order[k], bound))
             best = order[k];
     if (best < 0)
         return AVERROR_STREAM_NOT_FOUND;         /* no picture to remember (its PID may still run on without a PMT entry) */
@@ -540,19 +564,19 @@ void ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, 
 {
     AVBPrint b;
     Layout *l;
-    int stage, ret;
+    int stage, ret, hole;
     if (!g_layout_dir || k < 0 || k >= PTV_MAX_INPUT || !(l = &g_l[k])->name[0])
         return;
-    if (vstream >= 0 && vstream < (int)f->nb_streams && (l->bf != f || l->bst != f->streams[vstream] ||
-                                                         now - v_last_wc > LAYOUT_HOLE_US)) {
+    hole = now - atomic_exchange_explicit(&l->look_wc, now, memory_order_relaxed) > LAYOUT_HOLE_US ||   /* the source was gone */
+           now - v_last_wc > LAYOUT_HOLE_US;
+    if (vstream >= 0 && vstream < (int)f->nb_streams && (hole || l->bf != f || l->bst != f->streams[vstream])) {
         if (l->bf != f)
             l->fps = l->rfps = (AVRational){ 0, 1 };
         l->bf      = f;
         l->bst     = f->streams[vstream];
         l->bind_wc = now;
     }
-    if (now - atomic_exchange_explicit(&l->look_wc, now, memory_order_relaxed) > LAYOUT_HOLE_US ||   /* the source was gone */
-        now - v_last_wc > LAYOUT_HOLE_US || vstream < 0 || vstream >= (int)f->nb_streams ||
+    if (hole || vstream < 0 || vstream >= (int)f->nb_streams ||
         (f->streams[vstream]->codecpar->width <= 0 && !own_geom(l))) {
         /* no picture (or one of unknown size): not a layout to remember */
         if (l->since_wc)
@@ -588,4 +612,122 @@ void ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, 
         l->posted    = stage;
         l->posted_wc = now;
     }
+}
+
+/* " key=value" of one line into v ("" = not there or too long) */
+static void line_str(const char *line, int len, const char *key, char *v, int sz)
+{
+    const char *p = av_strnstr(line, key, len);
+    int n = p ? strcspn(p += strlen(key), " \n") : 0;
+    av_strlcpy(v, p && n < sz ? p : "", FFMIN(n, sz - 1) + 1);
+}
+
+/* one stream line as a stream of f; 0, or AVERROR_INVALIDDATA */
+static int load_stream(AVFormatContext *f, const char *w, int len, int *best)
+{
+    char v[2100], prog[256], *p;
+    enum AVMediaType type;
+    const AVCodecDescriptor *cd;
+    AVCodecParameters *c;
+    AVStream *st;
+    int i, num, den;
+    line_str(w, len, " type=", v, sizeof v);
+    for (type = AVMEDIA_TYPE_VIDEO; type < AVMEDIA_TYPE_NB && strcmp(av_get_media_type_string(type), v); type++) ;
+    line_str(w, len, " codec=", v, sizeof v);
+    cd = avcodec_descriptor_get_by_name(v);
+    if (type == AVMEDIA_TYPE_NB || (cd && cd->type != type))
+        return AVERROR_INVALIDDATA;
+    if (!(st = avformat_new_stream(f, NULL)))
+        return AVERROR(ENOMEM);
+    st->time_base = (AVRational){ 1, 90000 };
+    line_str(w, len, " pid=", v, sizeof v);
+    st->id = strtol(v, NULL, 16);
+    c = st->codecpar;
+    c->codec_type = type;
+    c->codec_id   = cd ? cd->id : AV_CODEC_ID_NONE;      /* none: a private stream lavf has no name for */
+    line_str(w, len, " lang=", v, sizeof v);
+    if (v[0] && strcmp(v, "-") && av_dict_set(&st->metadata, "language", v, 0) < 0)
+        return AVERROR(ENOMEM);
+    line_str(w, len, " disp=", v, sizeof v);
+    st->disposition = atoi(v);
+    if (type == AVMEDIA_TYPE_VIDEO) {
+        c->width  = line_num(w, len, " w=", 16384);
+        c->height = line_num(w, len, " h=", 16384);
+        c->field_order = line_num(w, len, " fo=", AV_FIELD_BT);
+        c->format = AV_PIX_FMT_YUV420P;
+        line_str(w, len, " sar=", v, sizeof v);
+        if (sscanf(v, "%d:%d", &num, &den) == 2 && num > 0 && den > 0)
+            c->sample_aspect_ratio = st->sample_aspect_ratio = (AVRational){ num, den };
+        line_str(w, len, " fps=", v, sizeof v);
+        if (sscanf(v, "%d/%d", &num, &den) == 2 && num > 0 && den > 0)
+            st->avg_frame_rate = (AVRational){ num, den };
+        line_str(w, len, " rfps=", v, sizeof v);
+        if (sscanf(v, "%d/%d", &num, &den) == 2 && num > 0 && den > 0)
+            st->r_frame_rate = (AVRational){ num, den };
+        if (line_num(w, len, " best=", 1))
+            *best = st->index;
+    } else if (type == AVMEDIA_TYPE_AUDIO) {
+        c->sample_rate = line_num(w, len, " rate=", 768000);
+        if ((num = line_num(w, len, " ch=", 64)))
+            av_channel_layout_default(&c->ch_layout, num);
+    } else {
+        line_str(w, len, " xd=", v, sizeof v);
+        num = strlen(v) / 2;
+        if (num && !(c->extradata = av_mallocz(num + AV_INPUT_BUFFER_PADDING_SIZE)))
+            return AVERROR(ENOMEM);
+        c->extradata_size = num;
+        for (i = 0; i < num; i++) {
+            char x[3] = { v[2 * i], v[2 * i + 1], 0 };
+            c->extradata[i] = strtol(x, NULL, 16);
+        }
+    }
+    line_str(w, len, " prog=", prog, sizeof prog);
+    for (p = prog; av_isdigit(*p); p += strspn(p, ",")) {
+        num = strtol(p, &p, 10);
+        if (!av_new_program(f, num))             /* (or the one already there) */
+            return AVERROR(ENOMEM);
+        av_program_add_stream_index(f, num, st->index);
+    }
+    return 0;
+}
+
+/* input k's saved layout as a format context that was never opened: it is only ever asked what the source carries (T-554
+ * step 4). best = the picture a start without a -map picks. NULL = no file, a damaged or an expired one */
+AVFormatContext *ptv_layout_load(int k, int *best)
+{
+    Layout *l;
+    AVFormatContext *f = NULL;
+    char path[1200], *buf, *w;
+    struct stat sb = { 0 };
+    time_t now = time(NULL);
+    int n, len, ret = 0;
+    *best = -1;
+    if (!g_layout_dir || k < 0 || k >= PTV_MAX_INPUT || !(l = &g_l[k])->name[0] || !(buf = av_malloc(LAYOUT_MAX)))
+        return NULL;
+    snprintf(path, sizeof path, "%s/%s", g_layout_dir, l->name);
+    n = layout_read(path, l->input, buf, LAYOUT_MAX, &sb);
+    if (n < 0 || now - sb.st_mtime > LAYOUT_EXPIRE_S) {
+        if (n != AVERROR(ENOENT))
+            av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in%d the saved source layout is not used (%s): %s\n", k,
+                   n < 0 ? av_err2str(n) : "older than 90 days", path);
+        av_free(buf);
+        return NULL;
+    }
+    if (!(f = avformat_alloc_context()))
+        ret = AVERROR(ENOMEM);
+    for (w = buf; !ret && *w; w += len + (w[len] == '\n')) {
+        len = strcspn(w, "\n");
+        if (av_strstart(w, "stream ", NULL))
+            ret = load_stream(f, w, len, best);
+    }
+    if (!ret && (*best < 0 || f->streams[*best]->codecpar->width < 16 || f->streams[*best]->codecpar->height < 16 ||
+                 (f->streams[*best]->codecpar->width | f->streams[*best]->codecpar->height) & 1))
+        ret = AVERROR_INVALIDDATA;
+    if (ret < 0) {
+        av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in%d the saved source layout is not used (%s): %s\n", k, av_err2str(ret), path);
+        avformat_free_context(f);
+        f = NULL;
+    }
+    av_free(buf);
+    return f;
 }

@@ -221,7 +221,7 @@ int ptv_hold_is_bar(const AVFrame *f, AVRational tb)
 
 /* 2.4.1 T-506: the picture before any source picture exists — the reference shape the bars are built in, and the render
  * cadence the master otherwise publishes with its first tick */
-int ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us)
+int ptv_hold_standby(DecodeCtx *d, int w, int h, AVRational sar, int fmt, int64_t tick_us)
 {
     AVFrame *f = av_frame_alloc();
     ptrdiff_t ls[4];
@@ -229,7 +229,7 @@ int ptv_hold_standby(DecodeCtx *d, int w, int h, int fmt, int64_t tick_us)
     if (!f)
         return AVERROR(ENOMEM);
     f->width = w; f->height = h; f->format = fmt;
-    f->sample_aspect_ratio = (AVRational){ 1, 1 };
+    f->sample_aspect_ratio = sar;
     if ((ret = av_frame_get_buffer(f, 0)) >= 0) {
         for (k = 0; k < 4; k++)
             ls[k] = f->linesize[k];
