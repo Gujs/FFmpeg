@@ -20,6 +20,10 @@ after the source is steady; a mosaic waits up to 3 min for its other late cells.
 caps that; `-map K:s:main` = one subtitle per cell by language; `-cc_auto` = a caption track only where the source has captions and no
 subtitles; `-ladder` widths may be `auto` and the rungs above the source's height go with `-max_res auto`.
 
+**Declared outputs against the source (T-559).** With `-audio_langs`: `decl=degraded` also when the output has a caption track and the
+source sent no caption data for 10 min; the languages the source carries that nobody declared are named once. An alarm only, never a
+restart.
+
 **Also**: a mosaic cell may come back with subtitles or data missing or added at the end (was: retried until all were back); a cell's
 sound that comes after its picture is taken (was: silent for the run); a source that comes back tagged `und` instead of untagged is the
 same source (was: exit 4); AC-3 and other copies lose nothing at the join of a start on bars (T-703).

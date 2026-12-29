@@ -3069,6 +3069,45 @@ static void decl_release(DemuxArgs *d, int j, const char *want, const char *why)
     av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d a:%d %s: %s — silent on its PID until it appears\n", slot, j, want, why);
 }
 
+/* 2.4.1 T-559: the languages the followed program carries that nobody declared, named once and again when they change.
+ * No fault: they are not on the output */
+static void decl_unused(DemuxArgs *d)
+{
+    char l[80] = "", nl[4];
+    int si, k;
+    for (si = 0; si < (int)d->ifmt->nb_streams && si < d->nb_streams_cap; si++) {
+        for (k = 0; k < d->n_audio && d->astream[k] != si; k++) ;
+        if (k == d->n_audio && decl_eligible(d, si, nl) && strcmp(nl, "und") && !decl_is_declared(d, nl) &&
+            decl_member(d, si) && !strstr(l, nl))
+            av_strlcatf(l, sizeof l, " %s", nl);         /* (one that fills a track is named by its fill) */
+    }
+    if (!strcmp(l, d->decl_unused))
+        return;
+    av_strlcpy(d->decl_unused, l, sizeof d->decl_unused);
+    if (l[0])
+        av_log(NULL, AV_LOG_INFO, "[PTV-DECL] in%d the source also carries%s: not declared, not on the output\n",
+               FFMAX(d->rsync_slot, 0), l);
+}
+
+/* 2.4.1 T-559: minutes the source has sent pictures without any caption data while the output has a caption track; 0 below
+ * 10 (a programme or an ad break without captions is normal) */
+static int decl_cc_missing(DemuxArgs *d, int64_t now)
+{
+    static int64_t lim;
+    int64_t n = atomic_load_explicit(&g_cc_a53, memory_order_relaxed);
+    if (!lim) {
+        const char *e = getenv("PTV_DECL_CC_S");
+        lim = (e && atoi(e) > 0 ? atoi(e) : 600) * 1000000LL;
+    }
+    if (!atomic_load_explicit(&g_cc_on, memory_order_relaxed))
+        return 0;
+    if (!d->decl_cc_wc || n != d->decl_cc_n || now - d->v_last_wc > 1000000) {   /* an outage says nothing about them */
+        d->decl_cc_n  = n;
+        d->decl_cc_wc = now;
+    }
+    return now - d->decl_cc_wc < lim ? 0 : FFMAX(1, (int)((now - d->decl_cc_wc) / 60000000));
+}
+
 /* 2.3 T-543 (T-559 audio part, decision 6 = alarm only): the declared layout against the source, once a second. ok =
  * every declared track on its own language; degraded = a track silent (its language absent) or filled (und, or a fallback
  * beside a matched language); mismatch = no declared language in the source at all while it carries other audio. The
@@ -3077,7 +3116,7 @@ static void decl_watch(DemuxArgs *d, int64_t now)
 {
     AVBPrint bp;
     char want[4], nl[4];
-    int j, si, dk, nd = 0, own = 0, other = 0, st, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int j, si, dk, nd = 0, own = 0, other = 0, st, ccm, pend = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     char why[160];
     /* a fallback whose own stream now carries the declared language (a PMT update on the same PID): its own. T-621 (3):
      * first, so the releases and fills below (decl_own_live) already count it as the language's own source */
@@ -3186,11 +3225,13 @@ static void decl_watch(DemuxArgs *d, int64_t now)
             continue;
         other = 1;
     }
-    st = own == nd ? 1 : !own && other ? 3 : 2;
+    decl_unused(d);
+    ccm = decl_cc_missing(d, now);
+    st = own == nd ? ccm ? 2 : 1 : !own && other ? 3 : 2;
     atomic_store_explicit(&g_decl_state, st, memory_order_relaxed);
     if (st == 1) {
         if (d->decl_warn_wc)
-            av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d every declared track on its own language again\n", slot);
+            av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d every declared track has its own source again\n", slot);
         d->decl_warn_wc = 0;
         return;
     }
@@ -3208,6 +3249,8 @@ static void decl_watch(DemuxArgs *d, int64_t now)
         if (si >= 0 && dk == 2)
             av_bprintf(&bp, " from pid 0x%x", d->ifmt->streams[si]->id);
     }
+    if (ccm)
+        av_bprintf(&bp, ", captions: none in the source for %d min", ccm);
     av_log(NULL, AV_LOG_WARNING, "[PTV-DECL] in%d %s: %s\n", slot,
            st == 3 ? "MISMATCH — no declared language in the source" : "DEGRADED", bp.str);
     av_bprint_finalize(&bp, NULL);
