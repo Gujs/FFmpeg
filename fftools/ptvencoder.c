@@ -4893,7 +4893,7 @@ static AVRational  g_sb_fps, g_sb_sar = { 1, 1 };
  * never an input's own context */
 static AVFormatContext *g_plan_fmt;
 static AVStream        *g_plan_vst;              /* its picture */
-static struct { int set, fo; AVRational r; } g_plan_live[PTV_MAX_INPUT];   /* in the process that is asked for the plan: the
+static struct { int set, fo; AVRational r; } g_plan_live[PTV_MAX_INPUT];   /* (set 2 = not live, but as that run was built) in the process that is asked for the plan: the
                                                   * inputs its parent saw live at the start, with the rate and field order it saw */
 static AVFormatContext *plan_fmt(const Input *in)
 {
@@ -4928,51 +4928,54 @@ static int standby_interrupt(void *opaque)
 }
 
 /* one filter of a graph: how far its output size follows its input's. 0 = not (given in numbers), 1 = only the shape (a side of
- * -2, force_original_aspect_ratio), 2 = the size (no scaler, or an expression) */
+ * -2, force_original_aspect_ratio), 2 = the size (no scaler, an expression, a side not given) */
 static int filter_size_follows(const char *name, const char *opts)
 {
-    int sized = 0, foar = 0, v = 0, pos = 0;
+    int w = -1, h = -1, size = 0, foar = 0, pos = 0;
     if (strncmp(name, "scale", 5) || !opts)
         return 2;
     while (*opts) {
         char *key = NULL, *val = NULL;
         const char *k;
+        int v = 0;
         if (av_opt_get_key_value(&opts, "=", ":", AV_OPT_FLAG_IMPLICIT_KEY, &key, &val) < 0)
             return 2;
         k = key ? key : pos == 0 ? "w" : pos == 1 ? "h" : "";
         pos++;
+        if (*val == '-' && val[1] && !val[1 + strspn(val + 1, "0123456789")])
+            v = 1;
+        else if (*val == '0' || !av_isdigit(*val) || val[strspn(val, "0123456789")])
+            v = 2;
         if (!strcmp(k, "force_original_aspect_ratio"))
             foar = strcmp(val, "disable") && strcmp(val, "0");
-        else if (*val && (!strcmp(k, "w") || !strcmp(k, "h") || !strcmp(k, "width") || !strcmp(k, "height") ||
-                          !strcmp(k, "s") || !strcmp(k, "size"))) {
-            sized = 1;
-            if (*val == '-' && val[1] && !val[1 + strspn(val + 1, "0123456789")])
-                v = FFMAX(v, 1);
-            else if (*val == '0' || !av_isdigit(*val) || val[strspn(val, "0123456789x")])
-                v = 2;
-        }
+        else if (!strcmp(k, "s") || !strcmp(k, "size") ||
+                 (!strcmp(k, "w") && av_isdigit(*val) && strchr(val, 'x') && !val[strspn(val, "0123456789x")]))
+            size = 1;                            /* 640x360 */
+        else if (!strcmp(k, "w") || !strcmp(k, "width"))
+            w = v;
+        else if (!strcmp(k, "h") || !strcmp(k, "height"))
+            h = v;
         av_free(key);
         av_free(val);
         opts += *opts == ':';
     }
-    return sized ? FFMAX(v, foar) : 2;
+    return size ? foar : w < 0 || h < 0 ? 2 : FFMAX3(w, h, foar);
 }
 
 /* 2.4.1 T-554: does the size of the outputs follow the source's? The same three answers, for the output that follows it most.
- * The graph is read as libavfilter reads it: chains between ';', from their input labels to their output labels */
+ * The graph is read as libavfilter reads it: filters with labels before and after, ',' hands on what has no label */
 static int graph_size_follows(const char *graph)
 {
-    struct { char in[256], out[256]; int cap, v; } c[64];
+    struct { char in[256], out[256]; int prev, next, cap, v; } c[96];
     const char *p = graph ? graph : "";
     int n = 0, i, j, t, ret = 0;
     memset(c, 0, sizeof c);
     for (p += strspn(p, " \n\t\r"); *p; n++) {
-        char *lab;
+        char *name, *opts = NULL;
         if (n == FF_ARRAY_ELEMS(c))
             return 2;
-        c[n].cap = c[n].v = 2;
-        for (lab = c[n].in; ; lab = c[n].out) {  /* labels, a filter, labels, ... */
-            char *name, *opts = NULL;
+        for (t = 0; t < 2; t++) {                /* labels, the filter, labels */
+            char *lab = t ? c[n].out : c[n].in;
             for (p += strspn(p, " \n\t\r"); *p == '['; p += strspn(p, " \n\t\r")) {
                 const int l = strcspn(p, "]") + 1;
                 if (!p[l - 1] || strlen(lab) + l >= sizeof c[n].in)
@@ -4980,24 +4983,27 @@ static int graph_size_follows(const char *graph)
                 av_strlcat(lab, p, strlen(lab) + l + 1);
                 p += l;
             }
-            if (lab == c[n].out && *p != ',')
+            if (t)
                 break;
-            p += lab == c[n].out;
             if (!(name = av_get_token(&p, "=,;[")))
                 return 2;
             if (*p == '=')
                 p++, opts = av_get_token(&p, "[],;");
-            c[n].cap = FFMIN(c[n].cap, filter_size_follows(name, opts));
+            c[n].cap = filter_size_follows(name, opts);
+            c[n].v   = 2;
             av_free(name);
             av_free(opts);
         }
-        if (*p && *p++ != ';')
+        c[n].prev = n && c[n - 1].next;
+        c[n].next = *p == ',';
+        if (*p && *p != ',' && *p != ';')
             return 2;
+        p += !!*p;
         p += strspn(p, " \n\t\r");
     }
-    for (t = 0; t < n; t++)                      /* along the labels, whatever the order the chains are written in */
+    for (t = 0; t < n; t++)                      /* along the links, whatever the order the chains are written in */
         for (i = 0; i < n; i++) {
-            int in = -1;
+            int in = c[i].prev ? c[i - 1].v : -1;
             const char *l;
             for (l = c[i].in; *l; l += strcspn(l, "]") + 1) {
                 char one[256];
@@ -5010,9 +5016,9 @@ static int graph_size_follows(const char *graph)
             }
             c[i].v = FFMIN(c[i].cap, in < 0 ? 2 : in);
         }
-    for (i = 0; i < n; i++) {                    /* what no chain takes is an output */
+    for (i = 0; i < n; i++) {                    /* what no filter takes is an output */
         const char *l = c[i].out;
-        int is_out = !*l;
+        int is_out = !*l && !c[i].next;
         for (; *l && !is_out; l += strcspn(l, "]") + 1) {
             char one[256];
             av_strlcpy(one, l, FFMIN(sizeof one, strcspn(l, "]") + 2));
@@ -5962,11 +5968,11 @@ static enum AVFieldOrder mosaic_fo(const Input *in, int n)
 {
     int k;
     for (k = 0; k < n; k++)
-        if (in[k].vist || g_plan_live[k].set)
+        if (in[k].vist || g_plan_live[k].set == 1)
             return in[k].vist ? in[k].vist->codecpar->field_order : g_plan_live[k].fo;
     for (k = 0; k < n; k++)
         if (in[k].plan)
-            return in[k].plan->streams[in[k].plan_v]->codecpar->field_order;
+            return g_plan_live[k].set ? g_plan_live[k].fo : in[k].plan->streams[in[k].plan_v]->codecpar->field_order;
     return AV_FIELD_PROGRESSIVE;
 }
 
@@ -7243,7 +7249,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 const AVStream *st = inputs[k].vist ? inputs[k].vist : inputs[k].plan->streams[inputs[k].plan_v];
                 const AVRational q = slot_rate(st);
                 char *to = inputs[k].vist ? live : held;
-                av_strlcatf(to, sizeof live, "%s%d:%d/%d:%d", *to ? "," : "", k, q.num, q.den, st->codecpar->field_order);
+                av_strlcatf(to, sizeof live, "%s%d:%d/%d:%d%s", *to ? "," : "", k, q.num, q.den, st->codecpar->field_order,
+                            to == held ? "h" : "");
             }
         }
         av_bprint_init(&b, 0, AV_BPRINT_SIZE_UNLIMITED);
@@ -8505,7 +8512,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             else {                   /* T-695: the sound of the picture's own programme, as at a late join (slot_bind); past
                                       * 64 streams the mask cannot name them all: every programme's, as before */
                 const AVCodec *vd = NULL;
-                const int vs = fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0) : decl_video_index(kfmt, outg);
+                const int vs = lay && n_input > 1 ? inputs[fidx].plan_v : fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0) : decl_video_index(kfmt, outg);
                 np = ptv_bind_audio_in(kfmt, fidx, br, n_input > 1, kfmt->nb_streams > 64 ? 0 : ptv_prog_mask(kfmt, vs), NULL, 0,
                                        pk, FF_ARRAY_ELEMS(pk), verbose);
             }
@@ -8603,7 +8610,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     av_log(NULL, AV_LOG_ERROR, "-map %s: malformed subtitle rule (s:main, then ,label= ,lang= )\n", mv);
                     return AVERROR(EINVAL);
                 }
-            si = !kfmt ? -1 : ptv_sub_main(kfmt, fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0) :
+            si = !kfmt ? -1 : ptv_sub_main(kfmt, lay && n_input > 1 ? inputs[fidx].plan_v : fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0) :
                                                  decl_video_index(kfmt, outg), want, 0, &nl);
             if (si >= 0 && s->n_copy < PTV_MAX_PASS) {
                 if (label) {
@@ -8624,7 +8631,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
         }
         /* 2.2 (spec §8.2 / D37, fixed track set): -map K:d:scte35 — the SCTE-35 PID is declared at the start; the source's
          * SCTE-35 stream when it has one, else an empty placeholder that adopts the stream when it appears */
-        if (!strcmp(spec, "d:scte35") && (!inputs[fidx].deferred || g_standby_start)) {
+        if (!strcmp(spec, "d:scte35")) {
             int found = 0;
             for (si = 0; kfmt && si < (int)kfmt->nb_streams; si++)
                 if (kfmt->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && s->n_copy < PTV_MAX_PASS) {
@@ -8842,7 +8849,7 @@ int main(int argc, char **argv)
             close(fd);
         for (; p && sscanf(p, "%d:%d/%d:%d", &k, &n, &d, &fo) == 4; p = (p = strchr(p, ',')) ? p + 1 : NULL)
             if (k >= 0 && k < PTV_MAX_INPUT) {
-                g_plan_live[k].set = 1;
+                g_plan_live[k].set = 1 + (p[strcspn(p, "h,")] == 'h');
                 g_plan_live[k].fo  = fo;
                 g_plan_live[k].r   = (AVRational){ n, d };
             }

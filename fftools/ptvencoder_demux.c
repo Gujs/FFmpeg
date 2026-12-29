@@ -1580,6 +1580,8 @@ static int mv_reopen_interrupt(void *opaque)
     return atomic_load_explicit(&g_t_stop, memory_order_relaxed);   /* a mosaic slot waiting for its source blocks no -t */
 }
 
+static int want_score(const PassStream *ps, const AVStream *st);
+
 /* copy ps is empty until its stream appears again (adopted as late-born); under the pass lock */
 static void pass_release(PassStream *ps)
 {
@@ -1826,14 +1828,30 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     if (renum)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with %d of its %u streams on new PIDs, the layout unchanged — "
                "resumed (the same source renumbered)\n", renum, nb);
-    if (!d->single)                          /* T-554: a cell's copy whose stream is of another codec now: never into its track */
+    if (!d->single)                          /* T-554: a cell's copy whose stream is another one now (its codec; or its language,
+                                              * and its own is elsewhere): never into its track, it waits for its own */
         for (i = 0; i < d->n_pass; i++) {
-            const int si = d->pass[i].in_index;
-            if (si < 0 || si >= (int)nb || nf->streams[si]->codecpar->codec_id == old[si].codec_id)
+            const PassStream *ps = &d->pass[i];
+            const int si = ps->in_index;
+            ReopenShape now;
+            int j, lang, other = 0;
+            if (si < 0 || si >= (int)nb)
                 continue;
-            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d copied pid 0x%x came back as %s (was %s) — its PID stays, empty until the "
-                   "source sends one again\n", FFMAX(d->rsync_slot, 0), nf->streams[si]->id,
-                   avcodec_get_name(nf->streams[si]->codecpar->codec_id), avcodec_get_name(old[si].codec_id));
+            reopen_shape_fill(&now, nf->streams[si]);
+            if (now.codec_id == old[si].codec_id) {
+                if (now.id == old[si].id && !strcmp(now.lang, old[si].lang))
+                    continue;
+                if (ps->want_sub)
+                    other = (j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) >= 0 && j != si;
+                else
+                    for (j = 0; j < (int)nf->nb_streams && !other; j++)
+                        other = want_score(ps, nf->streams[j]) > want_score(ps, nf->streams[si]);
+                if (!other)
+                    continue;
+            }
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d copied pid 0x%x came back as pid 0x%x %s %s (was %s %s) — its output waits "
+                   "for its own stream\n", FFMAX(d->rsync_slot, 0), old[si].id, now.id, avcodec_get_name(now.codec_id), now.lang,
+                   avcodec_get_name(old[si].codec_id), old[si].lang);
             pthread_mutex_lock(&d->pass_lock);
             pass_release(&d->pass[i]);
             pthread_mutex_unlock(&d->pass_lock);
@@ -2040,7 +2058,7 @@ static int want_score(const PassStream *ps, const AVStream *st)
                       AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_DUB | AV_DISPOSITION_CLEAN_EFFECTS |
                       AV_DISPOSITION_DEPENDENT | AV_DISPOSITION_KARAOKE;
     const int ch = st->codecpar->ch_layout.nb_channels;
-    if (!ps->want_type || ps->want_sub || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
+    if (!ps->want_type || ps->want_sub || (int)st->codecpar->codec_type != ps->want_type ||
         (int)st->codecpar->codec_id != ps->want_id)
         return 0;
     if (ps->want_any == 2)                         /* pinned to its PID, whatever it carries */
@@ -2110,6 +2128,8 @@ static int want_adopt(DemuxArgs *d, int si)
         int sure;
         if (d->pass[pi].in_index == si)
             return 0;                              /* one stream, one output */
+        if (d->pass[pi].in_index >= 0)
+            continue;
         if (want_sub_pick(d, &d->pass[pi], &sure) == si && sure) {
             want_take(d, pi, si);
             return 1;
@@ -2348,6 +2368,9 @@ static int slot_bind(DemuxArgs *d)
         return 0;
     }
     want_scan(d);                                    /* T-554: a slot's planned copies (its subtitle) */
+    for (si = 0; si < nb; si++)                      /* ... and its declared SCTE-35 PID */
+        if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && in_a_pmt(f, si))
+            open_seed(d, si);
     av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d WAITING → LIVE: slot %d joins the mosaic\n", d->rsync_slot, d->rsync_slot);
     return 0;
 }
