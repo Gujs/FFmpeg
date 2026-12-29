@@ -447,7 +447,10 @@ void ptv_layout_frame(int k, const AVFrame *f, int cc)
  * was decoded before belongs to the old one, however long the queue is */
 int ptv_layout_bind(int k)
 {
-    return k >= 0 && k < PTV_MAX_INPUT ? atomic_fetch_add_explicit(&g_l[k].bind_n, 1, memory_order_relaxed) + 1 : 0;
+    if (k < 0 || k >= PTV_MAX_INPUT)
+        return 0;
+    g_l[k].bind_wc = av_gettime_relative();
+    return atomic_fetch_add_explicit(&g_l[k].bind_n, 1, memory_order_relaxed) + 1;
 }
 
 void ptv_layout_decoder(int k, int n)
@@ -517,7 +520,7 @@ static int usable(AVFormatContext *f, Layout *l, int si, int bound)
 {
     const AVCodecParameters *p = f->streams[si]->codecpar;
     return p->codec_type == AVMEDIA_TYPE_VIDEO && avcodec_find_decoder(p->codec_id) &&
-           (p->width > 0 || (si == bound && own_geom(l)));
+           ((p->width > 0 && p->height > 0) || (si == bound && own_geom(l)));
 }
 
 /* every stream of the source: by programme in the order of its PMT, then those in no programme — all of them without a
@@ -670,6 +673,8 @@ static int load_stream(AVFormatContext *f, const char *w, int len, int *best)
         c->sample_rate = line_num(w, len, " rate=", 768000);
         if ((num = line_num(w, len, " ch=", 64)))
             av_channel_layout_default(&c->ch_layout, num);
+        if (num && c->sample_rate)
+            c->format = AV_SAMPLE_FMT_FLTP;          /* (a -map 0:a:u asks for one) */
     } else {
         line_str(w, len, " xd=", v, sizeof v);
         num = strlen(v) / 2;
@@ -720,8 +725,7 @@ AVFormatContext *ptv_layout_load(int k, int *best)
         if (av_strstart(w, "stream ", NULL))
             ret = load_stream(f, w, len, best);
     }
-    if (!ret && (*best < 0 || f->streams[*best]->codecpar->width < 16 || f->streams[*best]->codecpar->height < 16 ||
-                 (f->streams[*best]->codecpar->width | f->streams[*best]->codecpar->height) & 1))
+    if (!ret && *best < 0)
         ret = AVERROR_INVALIDDATA;
     if (ret < 0) {
         av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] in%d the saved source layout is not used (%s): %s\n", k, av_err2str(ret), path);

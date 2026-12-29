@@ -673,6 +673,12 @@ static int demux_pass(DemuxArgs *d, AVPacket *out)
     return demux_pass_one(d, out, AV_NOPTS_VALUE);
 }
 
+/* a copy's number in the log: its input stream's; the saved layout's while it waits */
+static int copy_no(const PassStream *ps)
+{
+    return ps->in_index < 0 && ps->want_type ? ps->want_idx : ps->in_index;
+}
+
 /* 2.0.0-pre6 (T-056 §5.1, D17), called by the master output thread while video repeats: a copied AC-3 /
  * E-AC-3 track whose PID has been silent 300 ms gets its pre-encoded silent frame, one per frame duration,
  * from the end of its last real packet up to that end + the output time on ticks whose content did not advance since
@@ -687,6 +693,12 @@ void ptv_copy_fill(DemuxArgs *d, int64_t now)
         PassStream *ps = &d->pass[pi];
         int64_t target, cur;
         int n = 0;
+        if (ps->sil && ps->real_end == AV_NOPTS_VALUE && ps->want_type && ps->in_index < 0 && ptv_standby()) {
+            ps->real_end   = 0;                    /* T-554: a planned copy on the bars: silent from the output's start */
+            ps->arr_wc     = now - 300000;
+            ps->start_fill = 1;
+            ps->dup_real   = 0;
+        }
         if (!ps->sil || ps->real_end == AV_NOPTS_VALUE || now - ps->arr_wc < 300000)
             continue;
         /* 2.0.0-pre9.4 (T-083): the dup clock, not house_skew — see hold_fill_quantum() */
@@ -707,11 +719,11 @@ void ptv_copy_fill(DemuxArgs *d, int64_t now)
             if (ps->fill_n * ps->sil_dur < av_rescale_q(3000000, AV_TIME_BASE_Q, ps->in_tb) &&
                 (ps->fill_n + n) * ps->sil_dur >= av_rescale_q(3000000, AV_TIME_BASE_Q, ps->in_tb))
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] copy #%d (%s) hold fill: silent frames aligned to the "
-                       "held video (PTV_NO_SRC_FILL=1 disables)\n", ps->in_index,
+                       "held video (PTV_NO_SRC_FILL=1 disables)\n", copy_no(ps),
                        ps->cname);
             ps->fill_n  += n;
             ps->fill_end = cur;
-            atomic_store_explicit(&g_cfill_idx[pi], ps->in_index, memory_order_relaxed);   /* 2.0.0-pre8: afill= */
+            atomic_store_explicit(&g_cfill_idx[pi], copy_no(ps), memory_order_relaxed);   /* 2.0.0-pre8: afill= */
             atomic_store_explicit(&g_cfill_us[pi], av_rescale_q((int64_t)ps->fill_n * ps->sil_dur, ps->in_tb,
                                                                 AV_TIME_BASE_Q), memory_order_relaxed);
         }
@@ -749,7 +761,7 @@ static void copy_gap_watch(DemuxArgs *d, int64_t now)
                 ps->hs_real  = 0;
                 ps->dup_real = atomic_load_explicit(&g_dup_out_us, memory_order_relaxed);
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] copy #%d (%s) absent since the start — silent frames from the "
-                       "video's start until its first packet\n", ps->in_index,
+                       "video's start until its first packet\n", copy_no(ps),
                        ps->cname);
             }
         }
@@ -789,12 +801,12 @@ static void copy_gap_watch(DemuxArgs *d, int64_t now)
         if (!ps->fill_n) {
             ps->fill_cls_seq0 = atomic_load_explicit(&g_rj_cls_seq, memory_order_acquire);
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] copy #%d (%s) gap fill: no usable packets for %.1f s while video "
-                   "flows — silent frames (PTV_NO_COPY_GAPFILL=1 disables)\n", ps->in_index,
+                   "flows — silent frames (PTV_NO_COPY_GAPFILL=1 disables)\n", copy_no(ps),
                    ps->cname, (now - FFMAX(ps->arr_wc, d->v_flow_since_us)) / 1e6);
         }
         ps->fill_n  += n;
         ps->fill_end = cur;
-        atomic_store_explicit(&g_cfill_idx[pi], ps->in_index, memory_order_relaxed);
+        atomic_store_explicit(&g_cfill_idx[pi], copy_no(ps), memory_order_relaxed);
         atomic_store_explicit(&g_cfill_us[pi], av_rescale_q((int64_t)ps->fill_n * ps->sil_dur, ps->in_tb,
                                                             AV_TIME_BASE_Q), memory_order_relaxed);
     }
@@ -1932,6 +1944,8 @@ static int video_take_over(DemuxArgs *d, int si)
 }
 
 static void decl_reconcile(DemuxArgs *d);
+static int decl_member(const DemuxArgs *d, int si);
+static void open_grow(DemuxArgs *d, int top);
 
 /* T-506: does a decoder open for this stream? Asked before a single input's bind is committed: the decode thread opens the
  * real one later and could only report a failure (the channel would stay on its bars for good) */
@@ -1948,22 +1962,28 @@ static int video_decoder_opens(const AVStream *st)
     return ret;
 }
 
-/* 2.4.1 T-554: does stream st suit a copy that was planned from the saved layout and waits? 0 = no: another codec or language
- * is another track. The same role and the same PID decide between two that do */
+/* 2.4.1 T-554: does stream st suit a copy that was planned from the saved layout and waits? 0 = no: another codec, language or
+ * role is another track. The same PID, then the same channels decide between two that do */
 static int want_score(const PassStream *ps, const AVStream *st)
 {
     const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
     const int roles = AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_COMMENT |
                       AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_DUB;
+    const int ch = st->codecpar->ch_layout.nb_channels;
     if (!ps->want_type || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
-        (int)st->codecpar->codec_id != ps->want_id || strcmp(lg ? lg->value : "", ps->want_lang))
+        (int)st->codecpar->codec_id != ps->want_id || strcmp(lg ? lg->value : "", ps->want_lang) ||
+        (st->disposition ^ ps->want_disp) & roles)
         return 0;
-    return 1 + 2 * ((st->disposition & roles) == (ps->want_disp & roles)) + 4 * (st->id == ps->want_pid);
+    return 1 + 2 * (ps->want_type != AVMEDIA_TYPE_AUDIO || (ch && ps->want_ch && (ch > 2) == (ps->want_ch > 2))) +
+           4 * (st->id == ps->want_pid);
 }
 
 static void want_take(DemuxArgs *d, int pi, int si)
 {
     const AVStream *st = d->ifmt->streams[si];
+    if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && d->wrap_last[si] == AV_NOPTS_VALUE && d->vstream >= 0 &&
+        d->wrap_last[d->vstream] != AV_NOPTS_VALUE)
+        audio_seed(d, si);                         /* born after the join: the program clock's state, before its first packet */
     pass_lock_take(d);                             /* the master scans in_index under it */
     d->pass[pi].in_index = si;
     d->pass[pi].in_tb    = st->time_base;
@@ -1972,10 +1992,11 @@ static void want_take(DemuxArgs *d, int pi, int si)
            avcodec_get_name(st->codecpar->codec_id), d->pass[pi].want_lang[0] ? d->pass[pi].want_lang : "-", pi);
 }
 
-/* one stream: the waiting copy it suits best takes it. 1 = taken */
+/* one stream, at its first packet: the waiting copy it suits best takes it. Another PID with other (or unknown) channels
+ * waits for want_scan, which sees them all. 1 = taken */
 static int want_adopt(DemuxArgs *d, int si)
 {
-    int pi, sc, best = -1, bs = 0;
+    int pi, sc, best = -1, bs = 2;
     if (!d->single)
         return 0;
     for (pi = 0; pi < d->n_pass; pi++) {
@@ -1990,47 +2011,87 @@ static int want_adopt(DemuxArgs *d, int si)
     return 1;
 }
 
-/* 2.4.1 T-554: the stream (of those in mask) for track j, planned from the saved layout by an audio rule: what its rule picks
- * in the planned language and role, not one another track of the same plan has. fb: nothing there, and it is the first
- * track: the rule's main sound (it is a memory, not a declaration: a changed language must not leave the channel silent),
- * of the streams no other track is planned for, if there is one.
+/* every stream of the source's programme for every copy that still waits, the best pair first: at the join, and once a second
+ * (a language or a role can come with a later PMT, on a stream that is long followed; a reopen can bring one back) */
+static void want_scan(DemuxArgs *d)
+{
+    AVFormatContext *f = d->ifmt;
+    int nb = FFMIN((int)f->nb_streams, d->nb_streams_cap), pi, si, j;
+    if (!d->single)
+        return;
+    for (;;) {
+        int bp = -1, bsi = -1, bs = 0;
+        for (pi = 0; pi < d->n_pass; pi++) {
+            if (!d->pass[pi].want_type || d->pass[pi].in_index >= 0)
+                continue;
+            for (si = 0; si < nb; si++) {
+                int sc = want_score(&d->pass[pi], f->streams[si]);
+                for (j = 0; j < d->n_pass && sc > bs; j++)
+                    if (d->pass[j].in_index == si)
+                        sc = 0;
+                if (sc > bs && decl_member(d, si))
+                    bp = pi, bsi = si, bs = sc;
+            }
+        }
+        if (bp < 0)
+            return;
+        want_take(d, bp, bsi);
+        if (bsi >= d->nb_streams_open)
+            open_grow(d, bsi);
+    }
+}
+
+/* 2.4.1 T-554: the stream (of those in mask) for track j, planned from the saved layout by an audio rule or a -map of several
+ * sounds: what it picks in the planned language and role, not one another track of the same -map has. fb: nothing there, and
+ * it is the first track: the main sound (it is a memory, not a declaration: a changed language must not leave the channel
+ * silent), of the streams no other track is planned for if there is one; the planned one takes over when it comes.
  * -1 = none, -2 = not such a track */
 static int plan_pick(DemuxArgs *d, AVFormatContext *f, int j, uint64_t mask, int fb)
 {
     PtvBindRule r;
     PtvBindPick pk;
-    int i;
-    if (!(d->aplan >> j & 1) || ptv_bind_parse(d->abind[j], &r) <= 0 || r.kind == PTV_BIND_PID || r.kind == PTV_BIND_INDEX)
+    const int slot = FFMAX(d->rsync_slot, 0), rule = ptv_bind_parse(d->abind[j], &r) > 0;
+    uint64_t m;
+    int i, k, role, best = -1;
+    char l[8];
+    if (!(d->aplan >> j & 1) || (rule && (r.kind == PTV_BIND_PID || r.kind == PTV_BIND_INDEX)))
         return -2;
-    if (!mask)
-        return -1;
-    {
-        uint64_t m = mask;
-        for (i = 0; i < d->n_audio; i++)
-            if (i != j && d->astream[i] >= 0 && d->astream[i] < 64 && !strcmp(d->abind[i], d->abind[j]) &&
-                !strcmp(d->aplan_lang[i], d->aplan_lang[j]) && d->aplan_role[i] == d->aplan_role[j])
-                m &= ~(1ULL << d->astream[i]);
-        if (m && ptv_bind_audio_in(f, FFMAX(d->rsync_slot, 0), &r, !d->single, m, d->aplan_lang[j], d->aplan_role[j], &pk, 1, 0) == 1)
+    for (i = 0; !rule && i < 64; i++)              /* a classic -map: only what it names */
+        if ((mask >> i & 1) && (i >= (int)f->nb_streams || avformat_match_stream_specifier(f, f->streams[i], d->abind[j]) <= 0))
+            mask &= ~(1ULL << i);
+    m = mask;
+    for (i = 0; i < d->n_audio; i++)
+        if (i != j && d->astream[i] >= 0 && d->astream[i] < 64 && d->aplan_map[i] == d->aplan_map[j] &&
+            !(d->aplan_fb >> i & 1) &&
+            !strcmp(d->aplan_lang[i], d->aplan_lang[j]) && d->aplan_role[i] == d->aplan_role[j])
+            m &= ~(1ULL << d->astream[i]);
+    if (rule) {
+        if (m && ptv_bind_audio_in(f, slot, &r, !d->single, m, d->aplan_lang[j], d->aplan_role[j], &pk, 1, 0) == 1)
             return pk.stream;
+    } else {
+        for (i = 0; i < FFMIN((int)f->nb_streams, 64); i++)
+            if ((m >> i & 1) && ptv_bind_ident(f, slot, i, l, &role) >= 0 && !strcmp(l, d->aplan_lang[j]) &&
+                role == d->aplan_role[j] && (best < 0 || f->streams[i]->id == d->aplan_pid[j]))
+                best = i;
+        if (best >= 0)
+            return best;
     }
-    if (!fb || j || (r.kind != PTV_BIND_LANGS && r.kind != PTV_BIND_MAIN))
+    if (!fb || j || !mask || (rule && r.kind != PTV_BIND_LANGS && r.kind != PTV_BIND_MAIN))
         return -1;
-    r.kind = PTV_BIND_MAIN;
-    {
-        uint64_t m = mask;
-        for (i = 0; i < FFMIN((int)f->nb_streams, 64); i++) {
-            char l[8];
-            int k, role;
-            if (!(m >> i & 1) || ptv_bind_ident(f, FFMAX(d->rsync_slot, 0), i, l, &role) < 0)
-                continue;
+    m = mask;
+    for (i = 0; i < FFMIN((int)f->nb_streams, 64); i++)
+        if ((m >> i & 1) && ptv_bind_ident(f, slot, i, l, &role) >= 0)
             for (k = 1; k < d->n_audio; k++)
                 if ((d->aplan >> k & 1) && !strcmp(d->aplan_lang[k], l) && d->aplan_role[k] == role)
                     m &= ~(1ULL << i);
-        }
-        if (m && ptv_bind_audio_in(f, FFMAX(d->rsync_slot, 0), &r, !d->single, m, NULL, 0, &pk, 1, 0) == 1)
-            return pk.stream;
-    }
-    return ptv_bind_audio_in(f, FFMAX(d->rsync_slot, 0), &r, !d->single, mask, NULL, 0, &pk, 1, 0) == 1 ? pk.stream : -1;
+    if (!rule)
+        for (i = 0, m = m ? m : mask; i < 64; i++)
+            if (m >> i & 1)
+                return i;
+    r.kind = PTV_BIND_MAIN;
+    if (m && ptv_bind_audio_in(f, slot, &r, !d->single, m, NULL, 0, &pk, 1, 0) == 1)
+        return pk.stream;
+    return ptv_bind_audio_in(f, slot, &r, !d->single, mask, NULL, 0, &pk, 1, 0) == 1 ? pk.stream : -1;
 }
 
 static int slot_bind(DemuxArgs *d)
@@ -2144,21 +2205,7 @@ static int slot_bind(DemuxArgs *d)
             atomic_store_explicit(&g_join_src_per, av_rescale(1000000, fr.den, fr.num), memory_order_release);
         if (g_decl_on)
             decl_reconcile(d);
-        for (;;) {                                   /* T-554: the planned copies, the best pair first */
-            int pi, bp = -1, bsi = -1, bs = 0;
-            for (pi = 0; pi < d->n_pass; pi++)
-                for (si = 0; si < nb; si++) {
-                    int sc = want_score(&d->pass[pi], f->streams[si]);
-                    for (j = 0; j < d->n_pass && sc > bs; j++)
-                        if (d->pass[j].in_index == si)
-                            sc = 0;
-                    if (sc > bs)
-                        bp = pi, bsi = si, bs = sc;
-                }
-            if (bp < 0)
-                break;
-            want_take(d, bp, bsi);
-        }
+        want_scan(d);                                /* T-554: the planned copies */
         for (si = 0; si < nb; si++)                  /* the declared SCTE-35 PID takes the stream already there */
             if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
                 open_seed(d, si);
@@ -2673,7 +2720,7 @@ static int standby_adopt(DemuxArgs *d, int si)
     int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (!g_standby_start || !d->single)
         return 0;
-    for (j = 0; j < d->n_audio && (d->astream[j] >= 0 || !d->abind[j][0]); j++) ;
+    for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !(d->aplan_fb >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
@@ -2690,10 +2737,12 @@ static int standby_adopt(DemuxArgs *d, int si)
     for (j = 0; j < d->n_audio; j++) {
         PtvBindRule r;
         PtvBindPick pk;
-        int pp;
-        if (d->astream[j] >= 0 || !d->abind[j][0])
+        int pp, fb = 0, was = d->astream[j];
+        if ((was >= 0 && !(d->aplan_fb >> j & 1)) || was == si || !d->abind[j][0])
             continue;
-        if ((pp = plan_pick(d, f, j, memb, now - d->sb_first[si] >= 1000000)) != -2) {   /* T-554 */
+        if ((pp = plan_pick(d, f, j, memb, 0)) != -2) {   /* T-554 */
+            if (pp == -1 && was < 0 && now - d->sb_first[si] >= 1000000)
+                pp = plan_pick(d, f, j, memb, 1), fb = 1;
             if (pp != si)
                 continue;
         } else if (ptv_bind_parse(d->abind[j], &r) > 0 ? (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX) ||
@@ -2706,8 +2755,15 @@ static int standby_adopt(DemuxArgs *d, int si)
         if (audio_bind_send(d, f, j, si) < 0)
             continue;
         n++;
-        av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d %s appeared on pid 0x%x (%s) — taken by its planned track a:%d\n",
-               slot, d->abind[j], f->streams[si]->id, avcodec_get_name(f->streams[si]->codecpar->codec_id), j);
+        d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
+        if (was >= 0) {                              /* the planned one is there: its own identity again (T-427) */
+            d->aid_set  &= ~(1u << j);
+            d->a_orphan &= ~(1u << j);
+            d->a_silent &= ~(1u << j);
+        }
+        av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d %s appeared on pid 0x%x (%s) — taken by its planned track a:%d%s\n",
+               slot, d->abind[j], f->streams[si]->id, avcodec_get_name(f->streams[si]->codecpar->codec_id), j,
+               fb ? " (not the planned language: until that comes)" : was >= 0 ? " (the planned language, instead of the stand-in)" : "");
     }
     return n > 0;
 }
@@ -3054,6 +3110,7 @@ static void ptv_src_check(DemuxArgs *d, int64_t now)
         memcpy(d->pmt_pid, pid, n * sizeof(*pid));
         break;
     }
+    want_scan(d);                                   /* T-554 */
     /* 2.2.1 T-493: a copied subtitle track follows what the source's PMT now says about it — ffmpeg updates the input
      * stream at a new PMT version (language, page ids / type, hearing impaired); the mux threads put it on the outputs.
      * Compared every check, not only at a version change: the version the bind saw may already be the new one */

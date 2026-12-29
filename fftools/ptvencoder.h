@@ -1538,7 +1538,8 @@ typedef struct PassStream {
     int        is_scte;               /* 2.0.0-pre20: SCTE-35, set at bind — the master thread's vwait_drain must not read
                                        * d->ifmt (NULL while a LOST reopen closes the input: SIGSEGV, fixture 2026-10-14) */
     int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
-    char       want_lang[8];          /* ... stream: type (0 = none planned), codec, language; then role and PID decide */
+    char       want_lang[256];        /* ... stream: type (0 = none planned), codec, language(s), role; then PID and channels decide */
+    int        want_ch, want_idx;     /* ... its channels (audio, 0 = not known); its number in the saved layout (logs) */
     const char *cname;                /* 2.0.0-pre20: codec name for the master thread's fill logs (same reason) */
     int        declared;              /* 2.2 D37: a declared track (-map d:scte35): in_index -1 = waiting for its source */
     AVStream  *ost[PTV_MAX_RUNG];     /* output stream in each muxer (fan-out) */
@@ -1857,7 +1858,8 @@ typedef struct DemuxArgs {
     char             abind[PTV_MAX_AUDIO][128];  /* ... each track's -map specifier, resolved at the bind */
     char             aplan_lang[PTV_MAX_AUDIO][8];   /* 2.4.1 T-554: planned from the saved layout: the language and role ... */
     int              aplan_role[PTV_MAX_AUDIO];      /* ... the rule picked there (aplan bit j) — it waits for these */
-    unsigned         aplan;
+    int              aplan_pid[PTV_MAX_AUDIO], aplan_map[PTV_MAX_AUDIO];   /* ... its PID; which -map made the track */
+    unsigned         aplan, aplan_fb;             /* fb bit j: another sound plays there until the planned one comes */
     char             aid_lang[PTV_MAX_AUDIO][8];  /* 2.2 T-427: a rule track's identity (relabelled language + role), from */
     int              aid_role[PTV_MAX_AUDIO];     /* ... its first bind: a re-bind stays inside it (spec D36) */
     unsigned         aid_set, a_orphan;           /* ... identity taken (bit j); nothing in its group logged (bit j) */
