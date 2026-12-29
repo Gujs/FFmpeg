@@ -5860,8 +5860,10 @@ The gain follows the law of the loudnorm filter's dynamic mode: target minus the
 integrated loudness, with short-term excursions of more than half the loudness
 range pulled back to target plus or minus half the range. The gain is updated
 every 100 ms, smoothed, and applied to the samples as they arrive, so the filter
-adds no latency and holds no audio when its input pauses. It is held while the
-input is below the relative gate. Because a sudden loud passage reaches the
+adds no latency and holds no audio when its input pauses. Below the relative gate
+only the slow baseline moves it. The integrated loudness covers the last
+@option{memory} seconds of audible sound, not the whole run, so a programme at
+another level comes to the target too. Because a sudden loud passage reaches the
 short-term loudness only gradually, the momentary loudness also caps the gain at
 once (see @option{fast}). Peaks are not limited; follow this filter with the
 alimiter filter.
@@ -5883,6 +5885,26 @@ Default value is 0.4.
 Set how far, in LU, the momentary loudness of the output may rise above the
 target plus half the loudness range before the gain is cut at once. Range is
 0 - 99. Default value is 0.
+
+@item hold
+Set how long, in seconds, the gain may not rise after such a cut. Range is
+0 - 10. Default value is 0.
+
+@item memory
+Set how much audible sound, in seconds, the integrated loudness covers. Range is
+10 - 86400. Default value is 300.
+
+@item floor
+Set the loudness, in LUFS, below which sound (silence, noise) is not measured.
+Range is -70 - -20. Default value is -50.
+
+@item slew
+Set the maximum speed, in dB per second, at which the gain follows the integrated
+loudness. It is faster in the first minute. Range is 0.001 - 100. Default value
+is 0.1.
+
+@item max_gain
+Set the maximum gain, in dB. Range is 0 - 60. Default value is 20.
 
 @item dual_mono
 Treat mono input as dual-mono, as loudnorm does. Default is false.
