@@ -2226,7 +2226,7 @@ void  ptv_regulate_stop(void);
 extern const char *g_layout_dir;          /* -layout_dir (NULL = off) */
 void  ptv_layout_input(int k, const char *url);   /* input k's address as given, before the regulator */
 void  ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, int64_t now);   /* its demux thread, 1/s */
-void  ptv_layout_cc(int k);               /* a decoded picture with real EIA-608 data */
+void  ptv_layout_frame(int k, const AVFrame *f, int cc);   /* a decoded picture; cc = with real EIA-608 data */
 int   ptv_regulate_on(int k);           /* 2.3 T-552: input k is read through a regulator */
 int   ptv_regulate_unregulated(void);   /* 2.2 T-444: inputs passing unregulated now (no clock), for the status line */
 int   ptv_regulate_seen(int k);           /* 2.4.1 T-506: input k's regulator has received data */

@@ -3575,8 +3575,8 @@ static void cc_tap_ordered(DecodeCtx *d, AVFrame *frame)
     for (k = 0; sd && k + 2 < sd->size; k += 3)   /* a valid 608 pair that is not null padding (many encoders send
                                                    * A/53 with nulls only: that is no caption carrier) */
         real += (sd->data[k] & 4) && (sd->data[k] & 3) < 2 && ((sd->data[k + 1] | sd->data[k + 2]) & 0x7f);
-    if (real && g_layout_dir)
-        ptv_layout_cc(d->hb_slot);                /* T-554: remembered with the source's layout */
+    if (g_layout_dir)
+        ptv_layout_frame(d->hb_slot, frame, real > 0);   /* T-554: its size and captions belong to the source's layout */
     if (!d->cc.on) {
         if (d->cc_off_seen < 10 && (d->cc_off_seen += real) >= 10)
             av_log(NULL, AV_LOG_WARNING, "[PTV-CC] in%d the source carries EIA-608 captions (A/53) but -cc_extract "
