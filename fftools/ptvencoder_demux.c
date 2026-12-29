@@ -1256,7 +1256,7 @@ static void track_waits(DemuxArgs *d, int j)
 }
 
 /* 2.3 T-620: open-layout stream i feeds the output (the video, a transcoded audio, a copy) */
-static int reopen_consumed(const DemuxArgs *d, int i)
+static int reopen_decoded(const DemuxArgs *d, int i)   /* the picture or a transcoded sound */
 {
     int j;
     if (i == d->vstream)
@@ -1264,6 +1264,14 @@ static int reopen_consumed(const DemuxArgs *d, int i)
     for (j = 0; j < d->n_audio; j++)
         if (d->astream[j] == i)
             return 1;
+    return 0;
+}
+
+static int reopen_consumed(const DemuxArgs *d, int i)
+{
+    int j;
+    if (reopen_decoded(d, i))
+        return 1;
     for (j = 0; j < d->n_pass; j++)
         if (d->pass[j].in_index == i)
             return 1;
@@ -1581,6 +1589,7 @@ static int mv_reopen_interrupt(void *opaque)
 }
 
 static int want_score(const PassStream *ps, const AVStream *st);
+static int in_a_pmt(const AVFormatContext *f, int si);
 
 /* copy ps is empty until its stream appears again (adopted as late-born); under the pass lock */
 static void pass_release(PassStream *ps)
@@ -1737,8 +1746,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
             goto bad;
         if (d->single && now.id != old[i].id)
             renum++;
-        if (!d->single && (extra || nb < old_nb) && now.id != old[i].id && now.id != old[i].alias && reopen_consumed(d, i))
-            goto bad;                        /* T-554: a slot back with more or fewer streams: by type alone only when what
+        if (!d->single && (extra || nb < old_nb) && now.id != old[i].id && now.id != old[i].alias && reopen_decoded(d, i))
+            goto bad;                        /* T-554: a slot back with more or fewer streams (its copies: below): by type alone only when what
                                               * it uses is on its own PIDs (else a missing sound lets the next one in) */
         if (d->single && reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) {   /* Codex fix re-check L1 */
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 copied pid 0x%x came back as pid 0x%x %s (was %s)\n", old[i].id,
@@ -1776,7 +1785,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                     continue;
                 }
                 for (pi = 0, decl = !reopen_consumed(d, (int)m); pi < d->n_pass && !decl; pi++)
-                    decl = d->pass[pi].want_type && d->pass[pi].in_index == (int)m;
+                    decl = (d->pass[pi].want_type || d->pass[pi].declared) && d->pass[pi].in_index == (int)m;
                 continue;
             }
             if (!decl && dcl)                  /* 2.3 T-543: missing audio of a declared channel — re-assigned below */
@@ -1839,11 +1848,11 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                 continue;
             reopen_shape_fill(&now, nf->streams[si]);
             if (now.codec_id == old[si].codec_id) {
-                if (now.id == old[si].id && !strcmp(now.lang, old[si].lang))
-                    continue;
-                if (ps->want_sub)
-                    other = (j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) >= 0 && j != si;
-                else
+                const int same = now.id == old[si].id && !strcmp(now.lang, old[si].lang);
+                if (ps->want_sub)            /* (one that stood in for the language asked for: back to that one) */
+                    other = (j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) >= 0 && j != si &&
+                            (!same || lang >= 0);
+                else if (!same)
                     for (j = 0; j < (int)nf->nb_streams && !other; j++)
                         other = want_score(ps, nf->streams[j]) > want_score(ps, nf->streams[si]);
                 if (!other)
@@ -1910,6 +1919,9 @@ accepted:
     }
     if (dcl)
         decl_reconcile(d);                     /* 2.3 T-543 (design step 7): before any packet of the new open */
+    for (i = 0; i < nb && !d->single; i++)     /* a cell's declared SCTE-35 PID that waits */
+        if (nf->streams[i]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && in_a_pmt(nf, i))
+            open_seed(d, i);
     d->decl_lost = 0;
     av_log(NULL, AV_LOG_WARNING,
            "[PTV-REOPEN] input '%s' re-opened after read failure (#%"PRId64") — resuming as a "
@@ -2090,6 +2102,7 @@ static int want_sub_pick(const DemuxArgs *d, const PassStream *ps, int *sure)
 static void want_take(DemuxArgs *d, int pi, int si)
 {
     const AVStream *st = d->ifmt->streams[si];
+    const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
     if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && d->wrap_last[si] == AV_NOPTS_VALUE && d->vstream >= 0 &&
         d->wrap_last[d->vstream] != AV_NOPTS_VALUE)
         audio_seed(d, si);                         /* born after the join: the program clock's state, before its first packet */
@@ -2098,7 +2111,7 @@ static void want_take(DemuxArgs *d, int pi, int si)
     d->pass[pi].in_tb    = st->time_base;
     pass_lock_give(d);
     av_log(NULL, AV_LOG_INFO, "[PTV-BIND] in%d pid 0x%x %s %s → its planned copy #%d\n", FFMAX(d->rsync_slot, 0), st->id,
-           avcodec_get_name(st->codecpar->codec_id), d->pass[pi].want_lang[0] ? d->pass[pi].want_lang : "-", pi);
+           avcodec_get_name(st->codecpar->codec_id), lg && lg->value[0] ? lg->value : "-", pi);
 }
 
 /* may stream si feed this copy (or, any = 1, a -map that names streams of every programme)? In a PMT, and a rule's in the

@@ -4455,7 +4455,7 @@ typedef struct Sel {
     int            copy_sub[PTV_MAX_PASS];       /* 2.4.1 T-554: picked by -map K:s:main, ... */
     char           copy_slang[PTV_MAX_PASS][8];  /* ... which asked for this language */
     int            copy_page[PTV_MAX_PASS];      /* ... and has it as this one of the PID's languages (a track with a label) */
-    unsigned       sub_rule;              /* 2.4.1 T-554: inputs whose subtitle a -map K:s:main picked */
+    unsigned       sub_rule, sub_main;    /* 2.4.1 T-554: inputs whose subtitle a -map K:s:main picked; that have such a -map */
     int            copy_any[PTV_MAX_PASS];       /* 2.4.1 T-554: by a classic -map: from any programme */
     int            copy_decl[PTV_MAX_PASS];      /* 2.2 D37: declared by a rule (-map d:scte35): may be absent */
     int            n_copy;
@@ -4966,12 +4966,13 @@ static int filter_size_follows(const char *name, const char *opts)
  * The graph is read as libavfilter reads it: filters with labels before and after, ',' hands on what has no label */
 static int graph_size_follows(const char *graph)
 {
-    struct { char in[256], out[256]; int prev, next, cap, v; } c[96];
+    struct { char in[256], out[256]; int prev, next, full, cap, v; } c[96];   /* full = every output has a label */
     const char *p = graph ? graph : "";
     int n = 0, i, j, t, ret = 0;
     memset(c, 0, sizeof c);
     for (p += strspn(p, " \n\t\r"); *p; n++) {
-        char *name, *opts = NULL;
+        char *name, *opts = NULL, *l;
+        int pads = 1;
         if (n == FF_ARRAY_ELEMS(c))
             return 2;
         for (t = 0; t < 2; t++) {                /* labels, the filter, labels */
@@ -4990,11 +4991,15 @@ static int graph_size_follows(const char *graph)
             if (*p == '=')
                 p++, opts = av_get_token(&p, "[],;");
             c[n].cap = filter_size_follows(name, opts);
+            pads = strcmp(name, "split") ? 1 : !opts ? 2 : atoi(opts + strcspn(opts, "0123456789"));
             c[n].v   = 2;
             av_free(name);
             av_free(opts);
         }
-        c[n].prev = n && c[n - 1].next;
+        c[n].prev = n && c[n - 1].next && !c[n - 1].full;
+        for (l = c[n].out; *l; l += strcspn(l, "]") + 1)
+            pads--;
+        c[n].full = pads <= 0;
         c[n].next = *p == ',';
         if (*p && *p != ',' && *p != ';')
             return 2;
@@ -6477,7 +6482,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 continue;
             if (ca && atoi(ca)) {            /* where they were seen before, and no subtitle is there */
                 const AVFormatContext *f = plan_fmt(&inputs[k]);
-                for (i = 0; f && i < (int)f->nb_streams; i++)
+                for (i = 0; f && i < (int)f->nb_streams && !(sel[0].sub_main >> k & 1); i++)   /* (that rule has looked) */
                     sub |= f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
                 sub |= !ptv_layout_captions(k);
                 av_log(NULL, AV_LOG_INFO, "[PTV-CC] in%d -cc_auto: %s\n", k, !sub ? "captions seen before: a teletext track" :
@@ -8610,6 +8615,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     av_log(NULL, AV_LOG_ERROR, "-map %s: malformed subtitle rule (s:main, then ,label= ,lang= )\n", mv);
                     return AVERROR(EINVAL);
                 }
+            s->sub_main |= 1U << fidx;
             si = !kfmt ? -1 : ptv_sub_main(kfmt, lay && n_input > 1 ? inputs[fidx].plan_v : fidx ? av_find_best_stream(kfmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vd, 0) :
                                                  decl_video_index(kfmt, outg), want, 0, &nl);
             if (si >= 0 && s->n_copy < PTV_MAX_PASS) {
