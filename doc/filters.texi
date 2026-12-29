@@ -5917,7 +5917,7 @@ is 3.
 @item over
 @item under
 Set how far, in LU, the loudness of one minute may stay above and below the
-target. Range is 0 - 90. Default values are 2 and 4.
+target. Range is 0 - 90. Default values are 0 and 4.
 
 @item max_gain
 Set the maximum gain, in dB. Range is 0 - 60. Default value is 20.

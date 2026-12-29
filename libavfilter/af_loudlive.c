@@ -110,7 +110,7 @@ static const AVOption loudlive_options[] = {
     { "max_gain",  "set the maximum gain (dB)",           OFFSET(max_gain),   AV_OPT_TYPE_DOUBLE, {.dbl = 20.},   0., 60., FLAGS },
     { "dual_mono", "treat mono input as dual-mono",       OFFSET(dual_mono),  AV_OPT_TYPE_BOOL,   {.i64 = 0},      0,   1,  FLAGS },
     { "loud",      "set how far above the usual level a block counts (LU)", OFFSET(loud), AV_OPT_TYPE_DOUBLE, {.dbl = 3.}, 0., 90., FLAGS },
-    { "over",      "set how far one minute may stay above the target (LU)", OFFSET(over), AV_OPT_TYPE_DOUBLE, {.dbl = 2.}, 0., 90., FLAGS },
+    { "over",      "set how far one minute may stay above the target (LU)", OFFSET(over), AV_OPT_TYPE_DOUBLE, {.dbl = 0.}, 0., 90., FLAGS },
     { "under",     "set how far one minute may stay below the target (LU)", OFFSET(under), AV_OPT_TYPE_DOUBLE, {.dbl = 4.}, 0., 90., FLAGS },
     { NULL }
 };
