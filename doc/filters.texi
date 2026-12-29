@@ -5864,7 +5864,7 @@ adds no latency and holds no audio when its input pauses. Below the relative gat
 only the slow baseline moves it. The integrated loudness covers the last
 @option{memory} seconds of audible sound, not the whole run, so a programme at
 another level comes to the target too. Loud passages count only up to
-@option{loud}, so that a long ad break does not turn the programme down, and no
+@option{loud}, so that a long ad break turns the programme down only a little, and no
 minute may stay further from the target than @option{over} and @option{under}.
 Because a sudden loud passage reaches the
 short-term loudness only gradually, the momentary loudness also caps the gain at

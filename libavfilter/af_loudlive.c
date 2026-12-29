@@ -103,11 +103,11 @@ static const AVOption loudlive_options[] = {
     { "memory",    "set how much audible sound the integrated loudness covers (s)", OFFSET(memory), AV_OPT_TYPE_DOUBLE, {.dbl = 1200.}, 60., 86400., FLAGS },
     { "floor",     "set the loudness below which sound is not measured (LUFS)", OFFSET(floor), AV_OPT_TYPE_DOUBLE, {.dbl = -50.}, -70., -20., FLAGS },
     { "slew",      "set the maximum speed of the baseline (dB/s)", OFFSET(slew), AV_OPT_TYPE_DOUBLE, {.dbl = 0.2}, 0.001, 100., FLAGS },
+    { "max_gain",  "set the maximum gain (dB)",           OFFSET(max_gain),   AV_OPT_TYPE_DOUBLE, {.dbl = 20.},   0., 60., FLAGS },
+    { "dual_mono", "treat mono input as dual-mono",       OFFSET(dual_mono),  AV_OPT_TYPE_BOOL,   {.i64 = 0},      0,   1,  FLAGS },
     { "loud",      "set how far above the usual level a block counts (LU)", OFFSET(loud), AV_OPT_TYPE_DOUBLE, {.dbl = 3.}, 0., 90., FLAGS },
     { "over",      "set how far one minute may stay above the target (LU)", OFFSET(over), AV_OPT_TYPE_DOUBLE, {.dbl = 2.}, 0., 90., FLAGS },
     { "under",     "set how far one minute may stay below the target (LU)", OFFSET(under), AV_OPT_TYPE_DOUBLE, {.dbl = 4.}, 0., 90., FLAGS },
-    { "max_gain",  "set the maximum gain (dB)",           OFFSET(max_gain),   AV_OPT_TYPE_DOUBLE, {.dbl = 20.},   0., 60., FLAGS },
-    { "dual_mono", "treat mono input as dual-mono",       OFFSET(dual_mono),  AV_OPT_TYPE_BOOL,   {.i64 = 0},      0,   1,  FLAGS },
     { NULL }
 };
 
@@ -187,7 +187,7 @@ static void update_gain(AVFilterContext *ctx)
         if (shortterm > s->floor && shortterm >= s->base - 10.) {
             double rel = s->base - shortterm + av_clipd(shortterm - s->base, -lra2, lra2);
 
-            if (rel < s->rel || momentary > s->floor)   /* no raise in a pause */
+            if (rel < s->rel || momentary > s->floor)   /* a pause is not raised above the baseline's gain */
                 s->rel += s->alpha * (rel - s->rel);
         } else if (s->rel < 0.) {   /* what a loud passage before it left */
             s->rel -= s->alpha * s->rel;
