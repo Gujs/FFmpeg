@@ -918,6 +918,7 @@ int     g_cc = 1;
 /* atomic because the "emitter thread create failed" path clears it AFTER the output threads
  * (which read it for the stats line) are already running */
 _Atomic int g_cc_on;
+_Atomic int64_t g_cc_real;
 static int g_data_refused;   /* a data copy was refused (whitelist, 1.2.1-pre1): keeps the
                              * "passthrough N stream(s)" narration printed even when the
                              * EIT was the ONLY data stream (n_pass == 0) */
@@ -3570,12 +3571,14 @@ static void cc_pend_add(DecodeCtx *d, const AVPacket *pkt)
  * RAV / RAV_Espanol at a mass restart ran without teletext); the log names the channels to pin */
 static void cc_tap_ordered(DecodeCtx *d, AVFrame *frame)
 {
-    const AVFrameSideData *sd = g_layout_dir || (!d->cc.on && d->cc_off_seen < 10) ?
+    const AVFrameSideData *sd = g_layout_dir || g_decl_on || (!d->cc.on && d->cc_off_seen < 10) ?
                                 av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC) : NULL;
     int k, real = 0;
     for (k = 0; sd && k + 2 < sd->size; k += 3)   /* a valid 608 pair that is not null padding (many encoders send
                                                    * A/53 with nulls only: that is no caption carrier) */
         real += (sd->data[k] & 4) && (sd->data[k] & 3) < 2 && ((sd->data[k + 1] | sd->data[k + 2]) & 0x7f);
+    if (g_decl_on && real)
+        atomic_fetch_add_explicit(&g_cc_real, 1, memory_order_relaxed);
     if (g_layout_dir)
         ptv_layout_frame(d->hb_slot, frame, real > 0);   /* T-554: its size and captions belong to the source's layout */
     if (!d->cc.on) {

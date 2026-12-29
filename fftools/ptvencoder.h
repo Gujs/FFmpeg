@@ -1721,7 +1721,7 @@ typedef struct DemuxArgs {
     int64_t               decl_warn_wc;   /* 2.3 T-543: last [PTV-DECL] DEGRADED/MISMATCH line (once a minute; 0 = ok) */
     int                   decl_pending;   /* 2.3 T-543: declared tracks waiting for their language (silent / filled) */
     int64_t               decl_cc_n, decl_cc_wc;   /* 2.4.1 T-559: pictures with caption data at the last change, and when */
-    char                  decl_unused[80];         /* 2.4.1 T-559: the undeclared languages last named in the log */
+    char                  decl_unused[260];         /* 2.4.1 T-559: the undeclared languages last named in the log */
     uint64_t              a_seeded;       /* 2.3 T-543: audio streams given the video's clock state, no packet of their own
                                            * yet (their wrap_wall_last is the video's: not evidence of arrival) */
     uint64_t              reopen_new;     /* 2.3 T-620: audio streams NEW inside the open range, found by a reopen (T-484 candidates) */
@@ -2428,6 +2428,7 @@ extern _Atomic int g_cc_on;
  * The triple a53/caps/keep is the diagnostic: a53=0 means the SOURCE carries no captions,
  * a53>0 with caps=0 means the extraction itself is producing nothing, and a keep= that stops
  * advancing means the tap or the emitter is wedged. */
+extern _Atomic int64_t g_cc_real;        /* 2.4.1 T-559 (-audio_langs): ... with a real 608 pair, not only null padding */
 extern _Atomic int64_t g_cc_a53;         /* decoded frames carrying A53 CC side data */
 extern _Atomic int64_t g_cc_caps;        /* caption pages emitted (text-bearing ONLY) */
 extern _Atomic int64_t g_cc_erase;
