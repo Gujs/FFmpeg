@@ -2237,7 +2237,8 @@ void  ptv_regulate_stop(void);
 extern const char *g_layout_dir;          /* -layout_dir (NULL = off) */
 extern int         g_plan_only;           /* PTV_PLAN_ONLY=1: say what the outputs would be from the saved layouts, open nothing */
 const char *ptv_layout_token(void);       /* the status line's " layout=...", "" = nothing to say */
-void  ptv_plan_arm(unsigned late, char **argv, const char *sig);   /* a start without these inputs: its outputs are checked later */
+extern char      **g_plan_argv;           /* this run's command */
+void  ptv_plan_arm(unsigned late, const char *sig, const char *live);   /* a start without these inputs: its outputs are checked later */
 AVFormatContext *ptv_layout_load(int k, int *best, int *restart);   /* the saved layout as a context never opened; NULL = none */
 void  ptv_layout_input(int k, const char *url);   /* input k's address as given, before the regulator */
 void  ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, int64_t now);   /* its demux thread, 1/s */

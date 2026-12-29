@@ -218,9 +218,14 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
              * lies before the anchor and D puts it on the output; the label test dropped every cue from then on) */
             int64_t ts  = out->dts != AV_NOPTS_VALUE ? out->dts : out->pts;
             int64_t lbl = ts != AV_NOPTS_VALUE ? av_rescale_q(ts, d->pass[pi].in_tb, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
+            int first = 0;
             hs_used = ptv_pmap_us(lbl);
-            if (g_standby_start && d->pass[pi].gated && lbl != AV_NOPTS_VALUE &&
-                (d->pass[pi].start_fill || d->pass[pi].last_dts == AV_NOPTS_VALUE) &&
+            if (g_standby_start && d->pass[pi].gated && lbl != AV_NOPTS_VALUE) {
+                pass_lock_take(d);                   /* the master's silence writes them */
+                first = d->pass[pi].start_fill || d->pass[pi].last_dts == AV_NOPTS_VALUE;
+                pass_lock_give(d);
+            }
+            if (first &&
                 lbl < atomic_load_explicit(&g_join_src_us, memory_order_acquire)) {   /* T-554: never over the bars */
                 av_packet_free(&out);
                 return 0;
@@ -1695,13 +1700,13 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
      * their packets) — the mapped ones carry on. Only when the ones there before keep their PIDs: a renumber AND new
      * streams together could put a new track at a mapped index (stays RESHAPED). Was: exit 4 (~25-40 s dark) */
     if (nb > old_nb) {
-        if (!d->single)                      /* rc8 (rc7 review): a mosaic slot checks type only (no PID / language) — an */
-            goto bad;                        /* inserted audio could put another language on the slot: retried, as rc6 */
+        for (i = old_nb; i < nb && !d->single; i++)    /* rc8 (rc7 review): a mosaic slot checks type only (no PID / */
+            if (nf->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ||    /* language) — an inserted audio could */
+                nf->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)      /* put another language on the slot: */
+                goto bad;                    /* retried, as rc6. T-554: a new subtitle or data at the end harms nothing */
         extra = nb - old_nb;
         nb = old_nb;
     }
-    if (nb < old_nb && !d->single)
-        goto bad;
     /* 2.2 (spec §6 / E9): a PID renumber with the layout unchanged — the same streams in the same order, the same
      * languages, the same video codec and size — is the same source (the video moved to a new PID, a provider's mux
      * renumbered): resumed like an outage, the -map indices still point at the same content (the output PIDs are
@@ -1742,6 +1747,14 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
         for (m = nb; m < old_nb && decl; m++) {
             for (pi = 0, decl = 0; pi < d->n_pass && !decl; pi++)
                 decl = d->pass[pi].declared && d->pass[pi].in_index == (int)m;
+            if (!d->single) {                  /* T-554: a slot's planned subtitle waits for its stream (want_scan), one nobody
+                                                * uses is not missed; anything else = retried, as before */
+                for (pi = 0, decl = !reopen_consumed(d, (int)m); pi < d->n_pass && !decl; pi++)
+                    decl = d->pass[pi].want_type && d->pass[pi].in_index == (int)m;
+                for (pi = 0; pi < d->n_audio && decl; pi++)
+                    decl = d->astream[pi] != (int)m;
+                continue;
+            }
             if (!decl && dcl)                  /* 2.3 T-543: missing audio of a declared channel — re-assigned below */
                 decl = old[m].type == AVMEDIA_TYPE_AUDIO;
             for (pi = 0; pi < d->n_audio && decl; pi++)   /* T-554: a sound that is transcoded too: that track must be able to wait */
@@ -1750,7 +1763,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
         if (decl) {
             pthread_mutex_lock(&d->pass_lock);    /* T-620 re-check M3: the master scans in_index under it */
             for (pi = 0; pi < d->n_pass; pi++)
-                if (d->pass[pi].declared && d->pass[pi].in_index >= (int)nb) {
+                if ((d->pass[pi].declared || !d->single) && d->pass[pi].in_index >= (int)nb) {
                     PassStream *ps = &d->pass[pi];
                     int q;
                     ps->in_index = -1;               /* empty until the stream appears again (adopted as late-born) */
@@ -1769,8 +1782,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                 if (old[m].type == AVMEDIA_TYPE_AUDIO) miss_a++;
                 else                                   miss_d++;
             }
-            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back without %s%s%s (%u of %u streams) — %s\n",
-                   miss_d ? "its declared copies (SCTE-35, subtitles)" : "", miss_d && miss_a ? " and " : "",
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back without %s%s%s (%u of %u streams) — %s\n",
+                   FFMAX(d->rsync_slot, 0), miss_d ? "its declared copies (SCTE-35, subtitles)" : "", miss_d && miss_a ? " and " : "",
                    miss_a ? "declared-audio sources" : "", nb, old_nb,
                    miss_a ? "the declared tracks are assigned again, their PIDs stay" :
                             "their PIDs stay, empty until the source sends them again");
@@ -1784,6 +1797,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     }
     if (nb < old_nb) {
         int64_t now = av_gettime_relative();
+        if (!d->single)
+            goto bad;
         if (!d->short_wc) {
             d->short_wc = now;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back incomplete (%u of %u streams, the ones there as "
@@ -1989,6 +2004,11 @@ static int video_decoder_opens(const AVStream *st)
     return ret;
 }
 
+static const char *no_und(const char *l)             /* no language and "und" are the same thing */
+{
+    return l && strcmp(l, "und") ? l : "";
+}
+
 /* 2.4.1 T-554: does stream st suit a copy that was planned from the saved layout and waits? 0 = no: another codec, language or
  * role is another track (not for ad cues: a new label on them is the same cues). The same PID, then the same channels
  * decide between two that do */
@@ -2005,7 +2025,7 @@ static int want_score(const PassStream *ps, const AVStream *st)
     if (ps->want_any == 2)                         /* pinned to its PID, whatever it carries */
         return st->id == ps->want_pid ? 7 : 0;
     if (ps->want_id != AV_CODEC_ID_SCTE_35 &&
-        (strcmp(lg ? lg->value : "", ps->want_lang) || (st->disposition ^ ps->want_disp) & roles))
+        (strcmp(no_und(lg ? lg->value : NULL), no_und(ps->want_lang)) || (st->disposition ^ ps->want_disp) & roles))
         return 0;
     return 1 + 2 * (ps->want_type != AVMEDIA_TYPE_AUDIO || (ch && ps->want_ch && (ch > 2) == (ps->want_ch > 2))) +
            4 * (st->id == ps->want_pid);

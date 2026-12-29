@@ -4886,7 +4886,8 @@ static AVRational  g_sb_fps, g_sb_sar = { 1, 1 };
  * never an input's own context */
 static AVFormatContext *g_plan_fmt;
 static AVStream        *g_plan_vst;              /* its picture */
-static char           **g_argv;                  /* this run's command, for the process that is asked for the plan */
+static struct { int set, fo; AVRational r; } g_plan_live[PTV_MAX_INPUT];   /* in the process that is asked for the plan: the
+                                                  * inputs its parent saw live at the start, with the rate and field order it saw */
 static AVFormatContext *plan_fmt(const Input *in)
 {
     return in->ifmt ? in->ifmt : in->plan;
@@ -5846,6 +5847,24 @@ static int is_std_rate(AVRational r, double tol)
     return 0;
 }
 
+static AVRational slot_rate(const AVStream *st)
+{
+    return st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
+}
+
+/* its field order: the first live slot's, with none live the first saved layout's */
+static enum AVFieldOrder mosaic_fo(const Input *in, int n)
+{
+    int k;
+    for (k = 0; k < n; k++)
+        if (in[k].vist || g_plan_live[k].set)
+            return in[k].vist ? in[k].vist->codecpar->field_order : g_plan_live[k].fo;
+    for (k = 0; k < n; k++)
+        if (in[k].plan)
+            return in[k].plan->streams[in[k].plan_v]->codecpar->field_order;
+    return AV_FIELD_PROGRESSIVE;
+}
+
 /* T-554: a mosaic's own rate — every tile shares one clock, so it runs at the family most live slots belong to (25 / 50 ->
  * 25, 29.97 / 59.94 / 30 / 60 -> 29.97; a tie = 29.97; no slot of either = 25; an absent slot by its saved layout), as the launcher chose it from its probe */
 static AVRational mosaic_rate(const Input *in, int n)
@@ -5855,9 +5874,9 @@ static AVRational mosaic_rate(const Input *in, int n)
         const AVStream *st = in[k].vist ? in[k].vist : in[k].plan ? in[k].plan->streams[in[k].plan_v] : NULL;
         AVRational r;
         double v;
-        if (!st) continue;
+        if (!st && !g_plan_live[k].set) continue;
         any++;
-        r = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
+        r = g_plan_live[k].set ? g_plan_live[k].r : slot_rate(st);
         v = r.num > 0 && r.den > 0 ? av_q2d(r) : 0;
         for (i = 1; i <= 2; i++) {
             pal  += fabs(v - i * 25) <= 0.6;
@@ -5897,6 +5916,16 @@ static int resolve_out_rate(const char *opt, AVRational src, enum AVFieldOrder f
     } else if (av_parse_video_rate(out, opt) < 0 || out->num <= 0) {
         return AVERROR(EINVAL);
     }
+    return 0;
+}
+
+/* T-554: does another track come from the same -map of the same input? */
+static int plan_sibling(int k, int n, const int *in, const int *map)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (i != k && in[i] == in[k] && map[i] == map[k])
+            return 1;
     return 0;
 }
 
@@ -6410,7 +6439,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         const char *rate_str = og_get(&outs->groups[0], "r");
         AVRational src_fps = !vist ? g_sb_fps : vist->avg_frame_rate.num ? vist->avg_frame_rate
                            : vist->r_frame_rate.num ? vist->r_frame_rate : (AVRational){25, 1};
-        enum AVFieldOrder fo = vist ? vist->codecpar->field_order : g_plan_vst ? g_plan_vst->codecpar->field_order : AV_FIELD_PROGRESSIVE;
+        enum AVFieldOrder fo = multiview ? mosaic_fo(inputs, n_input) : vist ? vist->codecpar->field_order : g_plan_vst ? g_plan_vst->codecpar->field_order : AV_FIELD_PROGRESSIVE;
         const char *vchain = fcomplex ? fcomplex : sel[0].vf;
         int fdeint = vchain && (strstr(vchain, "send_field") ||   /* bwdif / yadif (+ _cuda) in field mode */
                                 (strstr(vchain, "dif") && strstr(vchain, "mode=1")));
@@ -6733,7 +6762,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         a->ist_pkt_tb = ktb;
         a->slot_deferred = spec->deferred;          /* 2.0.2 T-386: silent until the slot binds */
         av_strlcpy(a->bind_spec, spec->bind_spec, sizeof a->bind_spec);
-        if (af && build_audio_filter(a, a->dec, ktb, af, sfmt) < 0) {
+        if (af && !g_plan_only && build_audio_filter(a, a->dec, ktb, af, sfmt) < 0) {
             av_log(NULL, AV_LOG_WARNING, "audio track %d filtergraph failed; plain resample\n", k);
             avfilter_graph_free(&a->afg); a->use_fg = 0;
         }
@@ -6942,16 +6971,17 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
      * written yet. See the pid_plan_* header for the rule. ---- */
     PidEnt ent[1 + PTV_MAX_AUDIO + PTV_MAX_PASS + PTV_MAX_INPUT];
     int plan_n = 0;
-    if (pidp.on) {
+    if (pidp.on || g_layout_dir) {       /* (T-554: the outputs in words need the list too) */
         int n = 0, tsonly = 1;
 
         for (r = 0; r < n_rung; r++)
             if (strcmp(rung[r].ofmt->oformat->name, "mpegts")) tsonly = 0;
-        if (!tsonly)
+        if (!tsonly && pidp.on)
             av_log(NULL, AV_LOG_WARNING,
                    "[PTV-PID] output is not mpegts — the PID plan is an MPEG-TS layout and is "
                    "skipped (use -pid_plan off to silence this)\n");
-        else {
+        pidp.on = pidp.on && tsonly;
+        if (pidp.on || g_layout_dir) {
             memset(ent, 0, sizeof ent);
             {   /* the rung's video: PID base of the video class, and mpegtsenc puts PCR on it */
                 PidEnt *e = &ent[n++];
@@ -7029,11 +7059,11 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 if (pass[k].in_index >= 0) snprintf(e->srcs, sizeof e->srcs, "in#%d:%d", pass[k].input, pass[k].in_index);
                 else                       snprintf(e->srcs, sizeof e->srcs, "in#%d:(late)", pass[k].input);
             }
-            if ((ret = pid_plan_apply(&pidp, ent, n, rung, n_rung, multiview)) < 0) goto end;
+            if (pidp.on && (ret = pid_plan_apply(&pidp, ent, n, rung, n_rung, multiview)) < 0) goto end;
             plan_n = n;
             /* 2.2 T-071: -bind_report — what this command puts on the wire, one line per output stream in PID order,
              * the same for a classic -map command and a rule-based one (the wrapper parity diff compares the two) */
-            for (k = 0; g_bind_report_us > 0 && k < n; k++) {
+            for (k = 0; g_bind_report_us > 0 && pidp.on && k < n; k++) {
                 const AVStream *os = ent[k].ost[0];
                 const AVStream *is = ent[k].in_idx >= 0 && ent[k].src_idx >= 0 && inputs[ent[k].in_idx].ifmt &&
                                      ent[k].src_idx < (int)inputs[ent[k].in_idx].ifmt->nb_streams
@@ -7064,21 +7094,32 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     if (g_plan_only || g_layout_dir) {   /* 2.4.1 T-554: the outputs in words, compared once the late source is steady */
         AVBPrint b;
         const char *graph = fcomplex ? fcomplex : sel[0].vf;
-        unsigned late = 0, cells = 0;
+        unsigned late = 0;
+        char live[512] = "";
         for (k = 0; k < n_input; k++) {
-            late  |= (unsigned)inputs[k].deferred << k;
-            cells |= (unsigned)!!plan_fmt(&inputs[k]) << k;
+            late |= (unsigned)inputs[k].deferred << k;
+            if (multiview && inputs[k].vist) {
+                const AVRational q = slot_rate(inputs[k].vist);
+                av_strlcatf(live, sizeof live, "%s%d:%d/%d:%d", *live ? "," : "", k, q.num, q.den, inputs[k].vist->codecpar->field_order);
+            }
         }
         av_bprint_init(&b, 0, AV_BPRINT_SIZE_UNLIMITED);
-        av_bprintf(&b, "rate %d/%d\ngraph %s\ncells %x\n", out_fps.num, out_fps.den, graph ? graph : "-", cells);
+        av_bprintf(&b, "rate %d/%d\ngraph %s\n", out_fps.num, out_fps.den, graph ? graph : "-");
         if (!multiview && (!graph || !strstr(graph, "scale")))      /* nothing fits the picture: its size is the output's */
             av_bprintf(&b, "size %dx%d %d:%d\n", vdec->width, vdec->height, vdec->sample_aspect_ratio.num, vdec->sample_aspect_ratio.den);
+        else if (!multiview && (strstr(graph, "=-") || strstr(graph, ":-") || strstr(graph, "iw") || strstr(graph, "ih") ||
+                                strstr(graph, "aspect_ratio"))) {   /* an output size that follows the picture's shape */
+            const AVRational sar = vdec->sample_aspect_ratio.num > 0 ? vdec->sample_aspect_ratio : (AVRational){ 1, 1 };
+            AVRational q;
+            av_reduce(&q.num, &q.den, vdec->width, vdec->height, 1 << 20);
+            av_bprintf(&b, "size shape %d:%d %d:%d\n", q.num, q.den, sar.num, sar.den);
+        }
         for (k = 0; k < plan_n; k++) {
             const AVStream *os = ent[k].ost[0];
             const AVDictionaryEntry *wl = av_dict_get(os->metadata, "language", NULL, 0);
             if (!ent[k].cls)
                 continue;
-            av_bprintf(&b, "in%d pid=%d %s %s %s disp=%x", ent[k].in_idx, os->id, pid_cls_name[ent[k].cls < PTV_PID_CLASSES ? ent[k].cls : 3],
+            av_bprintf(&b, "in%d %s=%d %s %s %s disp=%x", ent[k].in_idx, pidp.on ? "pid" : "stream", pidp.on ? os->id : os->index, pid_cls_name[ent[k].cls < PTV_PID_CLASSES ? ent[k].cls : 3],
                        avcodec_get_name(os->codecpar->codec_id), wl && wl->value[0] && strcmp(wl->value, "und") ? wl->value : "-", (unsigned)os->disposition);
             if (ent[k].cls == 1)
                 av_bprintf(&b, " %dch", os->codecpar->ch_layout.nb_channels);
@@ -7091,7 +7132,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             _exit(0);
         }
         if (late && av_bprint_is_complete(&b))
-            ptv_plan_arm(late, g_argv, b.str);
+            ptv_plan_arm(late, b.str, live);
         av_bprint_finalize(&b, NULL);
     }
     if (g_bind_report_us > 0) {        /* 2.2 T-071: -bind_report ends here, before any output is opened */
@@ -7425,10 +7466,12 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (asrc_in[k] == kk) {
                 d->audio_q[d->n_audio] = audio_q[k]; d->astream[d->n_audio] = asrc[k];
                 av_strlcpy(d->abind[d->n_audio], as[k].bind_spec, sizeof d->abind[0]);   /* 2.0.2 T-386 */
-                if (!multiview && aplan[k] >= 0 && aplan_map[k] && ptv_bind_ident(g_plan_fmt, kk, aplan[k], d->aplan_lang[d->n_audio],
+                /* (a mosaic slot with one sound takes the one its -map picks, whatever its language: its label is the slot's) */
+                if (aplan[k] >= 0 && aplan_map[k] && (!multiview || plan_sibling(k, n_audio, asrc_in, aplan_map)) &&
+                    ptv_bind_ident(inputs[kk].plan, kk, aplan[k], d->aplan_lang[d->n_audio],
                                                     &d->aplan_role[d->n_audio]) >= 0) {   /* 2.4.1 T-554 */
                     d->aplan |= 1u << d->n_audio;
-                    d->aplan_pid[d->n_audio] = g_plan_fmt->streams[aplan[k]]->id;
+                    d->aplan_pid[d->n_audio] = inputs[kk].plan->streams[aplan[k]]->id;
                     d->aplan_map[d->n_audio] = aplan_map[k];
                 }
                 d->aglobal[d->n_audio] = k;   /* pre15: global track index — keys the per-track
@@ -8608,8 +8651,20 @@ int main(int argc, char **argv)
     int mode = -1, ret, gi, hide_banner = 0;
 
     g_t_start_us = av_gettime_relative();   /* 2.0.0 [PTV-START] */
-    g_argv = argv;
+    g_plan_argv = argv;
     g_plan_only = !!getenv("PTV_PLAN_ONLY");   /* 2.4.1 T-554: asked by a running channel (plan_ask) */
+    if (g_plan_only) {                       /* nothing of the channel's: not its sockets, not its files */
+        const char *p = getenv("PTV_PLAN_LIVE");
+        int fd, k, n, d, fo;
+        for (fd = 3; fd < 4096; fd++)
+            close(fd);
+        for (; p && sscanf(p, "%d:%d/%d:%d", &k, &n, &d, &fo) == 4; p = (p = strchr(p, ',')) ? p + 1 : NULL)
+            if (k >= 0 && k < PTV_MAX_INPUT) {
+                g_plan_live[k].set = 1;
+                g_plan_live[k].fo  = fo;
+                g_plan_live[k].r   = (AVRational){ n, d };
+            }
+    }
     init_dynload();
     av_log_set_level(AV_LOG_INFO);
     g_diag = !!getenv("PTV_DIAG");
