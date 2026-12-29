@@ -8317,6 +8317,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
             for (si = 0; kfmt && si < (int)kfmt->nb_streams; si++)
                 if (kfmt->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && s->n_copy < PTV_MAX_PASS) {
                     s->copy_decl[s->n_copy] = 1;
+                    s->copy_any[s->n_copy] = 1;      /* as found here: in any programme */
                     s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = si; found = 1;
                 }
             if (!found && s->n_copy < PTV_MAX_PASS) {

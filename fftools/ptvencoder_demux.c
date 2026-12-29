@@ -1990,7 +1990,8 @@ static int video_decoder_opens(const AVStream *st)
 }
 
 /* 2.4.1 T-554: does stream st suit a copy that was planned from the saved layout and waits? 0 = no: another codec, language or
- * role is another track. The same PID, then the same channels decide between two that do */
+ * role is another track (not for ad cues: a new label on them is the same cues). The same PID, then the same channels
+ * decide between two that do */
 static int want_score(const PassStream *ps, const AVStream *st)
 {
     const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
@@ -1999,8 +2000,10 @@ static int want_score(const PassStream *ps, const AVStream *st)
                       AV_DISPOSITION_DEPENDENT | AV_DISPOSITION_KARAOKE;
     const int ch = st->codecpar->ch_layout.nb_channels;
     if (!ps->want_type || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
-        (int)st->codecpar->codec_id != ps->want_id || strcmp(lg ? lg->value : "", ps->want_lang) ||
-        (st->disposition ^ ps->want_disp) & roles)
+        (int)st->codecpar->codec_id != ps->want_id)
+        return 0;
+    if (ps->want_id != AV_CODEC_ID_SCTE_35 &&
+        (strcmp(lg ? lg->value : "", ps->want_lang) || (st->disposition ^ ps->want_disp) & roles))
         return 0;
     return 1 + 2 * (ps->want_type != AVMEDIA_TYPE_AUDIO || (ch && ps->want_ch && (ch > 2) == (ps->want_ch > 2))) +
            4 * (st->id == ps->want_pid);
@@ -4640,6 +4643,8 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
              * 2.0.0 T-093: multiview slots too (each slot is its own input) — Grid_2x2 live 2026-10-09: a slot
              * source stopped its audio while its video flowed, the slot's audio PID went dead on the wire 4.5 min
              * and sync_check restarted the mosaic (DEAD_AUDIO_TRACK). The copied-track watch stays single input. */
+            if (g_standby_start && d->single)    /* T-554: parked at the join, and nothing but video since */
+                park_drain(d, 0);
             if (g_hold_fill && g_glueclass) {
                 int64_t nw = av_gettime_relative();
                 int k;
@@ -4710,8 +4715,6 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                     if (av_thread_message_queue_send(d->audio_q[k], &fs, AV_THREAD_MESSAGE_NONBLOCK) < 0)
                         av_packet_free(&fs);
                 }
-                if (g_standby_start && d->single)    /* T-554: parked at the join, and nothing but video since */
-                    park_drain(d, 0);
                 if (g_copy_gapfill && d->single && d->n_pass && !ptv_src_holding())   /* 2.0.0-pre9.4 (T-083) */
                     copy_gap_watch(d, nw);
             }
