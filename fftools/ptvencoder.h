@@ -1754,6 +1754,7 @@ typedef struct DemuxArgs {
                                                   * site sees the same packet */
     int                   single;           /* 2.0.0-pre5: single-input run (strict reshape check, exit 4) */
     int                   tail_flushed;     /* 2.0.0-pre5: PES tails mpegts flushed at a read error, dropped */
+    int64_t               tail_br;          /* 2.4.1 T-708: ... what had been read then; more = the source delivers again */
     int64_t               src_last_vdts_raw; /* 2.0.0-pre3: last video DTS, raw 33-bit (stream tb) */
     int64_t               src_last_vwall;   /* 2.0.0-pre3: wall us of that packet */
     int                   src_classified;   /* 2.0.0-pre3: rejoin of the current hold already classified */

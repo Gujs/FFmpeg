@@ -1811,7 +1811,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
         int pi, decl = 1;
         for (m = nb; m < old_nb && decl; m++) {
             for (pi = 0, decl = 0; pi < d->n_pass && !decl; pi++)
-                decl = d->pass[pi].declared && d->pass[pi].in_index == (int)m;
+                decl = d->pass[pi].declared && (d->pass[pi].in_index == (int)m ||
+                       (d->pass[pi].want_sub && d->pass[pi].in_index < 0 &&      /* T-554: one it let go before */
+                        old[m].type == AVMEDIA_TYPE_SUBTITLE && !reopen_consumed(d, (int)m)));
             if (!d->single) {                  /* T-554: a slot's planned subtitle waits for its stream (want_scan), one nobody
                                                 * uses is not missed; anything else = retried, as before */
                 if (old[m].type == AVMEDIA_TYPE_AUDIO || old[m].type == AVMEDIA_TYPE_VIDEO) {
@@ -2105,6 +2107,18 @@ static int want_score(const PassStream *ps, const AVStream *st)
            4 * (st->id == ps->want_pid);
 }
 
+/* a subtitle of the picture's programme; that lists no picture just now (a PMT that is not complete): by the recorded PMT */
+static int want_sub_member(const DemuxArgs *d, int si)
+{
+    const AVFormatContext *f = d->ifmt;
+    unsigned i, k;
+    for (i = 0; i < f->nb_programs; i++)
+        for (k = 0; k < f->programs[i]->nb_stream_indexes; k++)
+            if ((int)f->programs[i]->stream_index[k] == d->vstream)
+                return ptv_prog_member(f, d->vstream, si);
+    return decl_member(d, si);
+}
+
 /* what -map K:s:main picks for copy ps in the source as it is now, of the codec the output has; *sure = in the language asked for,
  * or the planned one. -1 = nothing (or another copy has it; or this one carries a stream, and the
  * language asked for is not there) */
@@ -2114,7 +2128,7 @@ static int want_sub_pick(const DemuxArgs *d, const PassStream *ps, int *sure)
     int lang, j, si;
     if (!ps->want_sub ||
         (si = ptv_sub_main(d->ifmt, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) < 0 || si >= d->nb_streams_cap ||
-        (ps->in_index >= 0 && lang < 0))
+        (ps->in_index >= 0 && lang < 0) || !want_sub_member(d, si))
         return -1;
     for (j = 0; j < d->n_pass; j++)
         if (d->pass[j].in_index == si)
@@ -2198,7 +2212,7 @@ static void want_scan(DemuxArgs *d)
     int nb = FFMIN((int)f->nb_streams, d->nb_streams_cap), pi, si, j, top = -1;
     for (pi = 0; pi < d->n_pass; pi++) {           /* the PMT took it from the picture's programme: another one may still send it */
         PassStream *ps = &d->pass[pi];
-        if (!ps->want_sub || ps->in_index < 0 || ptv_prog_member(f, d->vstream, ps->in_index))
+        if (!ps->want_sub || ps->in_index < 0 || want_sub_member(d, ps->in_index))
             continue;
         av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d pid 0x%x is no longer in the programme — its copy #%d waits for "
                "another subtitle\n", FFMAX(d->rsync_slot, 0), f->streams[ps->in_index]->id, pi);
@@ -3568,9 +3582,18 @@ void *demux_thread(void *arg)
          * 2.2 T-449: a mosaic slot too — kept, the tail was the slot's last arrival, so the hole measured from the
          * timeout and the timeline erased the timeout's length of it as flow (cor-3 Curiosity 2026-11-06: 1801 s of a
          * 19 h outage; the slot re-locked +1801 s and its audio never came back) */
-        if (d->reopen && d->ifmt->pb && d->ifmt->pb->error && !d->ifmt->pb->eof_reached)
-            d->ifmt->pb->error = 0;                    /* T-708: it reads again (mpegts looked for its sync over the timeout) */
+        /* 2.4.1 T-708: the error stays set in pb when the source delivers again on the same socket (the timeout fell inside a
+         * reopen's probe that then succeeded, or mpegts looked for its sync over it): every packet from then on was dropped
+         * as a tail, a mosaic cell stayed on bars until a restart. It is over once more has been read than at its first tail */
+        if (d->reopen && d->ifmt->pb && d->ifmt->pb->error && d->tail_flushed && d->ifmt->pb->bytes_read > d->tail_br) {
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d delivers again after a read timeout — %d packets from before it "
+                   "dropped\n", FFMAX(d->rsync_slot, 0), d->tail_flushed);
+            d->ifmt->pb->error = 0;
+            d->tail_flushed    = 0;
+        }
         if (d->reopen && d->ifmt->pb && d->ifmt->pb->error) {
+            if (!d->tail_flushed)
+                d->tail_br = d->ifmt->pb->bytes_read;
             d->tail_flushed++;
             memset(d->tko_ok, 0, sizeof(d->tko_ok));   /* 2.3 T-608: a dropped packet ends every label chain */
             av_packet_unref(pkt);

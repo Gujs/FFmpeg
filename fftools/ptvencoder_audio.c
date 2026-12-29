@@ -4188,7 +4188,7 @@ static void ptv_teletext_fix(AVFormatContext *ic)
         }
 }
 
-static int find_stream_info(AVFormatContext *ic)
+int ptv_find_stream_info(AVFormatContext *ic)
 {
     AVDictionary **opts;
     unsigned i, n = ic->nb_streams;
@@ -4212,17 +4212,6 @@ static int find_stream_info(AVFormatContext *ic)
         av_dict_free(&opts[i]);
     av_freep(&opts);
     ptv_teletext_fix(ic);
-    return r;
-}
-
-int ptv_find_stream_info(AVFormatContext *ic)
-{
-    int r = find_stream_info(ic);
-    /* T-708: a read error during a probe that succeeded (the source sent half a second, fell silent past the read timeout and
-     * came back) stays set in pb: the demux loop took every packet from then on for the tail of a dead source — a mosaic cell
-     * on bars until a restart. A source that is really gone fails its next read anew */
-    if (r >= 0 && ic->pb && ic->pb->error)
-        ic->pb->error = ic->pb->eof_reached = 0;
     return r;
 }
 
