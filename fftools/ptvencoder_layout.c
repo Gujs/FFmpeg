@@ -58,8 +58,11 @@ typedef struct Layout {
     int64_t  posted_wc;
     _Atomic int     gen;                         /* + 1 whenever cur or its continuity ends: an older job is void */
     _Atomic int64_t look_wc;                     /* the last look (packets arrive) */
-    _Atomic int     cc_n;                        /* pictures with real EIA-608 data since the last post */
+    _Atomic int     cc_n;                        /* pictures with real EIA-608 data since the file last got that */
     _Atomic int64_t geom, sar;                   /* the last decoded picture: width << 32 | height; num << 32 | den (0 = none) */
+    _Atomic int64_t geom_wc;                     /* ... when */
+    const void *bf, *bst;                        /* the bound video: its context and stream ... */
+    int64_t    bind_wc;                          /* ... since: only pictures decoded 2 s later are its own (the queues) */
     AVRational fps, rfps;                        /* the bound video's last known rates (a PID born later has none) */
     _Atomic int     again;                       /* gen + 1 of the change whose write failed: the next post is one again */
     /* the job, under g_lk */
@@ -172,11 +175,13 @@ static int line_num(const char *line, int len, const char *key, int max)
 /* a date as strftime wrote it, to the end of its line */
 static int is_day(const char *p)
 {
-    int i;
+    int i, m, d;
     for (i = 0; i < 10; i++)
         if (i == 4 || i == 7 ? p[i] != '-' : !av_isdigit(p[i]))
             return 0;
-    return p[10] == '\n';
+    m = atoi(p + 5);
+    d = atoi(p + 8);
+    return p[10] == '\n' && m >= 1 && m <= 12 && d >= 1 && d <= 31;
 }
 
 /* the sounds this run does not know (ch=0 / rate=0) take each missing value from the file's line of the same PID, type
@@ -268,7 +273,7 @@ static int layout_store(int k, char *body, int change, int cc, int gen)
     struct stat sb = { 0 };
     struct tm tm;
     time_t now;
-    int fd, have, n, gone = 0, done = 0, ret = 0;
+    int fd, have, n, gone = 0, done = 0, in_file = 0, ret = 0;
 
     snprintf(path, sizeof path, "%s/%s", g_layout_dir, l->name);         /* the lengths: ptv_layout_input() */
     snprintf(tmp, sizeof tmp, "%s/.%s.tmp", g_layout_dir, l->name);
@@ -306,8 +311,10 @@ static int layout_store(int k, char *body, int change, int cc, int gen)
     if (!have)
         why = "saved";
     else if (!strcmp(old, new)) {
-        if (now - sb.st_mtime < 86400 && now >= sb.st_mtime)
+        if (now - sb.st_mtime < 86400 && now >= sb.st_mtime) {
+            in_file = 1;
             goto out;
+        }
     } else {                                     /* (the same: the daily refresh) */
         const char *a = strstr(old, "\ncaptions="), *b = strstr(new, "\ncaptions=");
         if (a && b && a - old == b - new && !strncmp(old, new, a - old))
@@ -327,8 +334,10 @@ static int layout_store(int k, char *body, int change, int cc, int gen)
         ret = AVERROR(errno);
         unlink(tmp);
     } else
-        done = 1;
+        done = in_file = 1;
 out:
+    if (cc && in_file)                           /* else the next post says it again */
+        atomic_store_explicit(&l->cc_n, 0, memory_order_relaxed);
     close(fd);                                   /* releases the lock: a log nobody reads must not hold the others */
     if (gone)
         av_log(NULL, AV_LOG_INFO, "[PTV-LAYOUT] %d file(s) not seen for 90 days deleted in %s\n", gone, g_layout_dir);
@@ -370,7 +379,8 @@ static void *layout_thread(void *arg)
 void ptv_layout_input(int k, const char *url)
 {
     static int started;
-    static const char *const q[] = { "localport=", "local_port=", "localaddr=", "sources=", "block=" };
+    static const char *const q[] = { "localport", "local_port", "localaddr", "local_rtpport", "localrtpport",
+                                     "sources", "block" };
     const char *ts = getenv("PTV_TEST_LAYOUT_S");    /* TEST-ONLY: seconds for a first file; a change takes 3 times that */
     const char *p;
     char proto[16] = "", host[1024] = "", *c;
@@ -387,12 +397,10 @@ void ptv_layout_input(int k, const char *url)
     if (strcmp(proto, "udp"))
         av_bprintf(&b, " proto=%s", proto);
     for (p = strchr(url, '?'); p; p = strchr(p, '&')) {
-        p++;
-        for (i = 0; i < FF_ARRAY_ELEMS(q); i++)
-            if (av_strstart(p, q[i], NULL)) {
-                av_bprintf(&b, " %.*s", (int)strcspn(p, "&"), p);
-                break;
-            }
+        int n = strcspn(++p, "=&");
+        for (i = 0; i < FF_ARRAY_ELEMS(q) && (n != strlen(q[i]) || strncmp(p, q[i], n)); i++) ;
+        if (i < FF_ARRAY_ELEMS(q) || memchr(p, '%', n) || memchr(p, '+', n))   /* (a name written in escapes counts too) */
+            av_bprintf(&b, " %.*s", (int)strcspn(p, "&"), p);
     }
     i = av_bprint_is_complete(&b) && strlen(url) < sizeof host;
     av_strlcpy(l->input, b.str, sizeof l->input);
@@ -431,6 +439,14 @@ void ptv_layout_frame(int k, const AVFrame *f, int cc)
     atomic_store_explicit(&g_l[k].sar, f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0 ?
                           (int64_t)f->sample_aspect_ratio.num << 32 | f->sample_aspect_ratio.den : 0, memory_order_relaxed);
     atomic_store_explicit(&g_l[k].geom, (int64_t)f->width << 32 | f->height, memory_order_relaxed);
+    atomic_store_explicit(&g_l[k].geom_wc, av_gettime_relative(), memory_order_release);
+}
+
+/* the size of the bound video's pictures as decoded, 0 = none of this very stream yet */
+static int64_t own_geom(Layout *l)
+{
+    return atomic_load_explicit(&l->geom_wc, memory_order_acquire) > l->bind_wc + 2000000 ?
+           atomic_load_explicit(&l->geom, memory_order_relaxed) : 0;
 }
 
 static int add_stream(AVBPrint *b, AVFormatContext *f, Layout *l, int si, int bound, int best)
@@ -453,13 +469,13 @@ static int add_stream(AVBPrint *b, AVFormatContext *f, Layout *l, int si, int bo
     av_bprintf(b, " disp=%d", st->disposition);
     if (p->codec_type == AVMEDIA_TYPE_VIDEO) {
         AVRational sar = av_guess_sample_aspect_ratio(f, st, NULL), fps = st->avg_frame_rate, rfps = st->r_frame_rate;
-        int64_t geom = si == bound ? atomic_load_explicit(&l->geom, memory_order_relaxed) : 0;
+        int64_t geom = si == bound ? own_geom(l) : 0;
         int64_t gsar = geom ? atomic_load_explicit(&l->sar, memory_order_relaxed) : 0;
         int w = geom ? geom >> 32 : p->width, h = geom ? (int)(geom & 0x7fffffff) : p->height;
         if (gsar)
             sar = (AVRational){ gsar >> 32, gsar & 0x7fffffff };
         if (si == bound) {                       /* a PID born after the start has no rate: the picture it took over from had */
-            if (fps.num > 0)
+            if (fps.num > 0 || rfps.num > 0)
                 l->fps = fps, l->rfps = rfps;
             fps = l->fps; rfps = l->rfps;
         }
@@ -511,6 +527,8 @@ static int layout_body(AVBPrint *b, AVFormatContext *f, Layout *l, int bound)
         if (f->streams[order[k]]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
             avcodec_find_decoder(f->streams[order[k]]->codecpar->codec_id))
             best = order[k];
+    if (best < 0)
+        return AVERROR_STREAM_NOT_FOUND;         /* no picture to remember (its PID may still run on without a PMT entry) */
     for (k = 0; k < n; k++)
         if ((ret = add_stream(b, f, l, order[k], bound, order[k] == best)) < 0)
             return ret;
@@ -522,12 +540,20 @@ void ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, 
 {
     AVBPrint b;
     Layout *l;
-    int stage, ok;
+    int stage, ret;
     if (!g_layout_dir || k < 0 || k >= PTV_MAX_INPUT || !(l = &g_l[k])->name[0])
         return;
+    if (vstream >= 0 && vstream < (int)f->nb_streams && (l->bf != f || l->bst != f->streams[vstream] ||
+                                                         now - v_last_wc > LAYOUT_HOLE_US)) {
+        if (l->bf != f)
+            l->fps = l->rfps = (AVRational){ 0, 1 };
+        l->bf      = f;
+        l->bst     = f->streams[vstream];
+        l->bind_wc = now;
+    }
     if (now - atomic_exchange_explicit(&l->look_wc, now, memory_order_relaxed) > LAYOUT_HOLE_US ||   /* the source was gone */
         now - v_last_wc > LAYOUT_HOLE_US || vstream < 0 || vstream >= (int)f->nb_streams ||
-        (f->streams[vstream]->codecpar->width <= 0 && !atomic_load_explicit(&l->geom, memory_order_relaxed))) {
+        (f->streams[vstream]->codecpar->width <= 0 && !own_geom(l))) {
         /* no picture (or one of unknown size): not a layout to remember */
         if (l->since_wc)
             atomic_fetch_add_explicit(&l->gen, 1, memory_order_relaxed);
@@ -535,12 +561,12 @@ void ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, 
         return;
     }
     av_bprint_init(&b, 1024, LAYOUT_BODY);
-    if (!(ok = layout_body(&b, f, l, vstream) >= 0))
+    if ((ret = layout_body(&b, f, l, vstream)) < 0 && ret != AVERROR_STREAM_NOT_FOUND)
         cannot(k, "too many streams or stream data");
-    if (!ok || !l->since_wc || strcmp(b.str, l->cur)) {
+    if (ret < 0 || !l->since_wc || strcmp(b.str, l->cur)) {
         atomic_fetch_add_explicit(&l->gen, 1, memory_order_relaxed);
         av_strlcpy(l->cur, b.str, sizeof l->cur);
-        l->since_wc = ok ? now : 0;
+        l->since_wc = ret < 0 ? 0 : now;
         l->posted   = 0;
     }
     av_bprint_finalize(&b, NULL);
@@ -548,7 +574,7 @@ void ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, 
         return;
     stage = now - l->since_wc >= g_change_us ? 2 : now - l->since_wc >= g_first_us ? 1 : 0;
     if (stage > l->posted || (stage && now - l->posted_wc >= g_again_us)) {
-        int cc = atomic_exchange_explicit(&l->cc_n, 0, memory_order_relaxed) >= 10;
+        int cc = atomic_load_explicit(&l->cc_n, memory_order_relaxed) >= 10;
         int gen = atomic_load_explicit(&l->gen, memory_order_relaxed);
         int change = stage == 2 && (l->posted < 2 || atomic_exchange_explicit(&l->again, 0, memory_order_relaxed) == gen + 1);
         pthread_mutex_lock(&g_lk);
