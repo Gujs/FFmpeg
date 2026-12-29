@@ -58,6 +58,7 @@
 
 #define LAYOUT_MAX      16384                    /* bytes of one file, the reader's limit */
 #define LAYOUT_BODY     14000                    /* its stream lines */
+#define LAYOUT_MARKS    1600                     /* its restart= lines: more channels than one source has */
 #define LAYOUT_EXPIRE_S (90 * 86400LL)
 #define LAYOUT_HOLE_US  10000000                 /* a longer hole in the video or the whole source starts the 60 s again */
 #define LAYOUT_PRE      "ptv_"
@@ -101,6 +102,7 @@ static pthread_cond_t  g_lc = PTHREAD_COND_INITIALIZER;
 static int64_t         g_first_us = 60000000, g_change_us = 600000000, g_again_us = 3600000000LL, g_batch_us = 180000000;
 /* the corrective restart; the writer thread's own after ptv_plan_arm() */
 char                 **g_plan_argv;              /* this run's command (main) */
+static char           *g_plan_held;              /* the inputs of its saved layouts, as g_plan_live */
 static char           *g_plan_sig, *g_plan_live; /* what this run puts out, one line per fact; its inputs live at the start */
 static unsigned        g_plan_late, g_plan_saved, g_plan_new, g_plan_odd;   /* inputs missing at the start; of them, those saved
                                                   * since; of those, the ones that carry something else than this run was built
@@ -348,7 +350,7 @@ static int layout_store(int k, char *body, int change, int cc, int gen, int *sav
     static int expired;
     static char old[LAYOUT_MAX], new[LAYOUT_MAX];    /* the writer thread's own */
     Layout *l = &g_l[k];
-    char path[1200], tmp[1200], lock[1200], day[16] = "-", keep[256] = "", *oc;
+    char path[1200], tmp[1200], lock[1200], day[16] = "-", keep[LAYOUT_MARKS] = "", *oc;
     const char *why = NULL;                      /* what the log says, once the lock is free */
     struct stat sb = { 0 };
     struct tm tm;
@@ -435,8 +437,8 @@ out:
  * another layout there since */
 static int layout_mark(int k)
 {
-    static char buf[LAYOUT_MAX + 320];
-    char keep[256];
+    static char buf[LAYOUT_MAX + LAYOUT_MARKS + 64];
+    char keep[LAYOUT_MARKS];
     Layout *l = &g_l[k];
     char path[1200], tmp[1200], lock[1200], *p;
     struct stat sb = { 0 };
@@ -473,12 +475,13 @@ static int layout_mark(int k)
 }
 
 /* the same command as a process of its own that only says what its outputs would be, from the saved layouts; its text in
- * buf, or an error */
-static int plan_ask(char *buf, int sz)
+ * buf, or an error. held: these inputs with the rate this run was built with, not their file's */
+static int plan_ask(char *buf, int sz, unsigned held)
 {
     extern char **environ;
     static char plan[] = "PTV_PLAN_ONLY=1";
-    char self[1024] = "/proc/self/exe", **env, live[600];
+    char self[1024] = "/proc/self/exe", **env, live[1100];
+    const char *h;
     posix_spawn_file_actions_t fa;
     int64_t t0 = av_gettime_relative();
     int fd[2], n = 0, ne = 0, r, st = 0, ret;
@@ -494,6 +497,9 @@ static int plan_ask(char *buf, int sz)
         return AVERROR(ENOMEM);
     memcpy(env, environ, ne * sizeof *env);
     snprintf(live, sizeof live, "PTV_PLAN_LIVE=%s", g_plan_live);
+    for (h = g_plan_held; held && *h; h += strcspn(h, ","), h += *h == ',')   /* these as this run was built */
+        if (held >> atoi(h) & 1)
+            av_strlcatf(live, sizeof live, "%s%.*s", live[14] ? "," : "", (int)strcspn(h, ","), h);
     env[ne]     = plan;
     env[ne + 1] = live;
     if (pipe(fd) < 0) {
@@ -568,12 +574,12 @@ static const char *plan_diff(const char *a, const char *b, unsigned mask, int *l
 /* a late input was saved: would its layout give other outputs? */
 static void plan_check(void)
 {
-    static char buf[32768];
-    const char *a, *b;
+    static char buf[32768], own[32768];
+    const char *a, *b, *c = buf;
     int lc;
     const unsigned mask = g_plan_new | g_plan_odd;
     int la = 0, lb = 0, all = g_plan_saved == g_plan_late;
-    int ret = mask ? plan_ask(buf, sizeof buf) : 0;    /* (all as this run was built: nothing to ask) */
+    int ret = mask ? plan_ask(buf, sizeof buf, 0) : 0;    /* (all as this run was built: nothing to ask) */
     if (ret < 0) {
         av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] cannot tell whether the outputs fit the source (%s): the run stays as it is\n",
                av_err2str(ret));
@@ -589,7 +595,9 @@ static void plan_check(void)
         g_plan_diff_wc = 0;
         return;
     }
-    ret = plan_diff(g_plan_sig, buf, g_plan_new, &lc) || plan_diff(buf, g_plan_sig, g_plan_new, &lc);
+    if (g_plan_new && g_plan_odd && plan_ask(own, sizeof own, g_plan_odd) >= 0)   /* what the new ones alone change: a mosaic's */
+        c = own;                                                                 /* rate comes from all of them */
+    ret = plan_diff(g_plan_sig, c, g_plan_new, &lc) || plan_diff(c, g_plan_sig, g_plan_new, &lc);
     av_log(NULL, AV_LOG_WARNING, "[PTV-LAYOUT] the outputs are not the ones the source gives: now '%.*s', from the source '%.*s'%s\n",
            a ? la : 1, a ? a : "-", b ? lb : 1, b ? b : "-",
            !ret ? " — right after a corrective restart for it: the run stays as it is" :
@@ -623,8 +631,9 @@ static void plan_restart(void)
     _exit(5);
 }
 
-/* before the threads start: this run lacks the inputs of late; sig = what it puts out, live = the inputs it has */
-void ptv_plan_arm(unsigned late, const char *sig, const char *live)
+/* before the threads start: this run lacks the inputs of late; sig = what it puts out, live = the inputs it has, held =
+ * those of its saved layouts */
+void ptv_plan_arm(unsigned late, const char *sig, const char *live, const char *held)
 {
     int k;
     for (k = 0; k < PTV_MAX_INPUT; k++)
@@ -634,7 +643,7 @@ void ptv_plan_arm(unsigned late, const char *sig, const char *live)
         }
     if (!g_plan_late)
         return;
-    if (!(g_plan_sig = av_strdup(sig)) || !(g_plan_live = av_strdup(live))) {
+    if (!(g_plan_sig = av_strdup(sig)) || !(g_plan_live = av_strdup(live)) || !(g_plan_held = av_strdup(held))) {
         for (k = 0; k < PTV_MAX_INPUT; k++)
             atomic_store_explicit(&g_l[k].late, 0, memory_order_relaxed);
         g_plan_late = 0;
@@ -1032,7 +1041,7 @@ AVFormatContext *ptv_layout_load(int k, int *best, int *restart)
 {
     Layout *l;
     AVFormatContext *f = NULL;
-    char path[1200], others[256], *buf, *w;
+    char path[1200], others[LAYOUT_MARKS], *buf, *w;
     struct stat sb = { 0 };
     time_t now = time(NULL);
     int n, len, ret = 0;

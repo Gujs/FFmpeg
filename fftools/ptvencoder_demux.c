@@ -1580,6 +1580,18 @@ static int mv_reopen_interrupt(void *opaque)
     return atomic_load_explicit(&g_t_stop, memory_order_relaxed);   /* a mosaic slot waiting for its source blocks no -t */
 }
 
+/* copy ps is empty until its stream appears again (adopted as late-born); under the pass lock */
+static void pass_release(PassStream *ps)
+{
+    int q;
+    ps->in_index = -1;
+    for (q = 0; q < ps->npark; q++)
+        av_packet_free(&ps->park[q]);
+    for (q = 0; q < ps->nvwait; q++)
+        av_packet_free(&ps->vwait[q]);
+    ps->npark = ps->nvwait = 0;
+}
+
 static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
 {
     AVFormatContext *nf = NULL;
@@ -1773,16 +1785,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
         if (decl) {
             pthread_mutex_lock(&d->pass_lock);    /* T-620 re-check M3: the master scans in_index under it */
             for (pi = 0; pi < d->n_pass; pi++)
-                if ((d->pass[pi].declared || !d->single) && d->pass[pi].in_index >= (int)nb) {
-                    PassStream *ps = &d->pass[pi];
-                    int q;
-                    ps->in_index = -1;               /* empty until the stream appears again (adopted as late-born) */
-                    for (q = 0; q < ps->npark; q++)
-                        av_packet_free(&ps->park[q]);
-                    for (q = 0; q < ps->nvwait; q++)
-                        av_packet_free(&ps->vwait[q]);
-                    ps->npark = ps->nvwait = 0;
-                }
+                if ((d->pass[pi].declared || !d->single) && d->pass[pi].in_index >= (int)nb)
+                    pass_release(&d->pass[pi]);
             pthread_mutex_unlock(&d->pass_lock);
             for (pi = 0; pi < d->n_audio && !dcl; pi++)
                 if (d->astream[pi] >= (int)nb)
@@ -1822,6 +1826,18 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     if (renum)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with %d of its %u streams on new PIDs, the layout unchanged — "
                "resumed (the same source renumbered)\n", renum, nb);
+    if (!d->single)                          /* T-554: a cell's copy whose stream is of another codec now: never into its track */
+        for (i = 0; i < d->n_pass; i++) {
+            const int si = d->pass[i].in_index;
+            if (si < 0 || si >= (int)nb || nf->streams[si]->codecpar->codec_id == old[si].codec_id)
+                continue;
+            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d copied pid 0x%x came back as %s (was %s) — its PID stays, empty until the "
+                   "source sends one again\n", FFMAX(d->rsync_slot, 0), nf->streams[si]->id,
+                   avcodec_get_name(nf->streams[si]->codecpar->codec_id), avcodec_get_name(old[si].codec_id));
+            pthread_mutex_lock(&d->pass_lock);
+            pass_release(&d->pass[i]);
+            pthread_mutex_unlock(&d->pass_lock);
+        }
 accepted:
     if (extra || resized)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back reshaped%s%s — rejoined in-process: the mapped streams carry "
@@ -2018,13 +2034,13 @@ static int video_decoder_opens(const AVStream *st)
  * role is another track (not for ad cues: a new label on them is the same cues). The same PID, then the same channels
  * decide between two that do */
 static int want_score(const PassStream *ps, const AVStream *st)
-{
+{   /* (a -map K:s:main has a rule of its own: want_sub_pick) */
     const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
     const int roles = AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_COMMENT |
                       AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_DUB | AV_DISPOSITION_CLEAN_EFFECTS |
                       AV_DISPOSITION_DEPENDENT | AV_DISPOSITION_KARAOKE;
     const int ch = st->codecpar->ch_layout.nb_channels;
-    if (!ps->want_type || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
+    if (!ps->want_type || ps->want_sub || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
         (int)st->codecpar->codec_id != ps->want_id)
         return 0;
     if (ps->want_any == 2)                         /* pinned to its PID, whatever it carries */
@@ -2034,6 +2050,23 @@ static int want_score(const PassStream *ps, const AVStream *st)
         return 0;
     return 1 + 2 * (ps->want_type != AVMEDIA_TYPE_AUDIO || (ch && ps->want_ch && (ch > 2) == (ps->want_ch > 2))) +
            4 * (st->id == ps->want_pid);
+}
+
+/* what -map K:s:main picks for copy ps in the source as it is now, of the codec the output has; *sure = in the language asked for,
+ * or the planned one. -1 = nothing (or another copy has it) */
+static int want_sub_pick(const DemuxArgs *d, const PassStream *ps, int *sure)
+{
+    const AVDictionaryEntry *lg;
+    int lang, j, si;
+    if (!ps->want_sub || ps->in_index >= 0 ||
+        (si = ptv_sub_main(d->ifmt, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) < 0 || si >= d->nb_streams_cap)
+        return -1;
+    for (j = 0; j < d->n_pass; j++)
+        if (d->pass[j].in_index == si)
+            return -1;
+    lg = av_dict_get(d->ifmt->streams[si]->metadata, "language", NULL, 0);
+    *sure = lang >= 0 || !strcmp(no_und(lg ? lg->value : NULL), no_und(ps->want_lang));
+    return si;
 }
 
 static void want_take(DemuxArgs *d, int pi, int si)
@@ -2074,8 +2107,13 @@ static int want_adopt(DemuxArgs *d, int si)
     AVFormatContext *f = d->ifmt;
     int pi, sc, i, best = -1, bs = 2;
     for (pi = 0; pi < d->n_pass; pi++) {
+        int sure;
         if (d->pass[pi].in_index == si)
             return 0;                              /* one stream, one output */
+        if (want_sub_pick(d, &d->pass[pi], &sure) == si && sure) {
+            want_take(d, pi, si);
+            return 1;
+        }
         if ((sc = want_score(&d->pass[pi], f->streams[si])) <= bs || !want_member(d, d->pass[pi].want_any, si))
             continue;
         for (i = 0; f->streams[si]->id != d->pass[pi].want_pid && i < (int)f->nb_streams; i++)
@@ -2114,6 +2152,20 @@ static void want_scan(DemuxArgs *d)
             break;
         want_take(d, bp, bsi);
         top = FFMAX(top, bsi);
+    }
+    for (pi = 0; pi < d->n_pass; pi++) {           /* a cell's one subtitle: another language when its own has not come in 3 s */
+        PassStream *ps = &d->pass[pi];
+        int sure = 0;
+        const int64_t now = av_gettime_relative();
+        if ((si = want_sub_pick(d, ps, &sure)) < 0)
+            ps->want_sub_wc = 0;
+        else if (!sure && (!ps->want_sub_wc || now - ps->want_sub_wc < 3000000))
+            ps->want_sub_wc = ps->want_sub_wc ? ps->want_sub_wc : now;
+        else {
+            ps->want_sub_wc = 0;
+            want_take(d, pi, si);
+            top = FFMAX(top, si);
+        }
     }
     if (top >= d->nb_streams_open)                 /* after the pairs are made: it looks at the streams in between too */
         open_grow(d, top);
@@ -2179,7 +2231,7 @@ static int slot_bind(DemuxArgs *d)
     struct Input *in = d->in;
     AVFormatContext *f = in->ifmt;
     int nb = f->nb_streams, si, j, vs;
-    int cap = g_decl_on || d->single ? FFMAX(nb + PTV_STREAM_SLACK_DECL, 64) : nb + PTV_STREAM_SLACK;   /* 2.2: room for adopted streams (as at a live start) */
+    int cap = FFMAX(nb + PTV_STREAM_SLACK_DECL, 64);   /* room for the streams born after the join: a planned sound may be the last */
     uint64_t memb, dec, any = 0;
 
     vs = standby_video(in);                          /* (the acquire accepted the source for this very stream) */

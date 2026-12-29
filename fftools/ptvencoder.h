@@ -1540,6 +1540,9 @@ typedef struct PassStream {
     int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
     char       want_lang[256];        /* ... stream: type (0 = none planned), codec, language(s), role; then PID and channels decide */
     int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's; 2 = only its PID */
+    int        want_sub;              /* ... picked by -map K:s:main: that rule again, in ... */
+    char       want_sub_lang[8];      /* ... this language, else the first one after 3 s (since want_sub_wc) */
+    int64_t    want_sub_wc;
     int        want_ch, want_idx;     /* ... its channels (audio, 0 = not known); its number in the saved layout (logs) */
     const char *cname;                /* 2.0.0-pre20: codec name for the master thread's fill logs (same reason) */
     int        declared;              /* 2.2 D37: a declared track (-map d:scte35): in_index -1 = waiting for its source */
@@ -2238,7 +2241,7 @@ extern const char *g_layout_dir;          /* -layout_dir (NULL = off) */
 extern int         g_plan_only;           /* PTV_PLAN_ONLY=1: say what the outputs would be from the saved layouts, open nothing */
 const char *ptv_layout_token(void);       /* the status line's " layout=...", "" = nothing to say */
 extern char      **g_plan_argv;           /* this run's command */
-void  ptv_plan_arm(unsigned late, const char *sig, const char *live);   /* a start without these inputs: its outputs are checked later */
+void  ptv_plan_arm(unsigned late, const char *sig, const char *live, const char *held);   /* a start without these inputs: its outputs are checked later */
 int   ptv_layout_captions(int k);
 void  ptv_layout_unused(int k);          /* ptv_layout_load's result is not what this run is built from */
 AVFormatContext *ptv_layout_load(int k, int *best, int *restart);   /* the saved layout as a context never opened; NULL = none */
@@ -2286,6 +2289,7 @@ int ptv_bind_ident(const AVFormatContext *f, int fidx, int si, char *lang, int *
 /* 2.3 T-543: stream si may feed a declared track (1); its relabelled, normalised language in nl ("und" = none) */
 int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4]);
 uint64_t ptv_prog_mask(const AVFormatContext *f, int vstream);
+int      ptv_sub_main(const AVFormatContext *f, int vstream, const char *want, int codec, int *lang);
 int standby_video(const Input *in);                /* 2.4.1 T-506 */
 int ptv_prog_member(const AVFormatContext *f, int vstream, int si);
 /* 2.2: -ladder (ptvencoder_ladder.c, spec §16 step 4a): the one output block written out per rung before parsing;
