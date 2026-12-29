@@ -2863,7 +2863,7 @@ void *output_thread(void *arg)
                             snprintf(ccs + cn, sizeof ccs - cn, " ccmux=%lld", (long long)cx);
                     }
                 }
-                char urs[48] = "";                                   /* 2.2 T-444: inputs passing unregulated (their
+                char urs[80] = "";                                   /* 2.2 T-444: inputs passing unregulated (their
                                                                       * PCR is no clock now) — shown when >0 */
                 if (ptv_regulate_unregulated() > 0)
                     snprintf(urs, sizeof urs, " unreg=%d", ptv_regulate_unregulated());
@@ -2872,6 +2872,9 @@ void *output_thread(void *arg)
                     int ds = atomic_load_explicit(&g_decl_state, memory_order_relaxed);
                     if (ds > 0 && ds < 4 && strlen(urs) + strlen(dn[ds]) < sizeof urs)
                         av_strlcat(urs, dn[ds], sizeof urs);
+                }
+                {   /* 2.4.1 T-554: a start without the source: do its outputs fit what came? (-layout_dir only) */
+                    av_strlcat(urs, ptv_layout_token(), sizeof urs);
                 }
                 av_log(NULL, AV_LOG_INFO,
                     "frame=%6"PRId64" fps=%4.1f time=%02d:%02d:%05.2f "

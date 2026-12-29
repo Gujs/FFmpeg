@@ -4886,9 +4886,10 @@ static AVRational  g_sb_fps, g_sb_sar = { 1, 1 };
  * never an input's own context */
 static AVFormatContext *g_plan_fmt;
 static AVStream        *g_plan_vst;              /* its picture */
+static char           **g_argv;                  /* this run's command, for the process that is asked for the plan */
 static AVFormatContext *plan_fmt(const Input *in)
 {
-    return in->ifmt ? in->ifmt : g_plan_fmt;
+    return in->ifmt ? in->ifmt : in->plan;
 }
 #define PTV_ACQ_SLOT    1                        /* a mosaic slot (2.0.2 T-386) */
 #define PTV_ACQ_FIRST   2                        /* -standby: the bounded look before the outputs are built */
@@ -5159,17 +5160,23 @@ static void *slot_acquire_thread(void *arg)
  * delay — a regulated slot delivers its first packet only after the delay, so a bare 3 s always expired before the
  * slots were live and started the mosaic on whichever went live first (a just-live slot then starved 4-8 ticks, ran
  * 160-320 ms deep and the T-422 rule shed it on air: measured kit28 mv04-reg8, -slot_wait 12 = 4 / 4 clean).
- * Returns the number of live slots; the others are aborted and closed (in->ifmt NULL). Draining slots get 2 s to leave their read once the start is set; one that does not (its
+ * 2.4.1 T-554: skip = the slots that are not asked now (they join later); dead = it may start with no slot live, on what
+ * the saved layouts say. Returns the number of live slots; the others are aborted and closed (in->ifmt NULL). Draining slots get 2 s to leave their read once the start is set; one that does not (its
  * source died during the wait: the read blocks until rw_timeout) is aborted and counts as not live. */
-static int mosaic_acquire(Input *inputs, int n_input)
+static int mosaic_acquire(Input *inputs, int n_input, unsigned skip, int dead)
 {
     SlotAcq sa[PTV_MAX_INPUT];
     int64_t t0 = av_gettime_relative(), now;
     int64_t wait = g_slot_wait_us > 0 ? g_slot_wait_us + g_regulate_us : 0;   /* 2.2 T-434 */
-    int all = !strcmp(g_start_on, "all"), k, live = 0;
+    int all = !strcmp(g_start_on, "all"), k, live = 0, skipped = 0;
 
     atomic_store_explicit(&g_acq_since, t0, memory_order_relaxed);
     for (k = 0; k < n_input; k++) {
+        if (skip >> k & 1) {
+            skipped++;
+            atomic_store_explicit(&inputs[k].acq_done, 1, memory_order_relaxed);
+            continue;
+        }
         sa[k] = (SlotAcq){ &inputs[k], k };
         inputs[k].acq_started = !pthread_create(&inputs[k].acq_th, NULL, slot_acquire_thread, &sa[k]);
         if (!inputs[k].acq_started)
@@ -5188,7 +5195,7 @@ static int mosaic_acquire(Input *inputs, int n_input)
             break;
         /* 2.2 T-435: a live slot reads and drops while the CUDA device is still being created (as for a late sibling),
          * so the outputs' setup after the start is all it waits unread */
-        if (dev && (live == n_input || (!all && wait > 0 && live > 0 && now - t0 >= wait)))
+        if (dev && (live + skipped == n_input || (!all && wait > 0 && (live > 0 || dead) && now - t0 >= wait)))
             break;
         ptv_acq_heartbeat();
         av_usleep(100000);
@@ -5840,15 +5847,17 @@ static int is_std_rate(AVRational r, double tol)
 }
 
 /* T-554: a mosaic's own rate — every tile shares one clock, so it runs at the family most live slots belong to (25 / 50 ->
- * 25, 29.97 / 59.94 / 30 / 60 -> 29.97; a tie = 29.97; no slot of either = 25), as the launcher chose it from its probe */
+ * 25, 29.97 / 59.94 / 30 / 60 -> 29.97; a tie = 29.97; no slot of either = 25; an absent slot by its saved layout), as the launcher chose it from its probe */
 static AVRational mosaic_rate(const Input *in, int n)
 {
-    int k, i, pal = 0, ntsc = 0;
+    int k, i, pal = 0, ntsc = 0, any = 0;
     for (k = 0; k < n; k++) {
+        const AVStream *st = in[k].vist ? in[k].vist : in[k].plan ? in[k].plan->streams[in[k].plan_v] : NULL;
         AVRational r;
         double v;
-        if (in[k].deferred || !in[k].vist) continue;
-        r = in[k].vist->avg_frame_rate.num ? in[k].vist->avg_frame_rate : in[k].vist->r_frame_rate;
+        if (!st) continue;
+        any++;
+        r = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
         v = r.num > 0 && r.den > 0 ? av_q2d(r) : 0;
         for (i = 1; i <= 2; i++) {
             pal  += fabs(v - i * 25) <= 0.6;
@@ -5858,6 +5867,8 @@ static AVRational mosaic_rate(const Input *in, int n)
     if (pal && ntsc)
         av_log(NULL, AV_LOG_WARNING, "[PTV-RATE] mosaic of %d slot(s) at 25 / 50 and %d at 29.97 / 59.94: no rate is smooth "
                "for both\n", pal, ntsc);
+    if (!any && g_sb_w)                              /* nothing known yet: -standby's */
+        return g_sb_fps;
     return ntsc && ntsc >= pal ? (AVRational){ 30000, 1001 } : (AVRational){ 25, 1 };
 }
 
@@ -6130,7 +6141,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         av_dict_set(&ins->groups[k].format_opts, "fix_teletext_pts", "0", AV_DICT_DONT_OVERWRITE);
     }
 
-    if (hwdev && strstr(hwdev, "cuda")) {             /* 2.2 T-435: the device is created while the inputs open */
+    if (hwdev && strstr(hwdev, "cuda") && !g_plan_only) {             /* 2.2 T-435: the device is created while the inputs open */
         cuda_ordinal(hwdev, g_cudadev.ord, sizeof g_cudadev.ord);
         g_cudadev.started = !pthread_create(&g_cudadev.th, NULL, cuda_dev_thread, &g_cudadev);
     }
@@ -6141,9 +6152,9 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
     }
     if (n_input == 1 && !multiview && is_net_url(inputs[0].url) && !getenv("PTV_NO_WAIT_START")) {
         av_dict_copy(&inputs[0].da.reopen_opts, ins->groups[0].format_opts, 0);
-        int lbest = -1;
+        int lbest = -1, restart = 0;
         const char *no;
-        g_plan_fmt = ptv_layout_load(0, &lbest);         /* 2.4.1 T-554: over the -standby format, where there is one */
+        g_plan_fmt = ptv_layout_load(0, &lbest, &restart);         /* 2.4.1 T-554: over the -standby format, where there is one */
         no = g_sb_w || g_plan_fmt ? standby_plan_no(outs, fcomplex, fcomplex || ptv_ladder_on(), !!g_plan_fmt, inputs[0].vspec,
                                                     sizeof inputs[0].vspec) : NULL;   /* 2.4.1 T-506 */
         if (no)
@@ -6163,10 +6174,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             inputs[0].idx      = 0;
             inputs[0].acq_mode = PTV_ACQ_FIRST;
             inputs[0].acq_t0   = av_gettime_relative();
-            ret = input_acquire_loop(&inputs[0], 0, ins->groups[0].format_opts, PTV_ACQ_FIRST);
+            if (g_plan_only || (restart && g_plan_fmt))  /* the corrective restart: the outputs come from the file just saved */
+                ret = AVERROR(EAGAIN);
+            else
+                ret = input_acquire_loop(&inputs[0], 0, ins->groups[0].format_opts, PTV_ACQ_FIRST);
             if (ret == AVERROR(EAGAIN)) {
                 g_standby_start     = 1;
                 inputs[0].deferred  = 1;
+                inputs[0].plan = g_plan_fmt;
                 if (g_plan_fmt) {
                     const AVRational a = (g_plan_vst = g_plan_fmt->streams[lbest])->avg_frame_rate, b = g_plan_vst->r_frame_rate;
                     g_sb_w   = g_plan_vst->codecpar->width;
@@ -6184,6 +6199,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                        g_plan_fmt ? "its saved layout" : "-standby");
             } else if (ret < 0)
                 goto end;
+        } else if (g_plan_only) {
+            ret = AVERROR(EINVAL); goto end;
         } else if ((ret = input_acquire(&inputs[0], 0, ins->groups[0].format_opts)) < 0) goto end;
         if (inputs[0].ifmt && g_plan_fmt) {              /* the source is there: it says what it carries */
             avformat_free_context(g_plan_fmt);
@@ -6196,12 +6213,31 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
          * every slot is live or -slot_wait expired with at least one live. Measured before (2.0.1-pre1, 2x2, slot 2's
          * source 60 s late): the whole mosaic had no output for 61.5 s; with slot 2 dead, none at all (the joined
          * parallel open blocked until the 30-min rw_timeout). PTV_NO_SLOT_WAIT=1 = the joined parallel open. */
-        int live;
+        int live, first = -1;
+        unsigned skip = 0;
         if (!g_start_on_set || !strcmp(g_start_on, "video"))
             g_start_on = "any";
         for (k = 0; k < n_input; k++)
             av_dict_copy(&inputs[k].da.reopen_opts, ins->groups[k].format_opts, 0);
-        live = mosaic_acquire(inputs, n_input);
+        /* 2.4.1 T-554: what the slots carried last; a slot whose layout was saved for this very start is built from it */
+        for (k = 0; k < n_input; k++) {
+            int restart = 0;
+            inputs[k].plan = ptv_layout_load(k, &inputs[k].plan_v, &restart);
+            if (inputs[k].plan && !plan_video_ok(inputs[k].plan->streams[inputs[k].plan_v])) {
+                avformat_free_context(inputs[k].plan);
+                inputs[k].plan = NULL;
+            }
+            if (inputs[k].plan && first < 0)
+                first = k;
+            if (g_plan_only || (inputs[k].plan && restart))
+                skip |= 1U << k;
+        }
+        live = g_plan_only ? 0 : mosaic_acquire(inputs, n_input, skip, first >= 0 || g_sb_w);
+        for (k = 0; k < n_input; k++)
+            if (inputs[k].ifmt && inputs[k].plan) {      /* it is there: it says what it carries */
+                avformat_free_context(inputs[k].plan);
+                inputs[k].plan = NULL;
+            }
         {
             const char *su = getenv("PTV_TEST_MV_SETUP_S");   /* TEST-ONLY (T-435): the output setup takes N s after the
                                                               * start while nobody reads the slots (cor-3 mass restart:
@@ -6209,30 +6245,39 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (su && atoi(su) > 0)
                 av_usleep(atoi(su) * 1000000U);
         }
-        if (!live) {
+        if (!live && first < 0 && !g_sb_w) {
             av_log(NULL, AV_LOG_ERROR, "[PTV-OUT] no slot live\n");
             ret = AVERROR(ETIMEDOUT); goto end;
         }
-        {   /* a slot not live at the start is deferred: its cell takes the first live slot's geometry */
+        {   /* a slot not live at the start is deferred: its cell takes its saved layout's geometry, else the first live
+             * slot's, else another slot's saved one, else -standby's */
             const AVCodecParameters *gp = NULL;
+            AVCodecParameters sbp = { .width = g_sb_w, .height = g_sb_h, .format = AV_PIX_FMT_YUV420P };
             AVRational gsar = { 0, 1 };
             for (k = 0; k < n_input && !gp; k++)
                 if (inputs[k].ifmt) {
                     int vs = av_find_best_stream(inputs[k].ifmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
                     if (vs >= 0) { gp = inputs[k].ifmt->streams[vs]->codecpar; gsar = gp->sample_aspect_ratio; }
                 }
+            for (k = 0; k < n_input && !gp; k++)
+                if (inputs[k].plan) { gp = inputs[k].plan->streams[inputs[k].plan_v]->codecpar; gsar = gp->sample_aspect_ratio; }
+            if (!gp) { gp = &sbp; gsar = g_sb_sar; }
             for (k = 0; k < n_input; k++) {
+                const AVCodecParameters *cp = inputs[k].plan ? inputs[k].plan->streams[inputs[k].plan_v]->codecpar : gp;
                 if (inputs[k].ifmt) { av_dump_format(inputs[k].ifmt, k, inputs[k].url, 0); continue; }
                 inputs[k].deferred = 1;
-                inputs[k].geom_w = gp->width; inputs[k].geom_h = gp->height; inputs[k].geom_fmt = gp->format;
-                inputs[k].geom_sar = gsar;
+                inputs[k].geom_w = cp->width; inputs[k].geom_h = cp->height; inputs[k].geom_fmt = cp->format;
+                inputs[k].geom_sar = inputs[k].plan ? cp->sample_aspect_ratio : gsar;
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d WAITING (slot %d): placeholder %dx%d cell, silent audio "
-                       "track until its source arrives\n", k, k, gp->width, gp->height);
+                       "track until its source arrives%s\n", k, k, cp->width, cp->height,
+                       inputs[k].plan ? " (its saved layout)" : "");
                 if (cc_want[k])          /* 2.2 T-072 (D37): its CC track is declared now, empty until the slot joins */
                     av_log(NULL, AV_LOG_INFO, "[PTV-CC] slot %d not live at the start: its CC track is declared, "
                            "empty until the slot joins\n", k);
             }
         }
+    } else if (g_plan_only) {
+        ret = AVERROR(EINVAL); goto end;
     } else
     /* open ALL inputs in parallel: a dead/slow slot must not delay the others,
      * and a serial open would block on its (long, multiview) rw_timeout. */
@@ -6402,6 +6447,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
      * `-init_hw_device cuda=cuda:N` (the device part after the last ':'); default 0. */
     hw_cuda = (fcomplex && (strstr(fcomplex, "_cuda") || strstr(fcomplex, "hwupload_cuda"))) ||
               (sel[0].vf && (strstr(sel[0].vf, "_cuda") || strstr(sel[0].vf, "hwupload_cuda")));
+    if (g_plan_only)                 /* what is asked does not need the pictures' path: no device, no graph, no encoder */
+        hw_cuda = 0;
     if (hw_cuda) {
         char ordbuf[64];
         int64_t dus = 0;
@@ -6423,7 +6470,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         av_log(NULL, AV_LOG_INFO,
                "ptvencoder: CUDA device %s (hwupload + deint + scale + nvenc all share it; created in %.1f s%s)\n",
                *ordbuf ? ordbuf : "0", dus / 1e6, g_cudadev.started ? " while the inputs opened" : "");
-    } else if (fcomplex && strstr(fcomplex, "hwupload") && hwdev && strstr(hwdev, "videotoolbox")) {
+    } else if (!g_plan_only && fcomplex && strstr(fcomplex, "hwupload") && hwdev && strstr(hwdev, "videotoolbox")) {
         /* 2.2.1 T-469: -init_hw_device videotoolbox + a graph that uploads (hwupload, scale_vt) — the macOS stand-in of
          * production's GPU path (hwupload + scale_cuda), so a test sees hwupload's real behaviour on a new picture size
          * (a software scale re-configures by itself). Without a device hwupload cannot init at all */
@@ -6440,7 +6487,9 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
      * and feeds N buffersrcs at pts = house tick (src_tb = 1/out_fps); for
      * single-input the decode thread feeds the one buffersrc with source pts. */
     inputs[0].dc.n_rung = n_rung;
-    if (fcomplex) {
+    if (g_plan_only) {
+        ;
+    } else if (fcomplex) {
         const char *labels[PTV_MAX_RUNG];
         AVRational src_tb = multiview ? av_inv_q(out_fps) : inputs[0].ist_tb;
         AVFilterGraph **pfg = multiview ? &fg : &inputs[0].dc.fg;
@@ -6539,7 +6588,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                     av_log(NULL, AV_LOG_INFO, "[PTV-OUT] GOP %d ticks on the output timeline: every rung's IDR on the "
                            "same pictures (PTV_NO_GOP_ALIGN=1 reverts)\n", g_gop_align);
             }
-            ret = avcodec_open2(rung[r].venc, vencoder, &vopts);
+            ret = g_plan_only ? 0 : avcodec_open2(rung[r].venc, vencoder, &vopts);
             av_dict_free(&vopts);
             if (ret < 0) { av_log(NULL, AV_LOG_ERROR, "open video encoder '%s' (output %d): %s\n", vencoder->name, r, av_err2str(ret)); goto end; }
         }
@@ -6811,7 +6860,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
              * no rate) made the mpegts header fail ("sample rate not set" → exit 1 every ~27 s, zero output). Its
              * codec fixes the rate in DVB/ATSC use: 48 kHz; the frames carry their own layout. */
             if (ist && ist->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && ist->codecpar->sample_rate <= 0 &&
-                (ist->codecpar->codec_id == AV_CODEC_ID_AC3 || ist->codecpar->codec_id == AV_CODEC_ID_EAC3 ||
+                (sidx < 0 ||                         /* (T-554: a sound born late, saved without its rate) */
+                 ist->codecpar->codec_id == AV_CODEC_ID_AC3 || ist->codecpar->codec_id == AV_CODEC_ID_EAC3 ||
                  ist->codecpar->codec_id == AV_CODEC_ID_MP2 || ist->codecpar->codec_id == AV_CODEC_ID_MP3 ||
                  ist->codecpar->codec_id == AV_CODEC_ID_AAC)) {
                 ist->codecpar->sample_rate = 48000;
@@ -6890,8 +6940,9 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
 
     /* ---- deterministic output PID plan: every output stream now exists, none has been
      * written yet. See the pid_plan_* header for the rule. ---- */
+    PidEnt ent[1 + PTV_MAX_AUDIO + PTV_MAX_PASS + PTV_MAX_INPUT];
+    int plan_n = 0;
     if (pidp.on) {
-        PidEnt ent[1 + PTV_MAX_AUDIO + PTV_MAX_PASS + PTV_MAX_INPUT];
         int n = 0, tsonly = 1;
 
         for (r = 0; r < n_rung; r++)
@@ -6979,6 +7030,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                 else                       snprintf(e->srcs, sizeof e->srcs, "in#%d:(late)", pass[k].input);
             }
             if ((ret = pid_plan_apply(&pidp, ent, n, rung, n_rung, multiview)) < 0) goto end;
+            plan_n = n;
             /* 2.2 T-071: -bind_report — what this command puts on the wire, one line per output stream in PID order,
              * the same for a classic -map command and a rule-based one (the wrapper parity diff compares the two) */
             for (k = 0; g_bind_report_us > 0 && k < n; k++) {
@@ -7008,6 +7060,39 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                        avcodec_get_name(os->codecpar->codec_id), ch, wl && wl->value[0] ? wl->value : "--", disp, src);
             }
         }
+    }
+    if (g_plan_only || g_layout_dir) {   /* 2.4.1 T-554: the outputs in words, compared once the late source is steady */
+        AVBPrint b;
+        const char *graph = fcomplex ? fcomplex : sel[0].vf;
+        unsigned late = 0, cells = 0;
+        for (k = 0; k < n_input; k++) {
+            late  |= (unsigned)inputs[k].deferred << k;
+            cells |= (unsigned)!!plan_fmt(&inputs[k]) << k;
+        }
+        av_bprint_init(&b, 0, AV_BPRINT_SIZE_UNLIMITED);
+        av_bprintf(&b, "rate %d/%d\ngraph %s\ncells %x\n", out_fps.num, out_fps.den, graph ? graph : "-", cells);
+        if (!multiview && (!graph || !strstr(graph, "scale")))      /* nothing fits the picture: its size is the output's */
+            av_bprintf(&b, "size %dx%d %d:%d\n", vdec->width, vdec->height, vdec->sample_aspect_ratio.num, vdec->sample_aspect_ratio.den);
+        for (k = 0; k < plan_n; k++) {
+            const AVStream *os = ent[k].ost[0];
+            const AVDictionaryEntry *wl = av_dict_get(os->metadata, "language", NULL, 0);
+            if (!ent[k].cls)
+                continue;
+            av_bprintf(&b, "in%d pid=%d %s %s %s disp=%x", ent[k].in_idx, os->id, pid_cls_name[ent[k].cls < PTV_PID_CLASSES ? ent[k].cls : 3],
+                       avcodec_get_name(os->codecpar->codec_id), wl && wl->value[0] && strcmp(wl->value, "und") ? wl->value : "-", (unsigned)os->disposition);
+            if (ent[k].cls == 1)
+                av_bprintf(&b, " %dch", os->codecpar->ch_layout.nb_channels);
+            av_bprintf(&b, "\n");
+        }
+        if (g_plan_only) {
+            if (av_bprint_is_complete(&b))
+                printf("plan 1\n%send\n", b.str);
+            fflush(NULL);
+            _exit(0);
+        }
+        if (late && av_bprint_is_complete(&b))
+            ptv_plan_arm(late, g_argv, b.str);
+        av_bprint_finalize(&b, NULL);
     }
     if (g_bind_report_us > 0) {        /* 2.2 T-071: -bind_report ends here, before any output is opened */
         av_log(NULL, AV_LOG_INFO, "[PTV-REPORT] %s — nothing encoded (-bind_report)\n",
@@ -7340,7 +7425,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             if (asrc_in[k] == kk) {
                 d->audio_q[d->n_audio] = audio_q[k]; d->astream[d->n_audio] = asrc[k];
                 av_strlcpy(d->abind[d->n_audio], as[k].bind_spec, sizeof d->abind[0]);   /* 2.0.2 T-386 */
-                if (aplan[k] >= 0 && aplan_map[k] && ptv_bind_ident(g_plan_fmt, kk, aplan[k], d->aplan_lang[d->n_audio],
+                if (!multiview && aplan[k] >= 0 && aplan_map[k] && ptv_bind_ident(g_plan_fmt, kk, aplan[k], d->aplan_lang[d->n_audio],
                                                     &d->aplan_role[d->n_audio]) >= 0) {   /* 2.4.1 T-554 */
                     d->aplan |= 1u << d->n_audio;
                     d->aplan_pid[d->n_audio] = g_plan_fmt->streams[aplan[k]]->id;
@@ -7608,6 +7693,8 @@ end:
             pthread_mutex_destroy(&inputs[k].tl_map.lock);
     }
     avformat_free_context(g_plan_fmt);
+    for (k = 0; multiview && k < n_input && k < PTV_MAX_INPUT; k++)
+        avformat_free_context(inputs[k].plan);
     av_buffer_unref(&hw_device);
     cuda_dev_join();                                     /* 2.2 T-435: made but not taken (no CUDA filter, early exit) */
     av_buffer_unref(&g_cudadev.dev);
@@ -8284,6 +8371,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     if (s->n_copy < PTV_MAX_PASS) {
                         av_strlcpy(s->copy_olang[s->n_copy], pk[j].lang, sizeof s->copy_olang[0]);
                         av_strlcpy(s->copy_klang[s->n_copy], pk[j].key_lang, sizeof s->copy_klang[0]);
+                        s->copy_any[s->n_copy] = br->kind == PTV_BIND_PID ? 2 : 0;
                         s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = pk[j].stream;
                     }
                     continue;
@@ -8406,7 +8494,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                         n += kfmt->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
                              avformat_match_stream_specifier(kfmt, kfmt->streams[k], spec) > 0;
                     av_strlcpy(a->bind_spec, spec, sizeof a->bind_spec);   /* ... for its language and role among them */
-                    a->map = n > 1 ? o + 1 : 0;
+                    a->map = n > 1 || !spec[1] ? o + 1 : 0;   /* (-map 0:a: the file knew one) */
                 }
             } else if (s->n_copy < PTV_MAX_PASS) {
                 s->copy_any[s->n_copy] = 1;
@@ -8520,6 +8608,8 @@ int main(int argc, char **argv)
     int mode = -1, ret, gi, hide_banner = 0;
 
     g_t_start_us = av_gettime_relative();   /* 2.0.0 [PTV-START] */
+    g_argv = argv;
+    g_plan_only = !!getenv("PTV_PLAN_ONLY");   /* 2.4.1 T-554: asked by a running channel (plan_ask) */
     init_dynload();
     av_log_set_level(AV_LOG_INFO);
     g_diag = !!getenv("PTV_DIAG");
@@ -8918,7 +9008,7 @@ int main(int argc, char **argv)
         g_regulate_us = PTV_REGULATE_DEFAULT_US;
     for (int k = 0; k < ins->nb_groups && !g_bind_report_us; k++)
         ptv_layout_input(k, ins->groups[k].arg);   /* T-554: under the address given, not the regulator's */
-    if (g_regulate_us > 0) {            /* 2.2 T-423: every udp:// input through its regulator */
+    if (g_regulate_us > 0 && !g_plan_only) {            /* 2.2 T-423: every udp:// input through its regulator */
         int k;
         for (k = 0; k < ins->nb_groups && k < PTV_MAX_INPUT; k++) {
             char *lu = ptv_regulate_start(ins->groups[k].arg, g_regulate_us, k);

@@ -2002,6 +2002,8 @@ static int want_score(const PassStream *ps, const AVStream *st)
     if (!ps->want_type || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
         (int)st->codecpar->codec_id != ps->want_id)
         return 0;
+    if (ps->want_any == 2)                         /* pinned to its PID, whatever it carries */
+        return st->id == ps->want_pid ? 7 : 0;
     if (ps->want_id != AV_CODEC_ID_SCTE_35 &&
         (strcmp(lg ? lg->value : "", ps->want_lang) || (st->disposition ^ ps->want_disp) & roles))
         return 0;
@@ -2044,13 +2046,17 @@ static int want_member(const DemuxArgs *d, int any, int si)
  * waits for want_scan, which sees them all. 1 = taken */
 static int want_adopt(DemuxArgs *d, int si)
 {
-    int pi, sc, best = -1, bs = 2;
-    if (!d->single)
-        return 0;
+    AVFormatContext *f = d->ifmt;
+    int pi, sc, i, best = -1, bs = 2;
     for (pi = 0; pi < d->n_pass; pi++) {
         if (d->pass[pi].in_index == si)
             return 0;                              /* one stream, one output */
-        if ((sc = want_score(&d->pass[pi], d->ifmt->streams[si])) > bs && want_member(d, d->pass[pi].want_any, si))
+        if ((sc = want_score(&d->pass[pi], f->streams[si])) <= bs || !want_member(d, d->pass[pi].want_any, si))
+            continue;
+        for (i = 0; f->streams[si]->id != d->pass[pi].want_pid && i < (int)f->nb_streams; i++)
+            if (f->streams[i]->id == d->pass[pi].want_pid && want_score(&d->pass[pi], f->streams[i]) && in_a_pmt(f, i))
+                break;                             /* its own PID is there: want_scan gives it that one */
+        if (f->streams[si]->id == d->pass[pi].want_pid || i == (int)f->nb_streams)
             best = pi, bs = sc;
     }
     if (best < 0)
@@ -2065,8 +2071,6 @@ static void want_scan(DemuxArgs *d)
 {
     AVFormatContext *f = d->ifmt;
     int nb = FFMIN((int)f->nb_streams, d->nb_streams_cap), pi, si, j, top = -1;
-    if (!d->single)
-        return;
     for (;;) {
         int bp = -1, bsi = -1, bs = 0;
         for (pi = 0; pi < d->n_pass; pi++) {
@@ -2260,12 +2264,13 @@ static int slot_bind(DemuxArgs *d)
             decl_reconcile(d);
         want_scan(d);                                /* T-554: the planned copies */
         for (si = 0; si < nb; si++)                  /* the declared SCTE-35 PID takes the stream already there */
-            if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
+            if (f->streams[si]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && in_a_pmt(f, si))
                 open_seed(d, si);
         av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d the source is there: its first picture follows the bars\n",
                d->rsync_slot);
         return 0;
     }
+    want_scan(d);                                    /* T-554: a slot's planned copies (its subtitle) */
     av_log(NULL, AV_LOG_INFO, "[PTV-SRC] in%d WAITING → LIVE: slot %d joins the mosaic\n", d->rsync_slot, d->rsync_slot);
     return 0;
 }

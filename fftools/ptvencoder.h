@@ -1539,7 +1539,7 @@ typedef struct PassStream {
                                        * d->ifmt (NULL while a LOST reopen closes the input: SIGSEGV, fixture 2026-10-14) */
     int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
     char       want_lang[256];        /* ... stream: type (0 = none planned), codec, language(s), role; then PID and channels decide */
-    int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's */
+    int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's; 2 = only its PID */
     int        want_ch, want_idx;     /* ... its channels (audio, 0 = not known); its number in the saved layout (logs) */
     const char *cname;                /* 2.0.0-pre20: codec name for the master thread's fill logs (same reason) */
     int        declared;              /* 2.2 D37: a declared track (-map d:scte35): in_index -1 = waiting for its source */
@@ -1935,7 +1935,9 @@ typedef struct Input {
     PtvLagMap             tl_map;            /* 2.4 T-643: the slot's lag map for the AFS readers */
     int                   deferred;          /* 2.0.2 T-386: not live at the mosaic start — placeholder cell, silent
                                               * audio track, binds when its source arrives */
-    int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (the first live sibling's) */
+    int                   geom_w, geom_h, geom_fmt;   /* ... the cell geometry it takes (its saved layout's, or the first live sibling's) */
+    AVFormatContext      *plan;              /* 2.4.1 T-554: its saved source layout while the source is absent (plan_fmt) */
+    int                   plan_v;            /* ... the picture in it */
     AVRational            geom_sar;
     int                   acq_mode;          /* 2.4.1 T-506: PTV_ACQ_* while acquiring, for the read interrupt (0 = running) */
     int64_t               acq_t0;            /* ... when it began */
@@ -2233,7 +2235,10 @@ char *ptv_regulate_start(const char *url, int64_t delay_us, int k);
 void  ptv_regulate_stop(void);
 /* 2.4.1 T-554: the saved source layout (ptvencoder_layout.c) */
 extern const char *g_layout_dir;          /* -layout_dir (NULL = off) */
-AVFormatContext *ptv_layout_load(int k, int *best);   /* the saved layout as a context never opened; NULL = none */
+extern int         g_plan_only;           /* PTV_PLAN_ONLY=1: say what the outputs would be from the saved layouts, open nothing */
+const char *ptv_layout_token(void);       /* the status line's " layout=...", "" = nothing to say */
+void  ptv_plan_arm(unsigned late, char **argv, const char *sig);   /* a start without these inputs: its outputs are checked later */
+AVFormatContext *ptv_layout_load(int k, int *best, int *restart);   /* the saved layout as a context never opened; NULL = none */
 void  ptv_layout_input(int k, const char *url);   /* input k's address as given, before the regulator */
 void  ptv_layout_look(int k, AVFormatContext *f, int vstream, int64_t v_last_wc, int64_t now);   /* its demux thread, 1/s */
 int   ptv_layout_bind(int k);             /* its video moves to another stream: the number of the decoder for it ... */
