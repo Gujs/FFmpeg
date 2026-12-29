@@ -2901,7 +2901,7 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
     sd = av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC);
     if (sd && sd->size >= 3) {
         AVPacket *cc_pkt = av_packet_alloc();
-        int k;
+        int k, real = 0;
         /* 2.0.0 T-023(b): follow the caption mode exactly as cc_dec reads it (field 1, valid 608 pair, low byte odd
          * parity, control codes 0x14/0x15 + RCL / RU2-4 / RDC / TR, RTD) — the re-wrap applies to pop-on only */
         for (k = 0; k + 2 < sd->size; k += 3) {
@@ -2909,6 +2909,7 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
             int hi = c3[1] & 0x7f, lo = c3[2] & 0x7f;
             if (!(c3[0] & 4) || (c3[0] & 3) != 0 || !(av_popcount(c3[2]) & 1) || !(av_popcount(c3[1]) & 1))
                 continue;
+            real |= hi | lo;                       /* null padding is no caption */
             if (hi != 0x14 && hi != 0x15)          /* 0x1c = the second channel (CC2): cc_dec shows the first */
                 continue;
             if (lo == 0x20)                        t->mode608 = 1;   /* RCL: pop-on */
@@ -2917,6 +2918,8 @@ static void cc_tap_frame(CcTap *t, AVFrame *frame, AVRational ist_tb)
             else if (lo == 0x2a || lo == 0x2b)     t->mode608 = 4;   /* RTD: text */
         }
         atomic_fetch_add_explicit(&g_cc_a53, 1, memory_order_relaxed);
+        if (real)
+            atomic_fetch_add_explicit(&g_cc_real, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_cc_a53_in[t->slot], 1, memory_order_relaxed);
         /* T-678: only the pairs that carry data. Since December 2026 cc_dec takes a picture without one (cc_valid 0) for a
          * loss of data: 45 blank the screen, and only 15 good ones in a row bring it back, which a source that sends its
@@ -3571,14 +3574,12 @@ static void cc_pend_add(DecodeCtx *d, const AVPacket *pkt)
  * RAV / RAV_Espanol at a mass restart ran without teletext); the log names the channels to pin */
 static void cc_tap_ordered(DecodeCtx *d, AVFrame *frame)
 {
-    const AVFrameSideData *sd = g_layout_dir || g_decl_on || (!d->cc.on && d->cc_off_seen < 10) ?
+    const AVFrameSideData *sd = g_layout_dir || (!d->cc.on && d->cc_off_seen < 10) ?
                                 av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC) : NULL;
     int k, real = 0;
     for (k = 0; sd && k + 2 < sd->size; k += 3)   /* a valid 608 pair that is not null padding (many encoders send
                                                    * A/53 with nulls only: that is no caption carrier) */
         real += (sd->data[k] & 4) && (sd->data[k] & 3) < 2 && ((sd->data[k + 1] | sd->data[k + 2]) & 0x7f);
-    if (g_decl_on && real)
-        atomic_fetch_add_explicit(&g_cc_real, 1, memory_order_relaxed);
     if (g_layout_dir)
         ptv_layout_frame(d->hb_slot, frame, real > 0);   /* T-554: its size and captions belong to the source's layout */
     if (!d->cc.on) {

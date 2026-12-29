@@ -3073,16 +3073,18 @@ static void decl_release(DemuxArgs *d, int j, const char *want, const char *why)
  * No fault: they are not on the output */
 static void decl_unused(DemuxArgs *d)
 {
-    char l[260] = "", nl[4];               /* 64 languages */
+    char l[260] = "", nl[4], fl[4];        /* 64 languages */
     int si, k, n = 0;
 
     if (!d->pmt_seen || decl_reacquiring(d))   /* the followed program is not known: the list stays */
         return;
     for (si = 0; si < (int)d->ifmt->nb_streams && si < d->nb_streams_cap; si++) {
-        for (k = 0; k < d->n_audio && d->astream[k] != si; k++) ;
-        if (k == d->n_audio && decl_eligible(d, si, nl) && strcmp(nl, "und") && !decl_is_declared(d, nl) &&
+        if (!decl_eligible(d, si, nl))
+            continue;
+        for (k = 0; k < d->n_audio && !(d->astream[k] >= 0 && decl_eligible(d, d->astream[k], fl) && !strcmp(fl, nl)); k++) ;
+        if (k == d->n_audio && strcmp(nl, "und") && !decl_is_declared(d, nl) &&
             decl_member(d, si) && !strstr(l, nl) && strlen(l) + 5 <= sizeof l) {
-            av_strlcatf(l, sizeof l, " %s", nl);         /* (one that fills a track is named by its fill) */
+            av_strlcatf(l, sizeof l, " %s", nl);         /* (one that feeds a track is on the output) */
             n += !strstr(d->decl_unused, nl);
         }
     }
@@ -3099,19 +3101,20 @@ static void decl_unused(DemuxArgs *d)
 static int decl_cc_missing(DemuxArgs *d, int64_t now)
 {
     static int64_t lim;
-    int64_t n = atomic_load_explicit(&g_cc_real, memory_order_relaxed), since;
+    int64_t n = atomic_load_explicit(&g_cc_real, memory_order_relaxed);
     if (!lim) {
         const char *e = getenv("PTV_DECL_CC_S");
         lim = (e && atoi(e) > 0 ? atoi(e) : 600) * 1000000LL;
     }
     if (!atomic_load_explicit(&g_cc_on, memory_order_relaxed))
         return 0;
-    if (!d->decl_cc_wc || n != d->decl_cc_n) {
-        d->decl_cc_n  = n;
-        d->decl_cc_wc = now;
-    }
-    since = FFMAX(d->decl_cc_wc, d->v_flow_wc);          /* an outage says nothing about them */
-    return now - d->v_last_wc > 1000000 || now - since < lim ? 0 : FFMAX(1, (int)((now - since) / 60000000));
+    if (n != d->decl_cc_n)
+        d->decl_cc_us = 0;
+    else if (d->decl_cc_wc && now - d->v_last_wc < 1000000)      /* only time with video counts: an outage says nothing */
+        d->decl_cc_us += FFMIN(now - d->decl_cc_wc, 1500000);
+    d->decl_cc_n  = n;
+    d->decl_cc_wc = now;
+    return d->decl_cc_us < lim ? 0 : FFMAX(1, (int)(d->decl_cc_us / 60000000));
 }
 
 /* 2.3 T-543 (T-559 audio part, decision 6 = alarm only): the declared layout against the source, once a second. ok =
