@@ -1359,6 +1359,20 @@ static int reopen_match(const AVFormatContext *nf, unsigned nb, unsigned old_nb,
     return renum;
 }
 
+/* the open's init of stream k's clock state: a stream that has not started */
+static void stream_clear(DemuxArgs *d, int k)
+{
+    d->wrap_off[k] = 0;
+    d->wrap_last[k] = AV_NOPTS_VALUE;
+    d->wrap_wall_last[k] = 0;
+    if (d->edit_us)
+        d->edit_us[k] = 0;
+    if (d->ts_outl) {
+        memset(&d->ts_outl[k], 0, sizeof(d->ts_outl[k]));
+        d->ts_outl[k].last2 = AV_NOPTS_VALUE;
+    }
+}
+
 /* 2.3 T-620: the matched layout is not the identity — judged over the CONSUMED streams only (T-476: the mapped streams carry
  * on): each found with its language (a declared channel's audio: re-assigned by language), video codec and time base; a
  * declared copy or a declared channel's audio not found waits for its source; another consumed stream not found = the
@@ -1478,17 +1492,8 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
     memcpy(an, d->aac_next, sizeof an);   memcpy(ao, d->aac_ok, sizeof ao);   memcpy(ar, d->aac_rate, sizeof ar);
     memcpy(arc, d->aac_rate_cand, sizeof arc); memcpy(arn, d->aac_rate_n, sizeof arn);
     memcpy(ars, d->aac_rate_stable, sizeof ars);
-    for (k = 0; k < cap; k++) {                  /* the open's init: a stream that has not started */
-        d->wrap_off[k] = 0;
-        d->wrap_last[k] = AV_NOPTS_VALUE;
-        d->wrap_wall_last[k] = 0;
-        if (d->edit_us)
-            d->edit_us[k] = 0;
-        if (d->ts_outl) {
-            memset(&d->ts_outl[k], 0, sizeof(d->ts_outl[k]));
-            d->ts_outl[k].last2 = AV_NOPTS_VALUE;
-        }
-    }
+    for (k = 0; k < cap; k++)
+        stream_clear(d, k);
     memset(d->aac_next, 0, sizeof d->aac_next); memset(d->aac_ok, 0, sizeof d->aac_ok);
     memset(d->aac_rate, 0, sizeof d->aac_rate); memset(d->aac_rate_cand, 0, sizeof d->aac_rate_cand);
     memset(d->aac_rate_n, 0, sizeof d->aac_rate_n); memset(d->aac_rate_stable, 0, sizeof d->aac_rate_stable);
@@ -1774,10 +1779,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
      * their packets) — the mapped ones carry on. Only when the ones there before keep their PIDs: a renumber AND new
      * streams together could put a new track at a mapped index (stays RESHAPED). Was: exit 4 (~25-40 s dark) */
     if (nb > old_nb) {
-        for (i = old_nb; i < nb && !d->single; i++)    /* rc8 (rc7 review): a mosaic slot checks type only (no PID / */
-            if (nf->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ||    /* language) — an inserted audio could */
-                nf->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)      /* put another language on the slot: */
-                goto bad;                    /* retried, as rc6. T-554: a new subtitle or data at the end harms nothing */
+        /* a mosaic slot too (T-554): one inserted ahead of what it uses fails the PID check below, one at the end harms
+         * nothing (rc8 retried every new sound: a slot that came back without its unused second sound, and then with it
+         * again after the next outage, stayed on bars) */
         extra = nb - old_nb;
         nb = old_nb;
     }
@@ -1865,9 +1869,13 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                             "their PIDs stay, empty until the source sends them again");
             d->nb_streams_open = nb;
             ptv_tl_shrink(d->tl, nb, d->vstream);   /* its slots past nb = streams that have not started */
-            for (m = nb; m < old_nb && m < (unsigned)d->nb_streams_cap; m++)   /* ... a missing audio's clock state */
-                if (old[m].type == AVMEDIA_TYPE_AUDIO)
-                    d->wrap_last[m] = AV_NOPTS_VALUE;
+            for (m = nb; m < old_nb && m < (unsigned)d->nb_streams_cap; m++)   /* ... a missing sound's or picture's clock */
+                if (old[m].type == AVMEDIA_TYPE_AUDIO || old[m].type == AVMEDIA_TYPE_VIDEO)   /* state is not the next one's */
+                    stream_clear(d, m);                                        /* that comes at its index */
+            if (nb < 64) {                       /* nor is its mark as a take-over candidate */
+                rn_keep &= (1ULL << nb) - 1;
+                gn_keep &= (1ULL << nb) - 1;
+            }
             old_nb = nb;
         }
     }
