@@ -24,6 +24,12 @@ subtitles; `-ladder` widths may be `auto` and the rungs above the source's heigh
 source sent no caption data for 10 min; the languages the source carries that nobody declared are named once. An alarm only, never a
 restart.
 
+**The same loudness on every channel (T-715, patch 0008).** loudlive measures the last 20 minutes of audible sound, not the whole
+run: after weeks on air its gain hardly moved any more, and a programme much quieter than the average stayed quiet. Loud passages
+count only a little, so a long ad break does not pull the programme down much; ads that go on come down to the target, a long quiet
+programme comes up. A quiet passage does not bring its noise up. No change to the command line; new options `memory`, `floor`,
+`slew`, `max_gain`, `loud`, `over`, `under`.
+
 **Also**: a mosaic cell may come back with subtitles or data missing or added at the end (was: retried until all were back); a cell's
 sound that comes after its picture is taken (was: silent for the run); a source that comes back tagged `und` instead of untagged is the
 same source (was: exit 4); AC-3 and other copies lose nothing at the join of a start on bars (T-703).
