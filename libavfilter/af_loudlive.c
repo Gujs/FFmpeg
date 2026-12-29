@@ -69,13 +69,14 @@ typedef struct LoudLiveContext {
     int pos;            ///< samples into the current block
     int64_t nb_in;      ///< samples measured so far
     int64_t hold_until; ///< no gain increase before this sample count (after a fast cut)
+    double cap;         ///< the fast cut: the gain stays at or below it, released after the hold
     double alpha;       ///< smoothing coefficient per block
-    double gain_db;     ///< target - base + rel
+    double gain_db;     ///< target - base + rel, at most max_gain and cap
     double base;        ///< the baseline: the integrated loudness of the memory, slew limited
     double rel;         ///< smoothed correction against the baseline (outside +- LRA/2)
-    int have_gain;
     double *mem;        ///< block energies of the last memory seconds of audible sound (ring), one per 100 ms
     int mem_size, mem_nb, mem_pos;
+    int heard;          ///< blocks of audible sound since the start, up to one minute
     double from, to;    ///< linear gain ramp across the current block
 } LoudLiveContext;
 
@@ -121,84 +122,83 @@ static double memory_loudness(const LoudLiveContext *s)
 static void update_gain(AVFilterContext *ctx)
 {
     LoudLiveContext *s = ctx->priv;
-    AVFilterLink *inlink = ctx->inputs[0];
-    double shortterm, momentary, lra2 = s->target_lra / 2., ceiling;
-    double prev = s->gain_db;
+    double shortterm, momentary, lra2 = s->target_lra / 2., gain = 0., ceiling;
 
     ff_ebur128_loudness_momentary(s->r128, &momentary);
-    if (s->nb_in >= 2LL * inlink->sample_rate / 5 && momentary > s->floor) {
+    if (s->nb_in >= 4LL * s->block && momentary > s->floor) {
         double loudness, step;
 
         s->mem[s->mem_pos] = pow(10., momentary / 10.);
         s->mem_pos = (s->mem_pos + 1) % s->mem_size;
         s->mem_nb  = FFMIN(s->mem_nb + 1, s->mem_size);
+        s->heard   = FFMIN(s->heard + 1, 600);
         loudness   = memory_loudness(s);
         /* the first minute: up to 6 dB over the time heard so far */
-        step    = FFMAX(s->slew * 0.1, 6. / s->mem_nb);
-        s->base = s->mem_nb <= 30 ? loudness : s->base + av_clipd(loudness - s->base, -step, step);
+        step    = s->heard < 600 ? FFMAX(s->slew * 0.1, 6. / s->heard) : s->slew * 0.1;
+        s->base = s->heard <= 30 ? loudness : s->base + av_clipd(loudness - s->base, -step, step);
     }
-    if (!s->mem_nb)
-        return;
-    /* the short-term window is not full yet: steer on the integrated loudness alone */
-    if (s->nb_in < 3LL * inlink->sample_rate)
-        shortterm = s->base;
-    else
-        ff_ebur128_loudness_shortterm(s->r128, &shortterm);
+    if (s->mem_nb) {
+        /* the short-term window is not full yet: steer on the integrated loudness alone */
+        if (s->nb_in < 30LL * s->block)
+            shortterm = s->base;
+        else
+            ff_ebur128_loudness_shortterm(s->r128, &shortterm);
 
-    /* a quiet passage (below the relative gate) keeps its distance to the baseline: rel is held */
-    if (shortterm > s->floor && shortterm >= s->base - 10.) {
-        double rel = s->base - shortterm + av_clipd(shortterm - s->base, -lra2, lra2);
+        /* a quiet passage (below the relative gate) keeps its distance to the baseline: a raise is held */
+        if (shortterm > s->floor && shortterm >= s->base - 10.) {
+            double rel = s->base - shortterm + av_clipd(shortterm - s->base, -lra2, lra2);
 
-        s->rel += s->alpha * (rel - s->rel);
+            s->rel += s->alpha * (rel - s->rel);
+        } else if (s->rel < 0.) {   /* what a loud passage before it left */
+            s->rel -= s->alpha * s->rel;
+        }
+        gain = FFMIN(s->target_i - s->base + s->rel, s->max_gain);
     }
-    s->gain_db   = FFMIN(s->target_i - s->base + s->rel, s->max_gain);
-    if (!s->have_gain)
-        prev = s->gain_db;
-    s->have_gain = 1;
 
     /* A sudden loud passage takes the short-term window up to 3 s to show; loudnorm sees it coming
      * through its lookahead. Without one, the momentary loudness (400 ms) caps the gain at once, so
-     * the output's momentary loudness stays within fast LU of the top of the range. */
-    if (s->nb_in < s->hold_until && s->gain_db > prev)
-        s->gain_db = prev;
-
+     * the output's momentary loudness stays within fast LU of the top of the range. The cap is let go
+     * at 6 dB/s after the hold, whatever the level then is. */
+    if (s->nb_in < s->hold_until)
+        s->cap = FFMIN(s->cap, s->gain_db);
+    else
+        s->cap += 0.6;
     ceiling = s->target_i + lra2 + s->fast - momentary;
-    if (momentary > -70. && s->gain_db > ceiling) {
-        s->gain_db    = ceiling;
-        s->hold_until = s->nb_in + (int64_t)(s->hold * inlink->sample_rate);
+    if (momentary > -70. && FFMIN(gain, s->cap) > ceiling) {
+        s->cap        = ceiling;
+        s->hold_until = s->nb_in + (int64_t)(s->hold * ctx->inputs[0]->sample_rate);
     }
-    s->rel = s->gain_db - s->target_i + s->base;
+    s->cap     = FFMIN(s->cap, 100.);
+    s->gain_db = FFMIN(gain, s->cap);
 }
 
 static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *ctx = inlink->dst;
-    AVFilterLink *outlink = ctx->outputs[0];
     LoudLiveContext *s = ctx->priv;
     const int nch = inlink->ch_layout.nb_channels;
-    const double *src = (const double *)in->data[0];
-    AVFrame *out = in;
-    double *dst;
-    int n = 0;
+    double *data;
+    int n = 0, ret;
 
-    if (!av_frame_is_writable(in)) {
-        out = ff_get_audio_buffer(outlink, in->nb_samples);
-        if (!out) {
-            av_frame_free(&in);
-            return AVERROR(ENOMEM);
-        }
-        av_frame_copy_props(out, in);
+    ret = ff_inlink_make_frame_writable(inlink, &in);
+    if (ret < 0) {
+        av_frame_free(&in);
+        return ret;
     }
-    dst = (double *)out->data[0];
+    data = (double *)in->data[0];
+    /* one NaN would stay in the meter's filters for good */
+    for (int i = 0; i < in->nb_samples * nch; i++)
+        if (!isfinite(data[i]))
+            data[i] = 0.;
 
     while (n < in->nb_samples) {
         int len = FFMIN(in->nb_samples - n, s->block - s->pos);
 
-        ff_ebur128_add_frames_double(s->r128, src + n * nch, len);
+        ff_ebur128_add_frames_double(s->r128, data + n * nch, len);
         for (int i = 0; i < len; i++) {
             double g = s->from + (s->to - s->from) * (s->pos + i) / s->block;
             for (int c = 0; c < nch; c++)
-                dst[(n + i) * nch + c] = src[(n + i) * nch + c] * g;
+                data[(n + i) * nch + c] *= g;
         }
         n        += len;
         s->pos   += len;
@@ -211,9 +211,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         }
     }
 
-    if (out != in)
-        av_frame_free(&in);
-    return ff_filter_frame(outlink, out);
+    return ff_filter_frame(ctx->outputs[0], in);
 }
 
 static int config_input(AVFilterLink *inlink)
@@ -228,7 +226,8 @@ static int config_input(AVFilterLink *inlink)
     if (inlink->ch_layout.nb_channels == 1 && s->dual_mono)
         ff_ebur128_set_channel(s->r128, 0, FF_EBUR128_DUAL_MONO);
 
-    s->block = inlink->sample_rate / 10;
+    s->block = (inlink->sample_rate + 5) / 10;   /* as the meter rounds */
+    s->cap   = 100.;
     s->alpha = s->smooth > 0. ? 1. - exp(-0.1 / s->smooth) : 1.;
     s->from  = s->to = 1.;
     s->mem_size = lrint(s->memory * 10.);
