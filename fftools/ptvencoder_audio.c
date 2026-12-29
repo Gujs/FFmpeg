@@ -4221,8 +4221,8 @@ int ptv_find_stream_info(AVFormatContext *ic)
     /* T-708: a read error during a probe that succeeded (the source sent half a second, fell silent past the read timeout and
      * came back) stays set in pb: the demux loop took every packet from then on for the tail of a dead source — a mosaic cell
      * on bars until a restart. A source that is really gone fails its next read anew */
-    if (r >= 0 && ic->pb)
-        ic->pb->error = 0;
+    if (r >= 0 && ic->pb && ic->pb->error)
+        ic->pb->error = ic->pb->eof_reached = 0;
     return r;
 }
 

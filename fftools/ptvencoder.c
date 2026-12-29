@@ -7010,7 +7010,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             /* 2.2 D37: every SCTE-35 the output carries is declared, whichever map brought it (the default -map 0:d? too):
              * a source back from an outage without it keeps the PID, empty until it returns (cor-3 Fintech_247 restarted
              * ~1/day for a SCTE-35 PID a moment late) — no per-channel setting, and no PID for a source that never had one */
-            pass[n_pass].declared = sel[0].copy_decl[si] || pass[n_pass].is_scte;
+            pass[n_pass].declared = sel[0].copy_decl[si] || pass[n_pass].is_scte || sel[0].copy_sub[si];
             pass[n_pass].cname    = avcodec_get_name(ipar->codec_id);
             if (ist && (sidx < 0 || multiview || sel[0].copy_sub[si])) {   /* 2.4.1 T-554: the stream it waits for (a cell's:
                                                       * after an outage too; a rule's: another one standing in for it) */
