@@ -1603,6 +1603,29 @@ static void pass_release(PassStream *ps)
     ps->npark = ps->nvwait = 0;
 }
 
+/* a mosaic cell was opened again as nf: is the stream at the place of copy ps still the one it carries (was = what stood there)?
+ * no = the copy waits, want_scan finds its stream, wherever it is now */
+static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassStream *ps, const ReopenShape *was)
+{
+    const int si = ps->in_index;
+    ReopenShape now;
+    int j, lang, same;
+    reopen_shape_fill(&now, nf->streams[si]);
+    if (now.type != was->type || now.codec_id != was->codec_id)
+        return 0;
+    same = now.id == was->id && !strcmp(now.lang, was->lang);
+    if (ps->want_sub)                            /* its rule; one that stands in for the language asked for stays until that comes */
+        return ptv_prog_member(nf, d->vstream, si) &&
+               ((j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) == si || (same && lang < 0));
+    if (ps->want_any == 2)                       /* pinned to its PID */
+        return now.id == ps->want_pid;
+    for (j = 0; j < (int)nf->nb_streams && !same; j++)
+        if (want_score(ps, nf->streams[j]) > want_score(ps, nf->streams[si]) &&
+            (ps->want_any ? in_a_pmt(nf, j) : ptv_prog_member(nf, d->vstream, j)))
+            return 0;                            /* its own is elsewhere */
+    return 1;
+}
+
 static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
 {
     AVFormatContext *nf = NULL;
@@ -1742,7 +1765,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     for (i = 0; i < nb; i++) {
         ReopenShape now;
         reopen_shape_fill(&now, nf->streams[i]);
-        if (now.type != old[i].type)
+        if (now.type != old[i].type &&           /* (a cell's subtitles and data: copy_stays) */
+            (d->single || reopen_decoded(d, i) || now.type == AVMEDIA_TYPE_AUDIO || now.type == AVMEDIA_TYPE_VIDEO ||
+             old[i].type == AVMEDIA_TYPE_AUDIO || old[i].type == AVMEDIA_TYPE_VIDEO))
             goto bad;
         if (d->single && now.id != old[i].id)
             renum++;
@@ -1837,34 +1862,19 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     if (renum)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with %d of its %u streams on new PIDs, the layout unchanged — "
                "resumed (the same source renumbered)\n", renum, nb);
-    if (!d->single)                          /* T-554: a cell's copy whose stream is another one now (its codec; or its language,
-                                              * and its own is elsewhere): never into its track, it waits for its own */
-        for (i = 0; i < d->n_pass; i++) {
-            const PassStream *ps = &d->pass[i];
-            const int si = ps->in_index;
-            ReopenShape now;
-            int j, lang, other = 0;
-            if (si < 0 || si >= (int)nb)
-                continue;
-            reopen_shape_fill(&now, nf->streams[si]);
-            if (now.codec_id == old[si].codec_id) {
-                const int same = now.id == old[si].id && !strcmp(now.lang, old[si].lang);
-                if (ps->want_sub)            /* (one that stood in for the language asked for: back to that one) */
-                    other = (j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang)) >= 0 && j != si &&
-                            (!same || lang >= 0);
-                else if (!same)
-                    for (j = 0; j < (int)nf->nb_streams && !other; j++)
-                        other = want_score(ps, nf->streams[j]) > want_score(ps, nf->streams[si]);
-                if (!other)
-                    continue;
-            }
-            av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d copied pid 0x%x came back as pid 0x%x %s %s (was %s %s) — its output waits "
-                   "for its own stream\n", FFMAX(d->rsync_slot, 0), old[si].id, now.id, avcodec_get_name(now.codec_id), now.lang,
-                   avcodec_get_name(old[si].codec_id), old[si].lang);
-            pthread_mutex_lock(&d->pass_lock);
-            pass_release(&d->pass[i]);
-            pthread_mutex_unlock(&d->pass_lock);
-        }
+    for (i = 0; i < d->n_pass && !d->single; i++) {   /* T-554: a cell's copies are found by what they carry, not by their place */
+        const int si = d->pass[i].in_index;
+        ReopenShape now;
+        if (si < 0 || si >= (int)nb || copy_stays(d, nf, &d->pass[i], &old[si]))
+            continue;
+        reopen_shape_fill(&now, nf->streams[si]);
+        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d copied pid 0x%x came back as pid 0x%x %s %s (was %s %s) — its output waits "
+               "for its own stream\n", FFMAX(d->rsync_slot, 0), old[si].id, now.id, avcodec_get_name(now.codec_id), now.lang,
+               avcodec_get_name(old[si].codec_id), old[si].lang);
+        pthread_mutex_lock(&d->pass_lock);
+        pass_release(&d->pass[i]);
+        pthread_mutex_unlock(&d->pass_lock);
+    }
 accepted:
     if (extra || resized)
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back reshaped%s%s — rejoined in-process: the mapped streams carry "

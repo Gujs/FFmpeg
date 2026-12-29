@@ -6544,8 +6544,9 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
                inputs[k].vdec->active_thread_type & FF_THREAD_SLICE ? "slice" : "none", "");
         vdecs[k] = inputs[k].vdec;
         /* 2.2: room for a stream born later; 2.3 T-543 (review): a declared channel the whole 64-index selection window too
-         * (its languages may move to new PIDs more often than 8 times — no T-484 take-over there) */
-        const int ncap = g_decl_on ? FFMAX((int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK_DECL, 64)
+         * (its languages may move to new PIDs more often than 8 times — no T-484 take-over there); T-554: a mosaic cell too, its
+         * copies are found again wherever they stand after an outage */
+        const int ncap = g_decl_on || multiview ? FFMAX((int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK_DECL, 64)
                                    : (int)inputs[k].ifmt->nb_streams + PTV_STREAM_SLACK;
         inputs[k].wrap_off  = av_calloc(ncap, sizeof(*inputs[k].wrap_off));
         inputs[k].wrap_last = av_malloc_array(ncap, sizeof(*inputs[k].wrap_last));
