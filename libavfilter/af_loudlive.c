@@ -167,6 +167,7 @@ static void update_gain(AVFilterContext *ctx)
 {
     LoudLiveContext *s = ctx->priv;
     double shortterm, momentary, lra2 = s->target_lra / 2., gain = 0., ceiling;
+    double before = s->rel - s->base;
 
     ff_ebur128_loudness_momentary(s->r128, &momentary);
     if (s->nb_in >= 4LL * s->block && momentary > s->floor) {
@@ -194,13 +195,14 @@ static void update_gain(AVFilterContext *ctx)
         if (shortterm > s->floor && shortterm >= s->base - 10.) {
             double rel = s->base - shortterm + av_clipd(shortterm - s->base, -lra2, lra2);
 
-            if (momentary < s->gate)
-                rel = FFMIN(rel, FFMAX(s->rel, s->base - s->all));
             if (rel < s->rel || momentary > s->floor)   /* a pause is not raised above the baseline's gain */
                 s->rel += s->alpha * (rel - s->rel);
         } else if (s->rel < 0.) {   /* what a loud passage before it left */
             s->rel -= s->alpha * s->rel;
         }
+        /* a quiet passage: the gain recovers to the memory's level, not above; where it was higher it stays */
+        if (momentary < s->gate)
+            s->rel = FFMIN(s->rel, s->base + FFMAX(before, -s->all));
         gain = FFMIN(s->target_i - s->base + s->rel, s->max_gain);
     }
 
