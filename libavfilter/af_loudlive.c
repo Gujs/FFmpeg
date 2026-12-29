@@ -33,11 +33,14 @@
  * over 3 s, so the momentary loudness (400 ms) also caps the gain at once: the
  * output's momentary loudness stays within fast LU of target + LRA/2.
  *
- * The integrated loudness (BS.1770: 400 ms blocks, relative gate at -10 LU) covers the last memory seconds of
- * audible sound, not the whole run: averaged over days it does not move any more, the gain becomes a constant and
- * a programme quieter or louder than the average stays so. Blocks below floor (silence, noise) are not counted and
- * do not age the others. The baseline that follows it moves by slew dB/s at most (faster in the first minute), so
- * a scene keeps its level against the rest of the programme, and the gain never exceeds max_gain.
+ * The baseline is the integrated loudness (BS.1770: 400 ms blocks, relative gate at -10 LU) of the last memory
+ * seconds of audible sound, not of the whole run: averaged over days it does not move any more, the gain becomes a
+ * constant and a programme quieter or louder than the average stays so. Blocks below floor (silence, noise) are not
+ * counted and do not age the others. A loud ad break must not pull the programme down with it: a block counts at
+ * most loud LU above the level that 35% of the blocks stay below. And no minute may stray far: the baseline is kept
+ * within over LU below and under LU above the loudness of the last minute, so ads that go on come down to
+ * target + over and a long quiet programme comes up to target - under, while a scene keeps its level.
+ * The baseline moves by slew dB/s at most (faster in the first minute); the gain never exceeds max_gain.
  * Peaks are not limited here; follow with alimiter (oversampled for true peak).
  */
 
@@ -51,6 +54,8 @@
 #include "filters.h"
 #include "formats.h"
 
+#define BINS 900            ///< block loudness in 0.1 LU steps from -70 LUFS
+
 typedef struct LoudLiveContext {
     const AVClass *class;
     double target_i;
@@ -62,6 +67,7 @@ typedef struct LoudLiveContext {
     double floor;
     double slew;
     double max_gain;
+    double loud, over, under;
     int dual_mono;
 
     FFEBUR128State *r128;
@@ -74,8 +80,11 @@ typedef struct LoudLiveContext {
     double gain_db;     ///< target - base + rel, at most max_gain and cap
     double base;        ///< the baseline: the integrated loudness of the memory, slew limited
     double rel;         ///< smoothed correction against the baseline (outside +- LRA/2)
-    double *mem;        ///< block energies of the last memory seconds of audible sound (ring), one per 100 ms
+    uint16_t *mem;      ///< block loudness (bin) of the last memory seconds of audible sound (ring), one per 100 ms
     int mem_size, mem_nb, mem_pos;
+    int hist[BINS];     ///< the blocks in mem
+    int hist_min[BINS]; ///< the last minute of them
+    double energy[BINS];
     int heard;          ///< blocks of audible sound since the start, up to one minute
     double from, to;    ///< linear gain ramp across the current block
 } LoudLiveContext;
@@ -91,9 +100,12 @@ static const AVOption loudlive_options[] = {
     { "smooth",    "set gain smoothing time constant (s)", OFFSET(smooth),    AV_OPT_TYPE_DOUBLE, {.dbl = 0.4},    0., 10., FLAGS },
     { "fast",      "set momentary excess over target + LRA/2 that cuts the gain at once (LU)", OFFSET(fast), AV_OPT_TYPE_DOUBLE, {.dbl = 0.}, 0., 99., FLAGS },
     { "hold",      "set how long the gain may not rise after a fast cut (s)", OFFSET(hold), AV_OPT_TYPE_DOUBLE, {.dbl = 0.}, 0., 10., FLAGS },
-    { "memory",    "set how much audible sound the integrated loudness covers (s)", OFFSET(memory), AV_OPT_TYPE_DOUBLE, {.dbl = 300.}, 10., 86400., FLAGS },
+    { "memory",    "set how much audible sound the integrated loudness covers (s)", OFFSET(memory), AV_OPT_TYPE_DOUBLE, {.dbl = 1200.}, 60., 86400., FLAGS },
     { "floor",     "set the loudness below which sound is not measured (LUFS)", OFFSET(floor), AV_OPT_TYPE_DOUBLE, {.dbl = -50.}, -70., -20., FLAGS },
-    { "slew",      "set the maximum speed of the baseline (dB/s)", OFFSET(slew), AV_OPT_TYPE_DOUBLE, {.dbl = 0.1}, 0.001, 100., FLAGS },
+    { "slew",      "set the maximum speed of the baseline (dB/s)", OFFSET(slew), AV_OPT_TYPE_DOUBLE, {.dbl = 0.2}, 0.001, 100., FLAGS },
+    { "loud",      "set how far above the usual level a block counts (LU)", OFFSET(loud), AV_OPT_TYPE_DOUBLE, {.dbl = 3.}, 0., 90., FLAGS },
+    { "over",      "set how far one minute may stay above the target (LU)", OFFSET(over), AV_OPT_TYPE_DOUBLE, {.dbl = 2.}, 0., 90., FLAGS },
+    { "under",     "set how far one minute may stay below the target (LU)", OFFSET(under), AV_OPT_TYPE_DOUBLE, {.dbl = 4.}, 0., 90., FLAGS },
     { "max_gain",  "set the maximum gain (dB)",           OFFSET(max_gain),   AV_OPT_TYPE_DOUBLE, {.dbl = 20.},   0., 60., FLAGS },
     { "dual_mono", "treat mono input as dual-mono",       OFFSET(dual_mono),  AV_OPT_TYPE_BOOL,   {.i64 = 0},      0,   1,  FLAGS },
     { NULL }
@@ -101,22 +113,47 @@ static const AVOption loudlive_options[] = {
 
 AVFILTER_DEFINE_CLASS(loudlive);
 
-/* the integrated loudness of the memory: the mean energy of the blocks above the relative gate */
-static double memory_loudness(const LoudLiveContext *s)
+/* the integrated loudness of nb blocks, those above bin top counted as top: the mean of what passes the relative gate */
+static double hist_loudness(const LoudLiveContext *s, const int *hist, int nb, int top)
 {
     double sum = 0., gate;
     int n = 0;
 
-    for (int i = 0; i < s->mem_nb; i++)
-        sum += s->mem[i];
-    gate = sum / s->mem_nb * 0.1;       /* -10 LU */
+    for (int i = 0; i < BINS; i++)
+        sum += hist[i] * s->energy[FFMIN(i, top)];
+    gate = sum / nb * 0.1;              /* -10 LU */
     sum  = 0.;
-    for (int i = 0; i < s->mem_nb; i++)
-        if (s->mem[i] >= gate) {
-            sum += s->mem[i];
-            n++;
+    for (int i = 0; i < BINS; i++)
+        if (s->energy[FFMIN(i, top)] >= gate) {
+            sum += hist[i] * s->energy[FFMIN(i, top)];
+            n   += hist[i];
         }
     return 10. * log10(sum / n);
+}
+
+/* add a block to the memory; returns where the baseline should be */
+static double remember(LoudLiveContext *s, double momentary)
+{
+    int bin = av_clip(lrint((momentary + 70.) * 10.), 0, BINS - 1), n = 0, usual = 0;
+    double all, minute;
+
+    if (s->mem_nb >= 600) {
+        int old = s->mem[(s->mem_pos + s->mem_size - 600) % s->mem_size];
+        s->hist_min[old]--;
+    }
+    if (s->mem_nb == s->mem_size)
+        s->hist[s->mem[s->mem_pos]]--;
+    s->mem[s->mem_pos] = bin;
+    s->mem_pos = (s->mem_pos + 1) % s->mem_size;
+    s->mem_nb  = FFMIN(s->mem_nb + 1, s->mem_size);
+    s->hist[bin]++;
+    s->hist_min[bin]++;
+
+    while ((n += s->hist[usual]) * 20LL < s->mem_nb * 7LL)      /* 35% */
+        usual++;
+    all    = hist_loudness(s, s->hist, s->mem_nb, FFMIN(usual + (int)lrint(s->loud * 10.), BINS - 1));
+    minute = hist_loudness(s, s->hist_min, FFMIN(s->mem_nb, 600), BINS - 1);
+    return FFMIN(FFMAX(all, minute - s->over), minute + s->under);
 }
 
 static void update_gain(AVFilterContext *ctx)
@@ -128,11 +165,8 @@ static void update_gain(AVFilterContext *ctx)
     if (s->nb_in >= 4LL * s->block && momentary > s->floor) {
         double loudness, step;
 
-        s->mem[s->mem_pos] = pow(10., momentary / 10.);
-        s->mem_pos = (s->mem_pos + 1) % s->mem_size;
-        s->mem_nb  = FFMIN(s->mem_nb + 1, s->mem_size);
-        s->heard   = FFMIN(s->heard + 1, 600);
-        loudness   = memory_loudness(s);
+        s->heard = FFMIN(s->heard + 1, 600);
+        loudness = remember(s, momentary);
         /* the first minute: up to 6 dB over the time heard so far */
         step    = s->heard < 600 ? FFMAX(s->slew * 0.1, 6. / s->heard) : s->slew * 0.1;
         if (s->heard == 1)
@@ -239,6 +273,8 @@ static int config_input(AVFilterLink *inlink)
     s->mem_size = lrint(s->memory * 10.);
     if (!(s->mem = av_calloc(s->mem_size, sizeof(*s->mem))))
         return AVERROR(ENOMEM);
+    for (int i = 0; i < BINS; i++)
+        s->energy[i] = pow(10., (i - 700) / 100.);
     return 0;
 }
 
