@@ -267,14 +267,14 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
         if (d->pass[pi].sil && out->dts != AV_NOPTS_VALUE) {
             PassStream *ps = &d->pass[pi];
             int64_t exp = ps->real_end;              /* where this track's next frame belongs */
-            if (ps->start_fill && ps->fill_end != AV_NOPTS_VALUE && !ps->drop_n && out->dts > ps->fill_end &&
+            if (ps->start_fill && ps->fill_end != AV_NOPTS_VALUE && out->dts > ps->fill_end &&
                 out->dts - ps->fill_end <= av_rescale_q(60000000, AV_TIME_BASE_Q, ps->in_tb)) {
                 /* 2.0.0-pre9.6: the first real packet of a track absent since the start comes in ahead of the video
                  * output position the start fill follows (a start-up backlog: 6.5 s on the T-084 media) — the gap up
-                 * to it is still the start fill's, bridge it. 2.4.1 T-703: once — the silence can end up to half a frame
-                 * past this packet, which is dropped below; bridged again, the next one was too, for 2 s */
+                 * to it is still the start fill's, bridge it. 2.4.1 T-703: with whole frames that end before it (was: up
+                 * to half a frame past it — the packet was then dropped below, the next one bridged again, for 2 s) */
                 int64_t cur = ps->fill_end;
-                for (; cur + ps->sil_dur / 2 < out->dts; cur += ps->sil_dur)
+                for (; cur + ps->sil_dur <= out->dts; cur += ps->sil_dur)
                     copy_emit_sil(d, ps, cur);
                 ps->fill_end = cur;
             }
@@ -1233,6 +1233,18 @@ static int decl_member(const DemuxArgs *d, int si);
 static void open_seed(DemuxArgs *d, int k);
 static void audio_seed(DemuxArgs *d, int si);
 
+/* 2.4.1 T-554: a reopen brought track j's sound not back: it waits for it again as at the start (standby_adopt) */
+static void track_waits(DemuxArgs *d, int j)
+{
+    d->astream[j] = -1;
+    d->aid_set  &= ~(1u << j);
+    d->a_orphan &= ~(1u << j);
+    d->a_silent &= ~(1u << j);
+    d->aplan_fb &= ~(1u << j);
+    memset(d->sb_first, 0, sizeof d->sb_first);
+    memset(d->sb_last,  0, sizeof d->sb_last);
+}
+
 /* 2.3 T-620: open-layout stream i feeds the output (the video, a transcoded audio, a copy) */
 static int reopen_consumed(const DemuxArgs *d, int i)
 {
@@ -1482,6 +1494,8 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
     for (j = 0; j < (unsigned)d->n_audio; j++)
         if (d->astream[j] >= 0) {
             d->astream[j] = d->astream[j] < (int)old_nb ? perm[d->astream[j]] : -1;   /* -1: re-assigned by language */
+            if (d->astream[j] < 0 && g_standby_start && !decl_any(d))
+                track_waits(d, j);
             if (d->astream[j] < 0 && j < 32)         /* candidate review M2: decl_reconcile reports the outcome */
                 d->decl_lost |= 1u << j;
         }
@@ -1748,15 +1762,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                 }
             pthread_mutex_unlock(&d->pass_lock);
             for (pi = 0; pi < d->n_audio && !dcl; pi++)
-                if (d->astream[pi] >= (int)nb) {         /* ... and waits again (standby_adopt) */
-                    d->astream[pi] = -1;
-                    d->aid_set  &= ~(1u << pi);
-                    d->a_orphan &= ~(1u << pi);
-                    d->a_silent &= ~(1u << pi);
-                    d->aplan_fb &= ~(1u << pi);
-                    memset(d->sb_first, 0, sizeof d->sb_first);
-                    memset(d->sb_last,  0, sizeof d->sb_last);
-                }
+                if (d->astream[pi] >= (int)nb)
+                    track_waits(d, pi);
             int miss_a = 0, miss_d = 0;
             for (m = nb; m < old_nb; m++) {
                 if (old[m].type == AVMEDIA_TYPE_AUDIO) miss_a++;
@@ -1989,7 +1996,7 @@ static int want_score(const PassStream *ps, const AVStream *st)
     const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
     const int roles = AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_HEARING_IMPAIRED | AV_DISPOSITION_COMMENT |
                       AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_DUB | AV_DISPOSITION_CLEAN_EFFECTS |
-                      AV_DISPOSITION_DEPENDENT;
+                      AV_DISPOSITION_DEPENDENT | AV_DISPOSITION_KARAOKE;
     const int ch = st->codecpar->ch_layout.nb_channels;
     if (!ps->want_type || ps->in_index >= 0 || (int)st->codecpar->codec_type != ps->want_type ||
         (int)st->codecpar->codec_id != ps->want_id || strcmp(lg ? lg->value : "", ps->want_lang) ||
@@ -2015,16 +2022,19 @@ static void want_take(DemuxArgs *d, int pi, int si)
 
 /* may stream si feed this copy (or, any = 1, a -map that names streams of every programme)? In a PMT, and a rule's in the
  * picture's programme; a stream dropped from the PMT is nobody's */
-static int want_member(const DemuxArgs *d, int any, int si)
+static int in_a_pmt(const AVFormatContext *f, int si)
 {
     int i, k;
-    if (!any)
-        return decl_member(d, si);
-    for (i = 0; i < (int)d->ifmt->nb_programs; i++)
-        for (k = 0; k < (int)d->ifmt->programs[i]->nb_stream_indexes; k++)
-            if ((int)d->ifmt->programs[i]->stream_index[k] == si)
+    for (i = 0; i < (int)f->nb_programs; i++)
+        for (k = 0; k < (int)f->programs[i]->nb_stream_indexes; k++)
+            if ((int)f->programs[i]->stream_index[k] == si)
                 return 1;
-    return !d->ifmt->nb_programs;
+    return !f->nb_programs;
+}
+
+static int want_member(const DemuxArgs *d, int any, int si)
+{
+    return any ? in_a_pmt(d->ifmt, si) : decl_member(d, si);
 }
 
 /* one stream, at its first packet: the waiting copy it suits best takes it. Another PID with other (or unknown) channels
@@ -2169,7 +2179,7 @@ static int slot_bind(DemuxArgs *d)
         if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
             !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
             dec &= ~(1ULL << si);
-        else if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+        else if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && in_a_pmt(f, si))
             any |= 1ULL << si;
     d->wrap_off = in->wrap_off; d->wrap_last = in->wrap_last; d->wrap_wall_last = in->wrap_wall_last;
     d->ts_outl = in->ts_outl; d->edit_us = in->edit_us;
@@ -2201,7 +2211,7 @@ static int slot_bind(DemuxArgs *d)
                 si = pk.stream;
         } else
             for (si = 0; si < nb; si++)
-                if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+                if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && (!d->single || in_a_pmt(f, si)) &&
                     avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) > 0)
                     break;
         if (si == nb) {
@@ -2433,7 +2443,7 @@ static void open_seed(DemuxArgs *d, int k)
         if (pi < d->n_pass)
             return;                                /* already carried (review: one stream, one output) */
         for (pi = 0; pi < d->n_pass; pi++)
-            if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
+            if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte && !d->pass[pi].want_type) {
                 pass_lock_take(d);                 /* T-620 (Codex M4): the master scans in_index under it */
                 d->pass[pi].in_index = k;
                 d->pass[pi].in_tb    = f->streams[k]->time_base;
@@ -2789,7 +2799,7 @@ static int standby_adopt(DemuxArgs *d, int si)
                 continue;
         } else if (ptv_bind_parse(d->abind[j], &r) > 0 ? (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX) ||
                                                   ptv_bind_audio_in(f, slot, &r, 0, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
-                                                : avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
+                                                : !in_a_pmt(f, si) || avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
             continue;
         ptv_tl_grow(d->tl, si + 1);
         if (d->wrap_last[si] == AV_NOPTS_VALUE)
@@ -3465,7 +3475,7 @@ void *demux_thread(void *arg)
                 adopt = 1;
             if (!adopt && pkt->stream_index < d->nb_streams_cap && ls->codecpar->codec_id == AV_CODEC_ID_SCTE_35)
                 for (pi = 0; pi < d->n_pass; pi++)
-                    if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte) {
+                    if (d->pass[pi].declared && d->pass[pi].in_index < 0 && d->pass[pi].is_scte && !d->pass[pi].want_type) {
                         pass_lock_take(d);
                         d->pass[pi].in_index = pkt->stream_index;
                         d->pass[pi].in_tb    = ls->time_base;
@@ -4700,6 +4710,8 @@ static int demux_dispatch(DemuxArgs *d, AVPacket *out)
                     if (av_thread_message_queue_send(d->audio_q[k], &fs, AV_THREAD_MESSAGE_NONBLOCK) < 0)
                         av_packet_free(&fs);
                 }
+                if (g_standby_start && d->single)    /* T-554: parked at the join, and nothing but video since */
+                    park_drain(d, 0);
                 if (g_copy_gapfill && d->single && d->n_pass && !ptv_src_holding())   /* 2.0.0-pre9.4 (T-083) */
                     copy_gap_watch(d, nw);
             }
