@@ -3381,7 +3381,7 @@ void *demux_thread(void *arg)
                                                                   * itself; 2.2 T-427: a new PMT at once (a re-bind) */
                 ptv_src_check(d, pnow), looked = 1;
             if (looked)                              /* T-554: what this source carries, remembered for a start without it */
-                ptv_layout_look(FFMAX(d->rsync_slot, 0), d->ifmt, d->vstream, pnow - d->v_last_wc < 2000000, pnow);
+                ptv_layout_look(FFMAX(d->rsync_slot, 0), d->ifmt, d->vstream, d->v_last_wc, pnow);
         }
         /* 2.0.0-pre17 T-348 (see aac_next): a frame without its own PES label (pos < 0: lavf split it out of the
          * PES and interpolated its label) gets the previous label + the previous frame's ADTS duration */

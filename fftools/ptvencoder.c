@@ -3569,12 +3569,13 @@ static void cc_pend_add(DecodeCtx *d, const AVPacket *pkt)
  * RAV / RAV_Espanol at a mass restart ran without teletext); the log names the channels to pin */
 static void cc_tap_ordered(DecodeCtx *d, AVFrame *frame)
 {
-    const AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC);
+    const AVFrameSideData *sd = g_layout_dir || (!d->cc.on && d->cc_off_seen < 10) ?
+                                av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC) : NULL;
     int k, real = 0;
     for (k = 0; sd && k + 2 < sd->size; k += 3)   /* a valid 608 pair that is not null padding (many encoders send
                                                    * A/53 with nulls only: that is no caption carrier) */
         real += (sd->data[k] & 4) && (sd->data[k] & 3) < 2 && ((sd->data[k + 1] | sd->data[k + 2]) & 0x7f);
-    if (real)
+    if (real && g_layout_dir)
         ptv_layout_cc(d->hb_slot);                /* T-554: remembered with the source's layout */
     if (!d->cc.on) {
         if (d->cc_off_seen < 10 && (d->cc_off_seen += real) >= 10)
