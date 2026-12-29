@@ -5871,6 +5871,9 @@ short-term loudness only gradually, the momentary loudness also caps the gain at
 once (see @option{fast}). Peaks are not limited; follow this filter with the
 alimiter filter.
 
+In a passage far below the last minute the gain does not rise above the level the
+memory gives, so its noise is not brought up.
+
 The filter accepts the following options:
 
 @table @option
