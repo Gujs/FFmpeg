@@ -40,6 +40,8 @@
  * most loud LU above the level that 35% of the blocks stay below. And no minute may stray far: the baseline is kept
  * within over LU below and under LU above the loudness of the last minute, so ads that go on come down to
  * target + over and a long quiet programme comes up to target - under, while a scene keeps its level.
+ * In a passage below the relative gate of the last minute the gain recovers from what was loud before it, but does not
+ * rise above the memory's level: the noise would come up with it.
  * The baseline moves by slew dB/s at most (faster in the first minute); the gain never exceeds max_gain.
  * Peaks are not limited here; follow with alimiter (oversampled for true peak).
  */
@@ -79,6 +81,8 @@ typedef struct LoudLiveContext {
     double alpha;       ///< smoothing coefficient per block
     double gain_db;     ///< target - base + rel, at most max_gain and cap
     double base;        ///< the baseline: the integrated loudness of the memory, slew limited
+    double all;         ///< the integrated loudness of the memory
+    double gate;        ///< relative gate of the last minute: below it the gain only recovers
     double rel;         ///< smoothed correction against the baseline (outside +- LRA/2)
     uint16_t *mem;      ///< block loudness (bin) of the last memory seconds of audible sound (ring), one per 100 ms
     int mem_size, mem_nb, mem_pos;
@@ -135,7 +139,7 @@ static double hist_loudness(const LoudLiveContext *s, const int *hist, int nb, i
 static double remember(LoudLiveContext *s, double momentary)
 {
     int bin = av_clip(lrint((momentary + 70.) * 10.), 0, BINS - 1), n = 0, usual = 0;
-    double all, minute;
+    double minute;
 
     if (s->mem_nb >= 600) {
         int old = s->mem[(s->mem_pos + s->mem_size - 600) % s->mem_size];
@@ -151,9 +155,12 @@ static double remember(LoudLiveContext *s, double momentary)
 
     while ((n += s->hist[usual]) * 20LL < s->mem_nb * 7LL)      /* 35% */
         usual++;
-    all    = hist_loudness(s, s->hist, s->mem_nb, FFMIN(usual + (int)lrint(s->loud * 10.), BINS - 1));
+    s->all = hist_loudness(s, s->hist, s->mem_nb, FFMIN(usual + (int)lrint(s->loud * 10.), BINS - 1));
     minute = hist_loudness(s, s->hist_min, FFMIN(s->mem_nb, 600), BINS - 1);
-    return FFMIN(FFMAX(all, minute - s->over), minute + s->under);
+    s->gate = minute - 10.;
+    if (momentary < s->gate)
+        return FFMIN(s->base, FFMAX(s->all, minute - s->over));
+    return FFMIN(FFMAX(s->all, minute - s->over), minute + s->under);
 }
 
 static void update_gain(AVFilterContext *ctx)
@@ -187,6 +194,8 @@ static void update_gain(AVFilterContext *ctx)
         if (shortterm > s->floor && shortterm >= s->base - 10.) {
             double rel = s->base - shortterm + av_clipd(shortterm - s->base, -lra2, lra2);
 
+            if (momentary < s->gate)
+                rel = FFMIN(rel, FFMAX(s->rel, s->base - s->all));
             if (rel < s->rel || momentary > s->floor)   /* a pause is not raised above the baseline's gain */
                 s->rel += s->alpha * (rel - s->rel);
         } else if (s->rel < 0.) {   /* what a loud passage before it left */
