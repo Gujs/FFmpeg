@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.4.2-pre2"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.2-pre3"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -459,6 +459,7 @@ _Atomic int64_t g_hb_demux_wall[PTV_MAX_INPUT];
 _Atomic int     g_hb_vq[PTV_MAX_INPUT];
 _Atomic int     g_hb_out_pos;
 _Atomic int64_t g_hb_out_wall;
+int64_t g_tl_min_us = 60000000;           /* T-668: a minute of chk_minute(); TEST-ONLY: PTV_TEST_TL_MIN_S */
 int64_t g_test_vdec_stall_us;   /* TEST-ONLY (PTV_TEST_VDEC_STALL_S, precedent PTV_SLOW_US):
                                  * sleep the vdec loop once after 60s of runtime so the
                                  * [PTV-STALL] path live-fires in a gate — never ship an
@@ -9020,6 +9021,7 @@ int main(int argc, char **argv)
     /* PTV_DELIVERY_CAP_MS / PTV_DELIVERY_MAXQ override parses moved to resolve_cushions() (0.9.18 M1) */
     /* 0.9.18.7: PTV_AF_ACQUIRE_MS (100ms) / PTV_AF_RATE_MS_S (10) internalized —
      * see g_af_acquire_us / g_af_rate_us */
+    { const char *ts = getenv("PTV_TEST_TL_MIN_S"); if (ts && atoi(ts) > 0) g_tl_min_us = FFMIN(atoi(ts), 60) * 1000000LL; }
     { const char *ts = getenv("PTV_TEST_VDEC_STALL_S"); if (ts && atoi(ts) > 0) g_test_vdec_stall_us = (int64_t)atoi(ts) * 1000000; }   /* TEST-ONLY: [PTV-STALL] live-fire */
     { const char *ts = getenv("PTV_TEST_VDEC_STALL_AT_S"); if (ts && atoi(ts) >= 0) g_test_vdec_stall_at_us = (int64_t)atoi(ts) * 1000000; }   /* TEST-ONLY (pre23): stall trigger time; 0 = startup wedge */
     /* 0.9.18.7: PTV_PLL_EMA_SHIFT (7) / PTV_PLL_TAU_MS (5000) / PTV_PLL_ACQUIRE_MS (40) /
