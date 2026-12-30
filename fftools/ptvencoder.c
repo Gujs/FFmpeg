@@ -6139,7 +6139,7 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
          * later output asks for something else; the same values (what the launcher and
          * -ladder give every rung) are harmless, so say nothing for those (T-720). */
         for (gi = 1; gi < outs->nb_groups; gi++) {
-            static const char *const o[] = { "cc_extract", "cc_auto", "cc_slots", "cc_lang", "cc_page", "cc_style", "cc_magazine" };
+            static const char *const o[] = { "cc_extract", "nocc_extract", "cc_auto", "nocc_auto", "cc_slots", "cc_lang", "cc_page", "cc_style", "cc_magazine" };
             for (int k = 0; k < FF_ARRAY_ELEMS(o); k++) {
                 const char *vn = og_get(&outs->groups[gi], o[k]), *v0 = og_get(&outs->groups[0], o[k]);
                 if (!vn || (v0 && !strcmp(vn, v0)))
@@ -6754,12 +6754,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             av_dict_copy(&vopts, g->codec_opts, 0);
             if (sel[r].vbr) av_dict_set(&vopts, "b", sel[r].vbr, 0);
             /* 2.2 T-426: the GOP (2 s, or -g) is forced on the output ticks for every rung (encode_push_inner). The encoder is
-             * told one frame more: its count starts again at every forced IDR, so it never places one of its own on a whole
-             * rung, and its rate control plans for the GOP it really gets (T-714). PTV_NO_GOP_ALIGN=1 = as before */
+             * told one frame more: its count starts again at every forced IDR, so it never places one of its own, and
+             * its rate control plans for the GOP it really gets (T-714: told "endless", NVENC lost 0.7-0.8 dB). PTV_NO_GOP_ALIGN=1 = as before */
             if (!getenv("PTV_NO_GOP_ALIGN")) {
-                if ((ge = av_dict_get(vopts, "g", NULL, 0)) && atoi(ge->value) > 0)
-                    rung[r].venc->gop_size = atoi(ge->value);
-                g_gop_align = rung[r].venc->gop_size;
+                /* one GOP for all rungs: the last output's -g, known before the first encoder opens */
+                if (!r) {
+                    ge = av_dict_get(outs->groups[n_rung - 1].codec_opts, "g", NULL, 0);
+                    g_gop_align = ge && atoi(ge->value) > 0 ? FFMIN(atoi(ge->value), INT_MAX - 1) : rung[r].venc->gop_size;
+                }
                 av_dict_set(&vopts, "g", NULL, 0);
                 rung[r].venc->gop_size = g_gop_align + 1;
                 av_dict_set(&vopts, "forced-idr", "1", 0);   /* NVENC / x264: a forced keyframe is an IDR */
