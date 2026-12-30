@@ -42,7 +42,7 @@
  *   1.0067x real time); anchored once, the hold took all of it as delay (0.5 -> 4.9 s), and a source drifting the other
  *   way would empty it for good. Packets later than D pass as they come (as unregulated), reported per minute;
  * - 2.2.7 T-567: the refill (the schedule running slower, the hold growing back after a hole) is capped at 1 %. At 2 %
- *   it outran the output's occupancy servo (at most 1.5 % slower, ptvencoder_clock.c): the 0.5 % gap came out of the
+ *   it outran the output's occupancy servo (then at most 1.5 % slower, ptvencoder_clock.c): the 0.5 % gap came out of the
  *   1 s frame queue, which ran dry ~75 s into a refill of a few seconds -> a repeated picture every ~7 s for the rest of
  *   it plus a false [PTV-SELFHEAL] (glo Otaku / Unique_TV / EPIC_MUSIC / REDE_GOSPEL with -regulate 8-11, 2026-12-07;
  *   key sync_late_6). 1 % keeps the gap inside that servo even with a source 0.5 % slow; a hole of N s now refills in
@@ -108,7 +108,7 @@
 #define REG_SV_WIN   10000000                       /* T-439: the servo's window (us) */
 #define REG_SV_TAU   30                             /* T-439: its time constant (s) */
 #define REG_SV_MAX   20000                          /* T-439: its largest rate change (ppm) */
-#define REG_SV_REFILL 10000                         /* T-567: its largest refill (ppm): below the 1.5 % the output's
+#define REG_SV_REFILL 10000                         /* T-567: its largest refill (ppm): below the 2 % the output's
                                                      * occupancy servo can slow (clock.c), so a refill never empties
                                                      * the 1 s frame queue behind it */
 #define REG_CAP0     2048                           /* T-439: the FIFO's first size (datagrams) */

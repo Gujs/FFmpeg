@@ -5,6 +5,15 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.2-pre2 — fewer repeated pictures on a slow source (T-713)
+
+- **T-713** Far fewer repeated pictures on a source whose time stamps run 1-1.5 % slow (Greater_Love_TV: ~40 in 14 min after a
+  start). The output slowed by 0.05 % per picture missing from the buffer and at most 1.5 %, which it reached only with the buffer
+  empty. It now slows by up to 2 %, reached with half of the base buffer left, at any frame rate.
+- **T-722** A copied AC-3 / E-AC-3 track after an outage: the silence that fills it now reaches the first real packet, a gap of
+  about 60 s at most (was 3 s). It stopped where the outage ended when more than 3 s were missing: a hole of 3 s in the track, and the picture held up to
+  1.7 s for it. 2.9 s are normal there; the slower output before the outage (T-713) made it more than 3 s in 4 of 6 runs.
+
 ## 2.4.2-pre1 — better pictures at the same bitrate (T-714)
 
 - **T-714** The video encoder is told the GOP length it gets (one picture more, so that its own key frame never falls on a forced one). Since 2.2.0 (T-426) ptvencoder places every key frame itself, on the
