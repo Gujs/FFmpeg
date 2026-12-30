@@ -10,7 +10,8 @@ the v2 `0001` patch (additive, travels with the source to the build box).
 - **T-668** `lipsync=--` no longer stays until the next reopen after a step of the sound's labels that could not be answered (sound
   without a steady place over seconds: big PES, a slow muxer). The sound's place is taken minute by minute: at the place of the last
   5 minutes before the step for 5 minutes in a row, the reading comes back ("back at its place from before it for 5 min"). Only the
-  status changes: labels stay as sent, nothing is repaired. A source whose place moves from minute to minute keeps `--`.
+  status changes: labels stay as sent, nothing is repaired. A source whose place moves from minute to minute, or was not known
+  before the step, keeps `--`.
 
 ## 2.4.2-pre2 — fewer repeated pictures on a slow source (T-713)
 

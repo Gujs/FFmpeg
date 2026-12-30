@@ -311,7 +311,7 @@ void ptv_print_log_legend(void)
         av_log(NULL, AV_LOG_INFO,
             "             `--` also for sound with a step of its own labels not answered ([PTV-TL] 'to be\n"
             "             checked' .. 'was a relabel' / 'was sound sent twice' / 'was taken back'; after 'is not\n"
-            "             answered' it stays until the sound was back at its place for 5 min, or the source is\n"
+            "             answered' it stays until the sound was back at its known place for 5 min, or the source is\n"
             "             opened again; the sound may be off)\n");
     av_log(NULL, AV_LOG_INFO,
         "  corr       (1.0.1-pre14, only when nonzero/engaged) residual-sync\n"

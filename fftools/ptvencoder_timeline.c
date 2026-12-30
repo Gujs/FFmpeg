@@ -65,6 +65,7 @@ typedef struct TlPkt {
 /* 2.4.2 T-668: its place minute by minute, for a question that ended unanswered (chk_minute) */
 #define TL_MIN_N      480           /* readings a minute holds at TL_SKEW_US */
 #define TL_MIN_LEAST  30            /* fewer are no minute (a pause) */
+#define TL_MIN_GAP    5000000       /* no reading for so long: a new minute (the sound was away) */
 #define TL_MIN_K      5             /* so many steady minutes before the step, so many in a row back at their place after it */
 #define TL_CHK_WAIT   10000000      /* T-686: so long after the first step the sound's lateness waits for the answer (6.5 s at best) */
 #define TL_CHK_BACK   150000        /* ... from this size: smaller ones happen by themselves (holes, jitter) */
@@ -154,7 +155,7 @@ typedef struct TlStream {
     int64_t chk_wref, chk_k, chk_dev;         /* ... while the program offset is chk_k; chk_ref is this steady */
     int64_t chk_gone;                         /* its sound dropped here past its path's end: no step of its next packet, which
                                                * uses it up (path_take, release) */
-    int64_t mnt[TL_MIN_N], mnt_v;             /* T-668: the readings of the current minute, which began at this v_run ... */
+    int64_t mnt[TL_MIN_N], mnt_v, mnt_l;      /* T-668: the readings of the current minute, its first and last at these v_run ... */
     int     mnt_n;
     int64_t mnt_ref[TL_MIN_K], mnt_rep;       /* ... the medians of the last minutes without a question, with this repair on it ... */
     int     mnt_refs, mnt_run;                /* ... how many; the minutes in a row at their place since it ended unanswered */
@@ -606,6 +607,8 @@ static int64_t tl_skew(const DemuxArgs *d, const PtvTimeline *t, const AVPacket 
     return s_us - t->v_us;
 }
 
+static int64_t chk_tol_stay(int64_t S);
+
 static int cmp_i64(const void *a, const void *b)
 {
     return FFDIFFSIGN(*(const int64_t *)a, *(const int64_t *)b);
@@ -654,7 +657,7 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               20 s of pictures, its own sound there or not (none while   UNANSWERED, one warning; not while a window
  *                    they are away: T-658, an outage's sound comes first)     is open: its step may count (T-662)
  * UNANSWERED         5 minutes of pictures in a row at the place of the 5      NONE, labels stay as sent
- *                    before the question (chk_minute, T-668)
+ *                    before the question, where that is known (chk_minute)
  * UNANSWERED         a step, its own or the pictures'                          UNANSWERED, the minutes are counted anew
  * UNANSWERED         anything else but a reopen                                UNANSWERED
  * A source that steps every < 20 s keeps the question open: accepted. Its labels go out as sent, lipsync= says --, one line
@@ -700,17 +703,35 @@ static int skew_blocks(const TlStream *s, int64_t end, int K, int wall, int64_t 
     return 1;
 }
 
+/* T-668: the place of its last minutes before the question: known if they lie within tol of their median */
+static int mnt_place(const TlStream *s, int64_t tol, int64_t *ref)
+{
+    int64_t m[TL_MIN_K];
+    if (s->mnt_refs < TL_MIN_K)
+        return 0;
+    memcpy(m, s->mnt_ref, sizeof(m));
+    qsort(m, TL_MIN_K, sizeof(*m), cmp_i64);
+    *ref = m[TL_MIN_K / 2];
+    return FFMAX(m[TL_MIN_K - 1] - *ref, *ref - m[0]) <= tol;
+}
+
 /* T-668: a source whose sound has no steady place over seconds (big PES, a muxer that catches up slowly) often has one over
  * minutes: the medians of 60 s of 125 ms readings. Asking the 5 s question on and on would some day find a relabel "back" by
  * chance. Simulated on 14 real series of 24-80 min, asked every minute to their end: a relabel never taken for back, sound
  * that is back found in 64 % (160 ms) to 90 % (600 ms and more), mostly after the 5 minutes. A source without a steady
  * minute (NATiV: its place moves by up to 1.2 s from one to the next) is never answered: status only, no repair ever.
+ * A minute lies between two events and holds no open question (tl_event, below): what came before says nothing about after.
  * Takes one reading; 1 = this ended the wait */
 static int chk_minute(TlStream *s, int64_t d, int64_t v)
 {
-    int64_t m, ref[TL_MIN_K];
-    int i, full = s->mnt_n && v - s->mnt_v >= g_tl_min_us, n = s->mnt_n;
-    if (full) {
+    int64_t m, ref;
+    int n;
+    if (s->chk == TL_CHK_OPEN || v - s->mnt_l > TL_MIN_GAP)
+        s->mnt_n = 0;
+    s->mnt_l = v;
+    if (s->chk == TL_CHK_OPEN)
+        return 0;
+    if ((n = s->mnt_n) && v - s->mnt_v >= g_tl_min_us) {
         qsort(s->mnt, n, sizeof(*s->mnt), cmp_i64);
         m = s->mnt[n / 2];
         s->mnt_n = 0;
@@ -723,12 +744,13 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
                 s->mnt_ref[0] = m;
                 s->mnt_refs   = FFMIN(s->mnt_refs + 1, TL_MIN_K);
             }
-        } else if (s->chk == TL_CHK_UNANSWERED && s->mnt_refs == TL_MIN_K) {
-            memcpy(ref, s->mnt_ref, sizeof(ref));
-            qsort(ref, TL_MIN_K, sizeof(*ref), cmp_i64);
-            i = n >= TL_MIN_LEAST && ref[TL_MIN_K - 1] - ref[TL_MIN_K / 2] <= s->mnt_tol &&
-                ref[TL_MIN_K / 2] - ref[0] <= s->mnt_tol && llabs(m - ref[TL_MIN_K / 2]) <= s->mnt_tol;
-            s->mnt_run = i ? s->mnt_run + 1 : 0;
+        } else {
+            /* steps that took each other back leave the tolerance of the smallest; else that of what is left as well */
+            int64_t tol = llabs(s->chk_s) < TL_CHK_MIN ? s->mnt_tol : FFMIN(s->mnt_tol, chk_tol_stay(s->chk_s));
+            if (n >= TL_MIN_LEAST && mnt_place(s, tol, &ref) && llabs(m - ref) <= tol)
+                s->mnt_run++;
+            else
+                s->mnt_run = 0;
         }
     }
     if (!s->mnt_n)
@@ -838,6 +860,7 @@ static void tl_event(PtvTimeline *t)
             s->chk_keep_ok = 1;
         }
         chk_again(t, s);
+        s->mnt_n = 0;
     }
 }
 
@@ -848,7 +871,7 @@ static void chk_unanswered(const DemuxArgs *d, PtvTimeline *t, int si, const cha
     s->mnt_n = s->mnt_run = 0;
     t->ev_n++;
     av_log(NULL, AV_LOG_WARNING, "[PTV-TL] in%d event #%"PRId64" (stream %d): its step %+.3f s is not answered (%s) — labels "
-           "stay as sent, the sound may be off; lipsync= reads -- for it until it was at its place from before for 5 min, or the source is opened again\n",
+           "stay as sent, the sound may be off; lipsync= reads -- for it until it was at its place from before for 5 min (where known), or the source is opened again\n",
            d->rsync_slot, t->ev_n, si, s->chk_s / 1e6, why);
 }
 
@@ -900,8 +923,8 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     s->mnt_n = s->mnt_run = 0;
     if (s->chk != TL_CHK_NONE)
         s->mnt_tol = FFMIN(s->mnt_tol, chk_tol_stay(js));
-    else if (end == AV_NOPTS_VALUE || s->rep_us != s->mnt_rep)
-        s->mnt_refs = 0;
+    else if (end == AV_NOPTS_VALUE || s->rep_us - (s->chk_isret ? js : 0) != s->mnt_rep)
+        s->mnt_refs = 0;                       /* a repair taken back (js) leaves its labels as they were */
     else
         s->mnt_tol = chk_tol_stay(js);
     if (s->chk == TL_CHK_UNANSWERED) {
@@ -918,7 +941,9 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
          * from before, no relabel, however steady it was between the two */
         int back = s->chk_moved && (s->chk_moved > 0) != (js > 0);
         int same = back || !s->chk_moved;
-        int64_t dev = chk_place(s, end, 0, &s->chk_ref);
+        int64_t dev = chk_place(s, end, 0, &s->chk_ref), mref;
+        if (dev <= s->mnt_tol && mnt_place(s, s->mnt_tol, &mref) && llabs(s->chk_ref - mref) > s->mnt_tol)
+            s->mnt_refs = 0;                   /* T-668: it had left the place of its minutes already */
         s->chk_dev   = dev;
         s->chk_k     = t->k_us;
         s->chk_wall  = !back && !jv && dev > chk_tol(js) && dev != INT64_MAX &&
@@ -2557,15 +2582,12 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
     }
     if (skew_add(s, tl_skew(d, t, pkt, s_us), s_us - nw, t->v_run)) {
         int64_t rp = s->chk == TL_CHK_OPEN ? chk_answer(d, t, si) : 0;
-        if (rp)
-            s->mnt_n = 0;                      /* the minutes from before it: its place again, with this repair */
-        if (chk_minute(s, s->skew[0].d, t->v_run)) {
-            s->chk = TL_CHK_NONE;
+        if (!rp && chk_minute(s, s->skew[0].d, t->v_run)) {     /* status only: no event for the audio thread */
+            s->chk     = TL_CHK_NONE;
+            s->mnt_rep = s->rep_us;
             s->mnt_run = 0;
-            t->ev_n++;
-            av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d event #%"PRId64" (stream %d): its step %+.3f s: back at its place from "
-                   "before it for 5 min, labels stay as sent; lipsync= reads it again\n", d->rsync_slot, t->ev_n, si,
-                   s->chk_s / 1e6);
+            av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d stream %d: its step %+.3f s: back at its place from before it for "
+                   "5 min, labels stay as sent; lipsync= reads it again\n", d->rsync_slot, si, s->chk_s / 1e6);
         }
         if (rp) {
             int j;
@@ -2581,7 +2603,7 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
                 s->skew[j].d += rp;
                 s->skew[j].w += rp;
             }
-            s->skew_rep = s->mnt_rep = s->rep_us;
+            s->skew_rep = s->mnt_rep = s->rep_us;   /* the minutes from before it: its place again, with this repair */
         }
     }
     path_take(s, s_us, nw);
