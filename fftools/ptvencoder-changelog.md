@@ -5,6 +5,13 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.2-pre3 — a lip sync reading that comes back (T-668)
+
+- **T-668** `lipsync=--` no longer stays until the next reopen after a step of the sound's labels that could not be answered (sound
+  without a steady place over seconds: big PES, a slow muxer). The sound's place is taken minute by minute: at the place of the last
+  5 minutes before the step for 5 minutes in a row, the reading comes back ("back at its place from before it for 5 min"). Only the
+  status changes: labels stay as sent, nothing is repaired. A source whose place moves from minute to minute keeps `--`.
+
 ## 2.4.2-pre2 — fewer repeated pictures on a slow source (T-713)
 
 - **T-713** Far fewer repeated pictures on a source whose time stamps run 1-1.5 % slow (Greater_Love_TV: ~40 in 14 min after a
