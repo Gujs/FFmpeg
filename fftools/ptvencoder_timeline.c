@@ -65,6 +65,7 @@ typedef struct TlPkt {
 /* 2.4.2 T-668: its place minute by minute, for a question that ended unanswered (chk_minute) */
 #define TL_MIN_N      480           /* readings a minute holds at TL_SKEW_US */
 #define TL_MIN_LEAST  30            /* fewer are no minute (a pause) */
+#define TL_MIN_TOL    40000         /* ... each this near, whatever its steps say they left: some are seen by no one */
 #define TL_MIN_GAP    5000000       /* no reading for so long: a new minute (the sound was away) */
 #define TL_MIN_K      5             /* so many steady minutes before the step, so many in a row back at their place after it */
 #define TL_CHK_WAIT   10000000      /* T-686: so long after the first step the sound's lateness waits for the answer (6.5 s at best) */
@@ -159,7 +160,6 @@ typedef struct TlStream {
     int     mnt_n;
     int64_t mnt_ref[TL_MIN_K], mnt_rep;       /* ... the medians of the last minutes without a question, with this repair on it ... */
     int     mnt_refs, mnt_run;                /* ... how many; the minutes in a row at their place since it ended unanswered */
-    int64_t mnt_tol;                          /* ... within this */
     int     er_past;                          /* T-661: past the span the last program event erased (er_lo/er_hi) — its own:
                                                * the first audio past it ended it for the others */
 } TlStream;
@@ -607,8 +607,6 @@ static int64_t tl_skew(const DemuxArgs *d, const PtvTimeline *t, const AVPacket 
     return s_us - t->v_us;
 }
 
-static int64_t chk_tol_stay(int64_t S);
-
 static int cmp_i64(const void *a, const void *b)
 {
     return FFDIFFSIGN(*(const int64_t *)a, *(const int64_t *)b);
@@ -703,8 +701,8 @@ static int skew_blocks(const TlStream *s, int64_t end, int K, int wall, int64_t 
     return 1;
 }
 
-/* T-668: the place of its last minutes before the question: known if they lie within tol of their median */
-static int mnt_place(const TlStream *s, int64_t tol, int64_t *ref)
+/* T-668: the place of its last minutes before the question */
+static int mnt_place(const TlStream *s, int64_t *ref)
 {
     int64_t m[TL_MIN_K];
     if (s->mnt_refs < TL_MIN_K)
@@ -712,14 +710,14 @@ static int mnt_place(const TlStream *s, int64_t tol, int64_t *ref)
     memcpy(m, s->mnt_ref, sizeof(m));
     qsort(m, TL_MIN_K, sizeof(*m), cmp_i64);
     *ref = m[TL_MIN_K / 2];
-    return FFMAX(m[TL_MIN_K - 1] - *ref, *ref - m[0]) <= tol;
+    return FFMAX(m[TL_MIN_K - 1] - *ref, *ref - m[0]) <= TL_MIN_TOL;
 }
 
 /* T-668: a source whose sound has no steady place over seconds (big PES, a muxer that catches up slowly) often has one over
  * minutes: the medians of 60 s of 125 ms readings. Asking the 5 s question on and on would some day find a relabel "back" by
- * chance. Simulated on 14 real series of 24-80 min, asked every minute to their end: a relabel never taken for back, sound
- * that is back found in 64 % (160 ms) to 90 % (600 ms and more), mostly after the 5 minutes. A source without a steady
- * minute (NATiV: its place moves by up to 1.2 s from one to the next) is never answered: status only, no repair ever.
+ * chance. Simulated on 14 real series of 24-80 min, asked every minute to their end: 120 ms off taken for back in 0.1 %
+ * (0.7 % at worst), sound that is back found on 13 of them (always on the steady ones, 9-78 % on the others). A source without a
+ * steady minute (NATiV: its place moves by up to 1.2 s from one to the next) is never answered: status only, no repair ever.
  * A minute lies between two events and holds no open question (tl_event, below): what came before says nothing about after.
  * Takes one reading; 1 = this ended the wait */
 static int chk_minute(TlStream *s, int64_t d, int64_t v)
@@ -745,9 +743,7 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
                 s->mnt_refs   = FFMIN(s->mnt_refs + 1, TL_MIN_K);
             }
         } else {
-            /* steps that took each other back leave the tolerance of the smallest; else that of what is left as well */
-            int64_t tol = llabs(s->chk_s) < TL_CHK_MIN ? s->mnt_tol : FFMIN(s->mnt_tol, chk_tol_stay(s->chk_s));
-            if (n >= TL_MIN_LEAST && mnt_place(s, tol, &ref) && llabs(m - ref) <= tol)
+            if (n >= TL_MIN_LEAST && mnt_place(s, &ref) && llabs(m - ref) <= TL_MIN_TOL)
                 s->mnt_run++;
             else
                 s->mnt_run = 0;
@@ -918,15 +914,11 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         chk_wall_off(s);                       /* also where the sound stepped with them (js 0) */
     if (!js || (s->chk != TL_CHK_OPEN && llabs(js) < TL_CHK_MIN))
         return;
-    /* T-668: the minutes from before are the reference from the first step of a question on, with the tolerance of its
-     * smallest; without a question its place is another now */
+    /* T-668: the minutes from before are the reference from the first step of a question on; without a question its place is
+     * another now. A repair taken back (js) leaves its labels as they were */
     s->mnt_n = s->mnt_run = 0;
-    if (s->chk != TL_CHK_NONE)
-        s->mnt_tol = FFMIN(s->mnt_tol, chk_tol_stay(js));
-    else if (end == AV_NOPTS_VALUE || s->rep_us - (s->chk_isret ? js : 0) != s->mnt_rep)
-        s->mnt_refs = 0;                       /* a repair taken back (js) leaves its labels as they were */
-    else
-        s->mnt_tol = chk_tol_stay(js);
+    if (s->chk == TL_CHK_NONE && (end == AV_NOPTS_VALUE || s->rep_us - (s->chk_isret ? js : 0) != s->mnt_rep))
+        s->mnt_refs = 0;
     if (s->chk == TL_CHK_UNANSWERED) {
         s->chk_s += js;
         return;
@@ -942,7 +934,7 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         int back = s->chk_moved && (s->chk_moved > 0) != (js > 0);
         int same = back || !s->chk_moved;
         int64_t dev = chk_place(s, end, 0, &s->chk_ref), mref;
-        if (dev <= s->mnt_tol && mnt_place(s, s->mnt_tol, &mref) && llabs(s->chk_ref - mref) > s->mnt_tol)
+        if (dev != INT64_MAX && mnt_place(s, &mref) && llabs(s->chk_ref - mref) > TL_MIN_TOL + dev)
             s->mnt_refs = 0;                   /* T-668: it had left the place of its minutes already */
         s->chk_dev   = dev;
         s->chk_k     = t->k_us;
