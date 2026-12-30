@@ -5,6 +5,11 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.1-pre2 — 2.4.1-pre1 that builds on Linux
+
+2.4.1-pre1 did not compile with glibc: `ptvencoder_layout.c` used `O_NOFOLLOW` and `O_CLOEXEC`, which glibc hides at FFmpeg's POSIX
+level. It defines `_GNU_SOURCE` now. No other change.
+
 ## 2.4.1-pre1 — a start needs neither ffprobe nor the source (T-506, T-554)
 
 **Bars and silence from the first second (T-506).** `-standby WxH@rate`: a start without the source puts bars and silence on every

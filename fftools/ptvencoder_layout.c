@@ -39,6 +39,9 @@
  * unchanged source can never restart a channel twice.
  */
 
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE                             /* glibc: O_NOFOLLOW, O_CLOEXEC, flock() */
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
