@@ -735,7 +735,7 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
         m = s->mnt[n / 2];
         s->mnt_n = 0;
         if (s->chk == TL_CHK_NONE) {
-            if (s->rep_us != s->mnt_rep)
+            if (s->rep_us != s->mnt_rep || n < TL_MIN_LEAST)
                 s->mnt_refs = 0;
             s->mnt_rep = s->rep_us;
             if (n >= TL_MIN_LEAST) {
