@@ -5,6 +5,16 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.2-pre1 — better pictures at the same bitrate (T-714)
+
+- **T-714** The video encoder is told the GOP length it gets (one picture more, so that its own key frame never falls on a forced one). Since 2.2.0 (T-426) ptvencoder places every key frame itself, on the
+  same pictures in every rung, and told the encoder "endless" so that it adds none of its own. NVENC plans its bits by that number: B
+  frames got too many, key frames and P frames too few. Measured on an A16 at 720p, 3.8 Mb/s: two single channels +0.7 and +0.8 dB
+  PSNR, a 2x2 mosaic +3.3 dB (worst picture +4.7 dB), the level of the builds before 2.2.0. The key frames stay where they were.
+- A key frame picture that is dropped before one encoder: the next picture becomes the key frame (was: none for another 2 s).
+- Different `-g` on the outputs: the last one counts for all, as before, now settled before the first encoder opens.
+- **T-720** The start warning that a later output's caption options are ignored comes only when they differ from the first output's.
+
 ## 2.4.1-pre2 — 2.4.1-pre1 that builds on Linux
 
 2.4.1-pre1 did not compile with glibc: `ptvencoder_layout.c` used `O_NOFOLLOW` and `O_CLOEXEC`, which glibc hides at FFmpeg's POSIX
