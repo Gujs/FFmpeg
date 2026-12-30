@@ -6142,7 +6142,8 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             static const char *const o[] = { "cc_extract", "nocc_extract", "cc_auto", "nocc_auto", "cc_slots", "cc_lang", "cc_page", "cc_style", "cc_magazine" };
             for (int k = 0; k < FF_ARRAY_ELEMS(o); k++) {
                 const char *vn = og_get(&outs->groups[gi], o[k]), *v0 = og_get(&outs->groups[0], o[k]);
-                if (!vn || (v0 && !strcmp(vn, v0)))
+                if (!vn || (v0 && !strcmp(vn, v0)) ||
+                    (!v0 && !strncmp(o[k], "no", 2) && !og_get(&outs->groups[0], o[k] + 2)))   /* -nocc_* = the default */
                     continue;
                 av_log(NULL, AV_LOG_WARNING,
                        "[PTV-CC] -%s on output %d differs from the first output and is "
