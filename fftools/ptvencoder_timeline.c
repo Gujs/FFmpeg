@@ -727,6 +727,8 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
     int n;
     if (s->chk == TL_CHK_OPEN || v - s->mnt_l > TL_MIN_GAP)
         s->mnt_n = s->mnt_run = 0;
+    if (s->chk == TL_CHK_NONE && v - s->mnt_l > TL_MIN_GAP)
+        s->mnt_refs = 0;                       /* the reference is of minutes in a row too */
     s->mnt_l = v;
     if (s->chk == TL_CHK_OPEN)
         return 0;
@@ -754,7 +756,12 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
         s->mnt_v = v;
     if (s->mnt_n < TL_MIN_N)
         s->mnt[s->mnt_n++] = d;
-    return s->chk == TL_CHK_UNANSWERED && s->mnt_run >= TL_MIN_K;
+    if (s->chk != TL_CHK_UNANSWERED || s->mnt_run < TL_MIN_K)
+        return 0;
+    s->chk     = TL_CHK_NONE;
+    s->mnt_rep = s->rep_us;
+    s->mnt_run = s->mnt_refs = 0;              /* the next step is measured against the minutes from here on */
+    return 1;
 }
 
 static int skew_at(const int64_t *m, int K, int64_t at, int64_t tol)
@@ -2576,9 +2583,6 @@ int ptv_tl_ingest(DemuxArgs *d, AVPacket *pkt)
     if (skew_add(s, tl_skew(d, t, pkt, s_us), s_us - nw, t->v_run)) {
         int64_t rp = s->chk == TL_CHK_OPEN ? chk_answer(d, t, si) : 0;
         if (!rp && chk_minute(s, s->skew[0].d, t->v_run)) {     /* status only: no event for the audio thread */
-            s->chk     = TL_CHK_NONE;
-            s->mnt_rep = s->rep_us;
-            s->mnt_run = 0;
             av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d stream %d: its step %+.3f s: back at its place from before it for "
                    "5 min, labels stay as sent; lipsync= reads it again\n", d->rsync_slot, si, s->chk_s / 1e6);
         }
