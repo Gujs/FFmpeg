@@ -6135,19 +6135,19 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
         int gi;
         cc_on = g_cc && ccv && atoi(ccv);
         /* The whole ladder shares ONE extraction (one cc_dec, one encoder, fanned out to
-         * every rung), so the cc_* options are read from output group 0 only. Say so rather
-         * than letting a rung-1 -cc_extract look like it did something. */
+         * every rung), so the cc_* options are read from output group 0 only. Say so when a
+         * later output asks for something else; the same values (what the launcher and
+         * -ladder give every rung) are harmless, so say nothing for those (T-720). */
         for (gi = 1; gi < outs->nb_groups; gi++) {
-            if (og_get(&outs->groups[gi], "cc_extract")   ||
-                og_get(&outs->groups[gi], "cc_slots")     ||
-                og_get(&outs->groups[gi], "cc_lang")      ||
-                og_get(&outs->groups[gi], "cc_page")      ||
-                og_get(&outs->groups[gi], "cc_style")     ||
-                og_get(&outs->groups[gi], "cc_magazine")) {
+            static const char *const o[] = { "cc_extract", "cc_auto", "cc_slots", "cc_lang", "cc_page", "cc_style", "cc_magazine" };
+            for (int k = 0; k < FF_ARRAY_ELEMS(o); k++) {
+                const char *vn = og_get(&outs->groups[gi], o[k]), *v0 = og_get(&outs->groups[0], o[k]);
+                if (!vn || (v0 && !strcmp(vn, v0)))
+                    continue;
                 av_log(NULL, AV_LOG_WARNING,
-                       "[PTV-CC] -cc_extract/-cc_slots/-cc_lang/-cc_page/-cc_style/-cc_magazine on output %d are "
+                       "[PTV-CC] -%s on output %d differs from the first output and is "
                        "IGNORED — the extraction is shared by the whole ladder and is "
-                       "configured on the first output only%s\n", gi,
+                       "configured on the first output only%s\n", o[k], gi,
                        cc_on ? "" : " (and the first output does not enable it, so no CC "
                                     "stream will exist at all)");
             }
