@@ -12,8 +12,8 @@ the v2 `0001` patch (additive, travels with the source to the build box).
   5 minutes before the step for 5 minutes in a row, the reading comes back ("back at its place from before it for 5 min"). Only the
   status changes: labels stay as sent, nothing is repaired. A source whose place moves from minute to minute, or was not known
   before the step, keeps `--`.
-- **T-721** The loudness filter (patch 0008) needs 76 % less CPU: it keeps the energy of each 100 ms instead of adding up the last
-  seconds again ten times a second. The sound is the same to the last bits.
+- **T-721** The loudness filter needs about 76 % less CPU with FFmpeg master from 2026-12-30 (`80a550d31f`): it adds up each 100 ms once.
+  The sound is the same. No change of ours.
 
 ## 2.4.2-pre2 — fewer repeated pictures on a slow source (T-713)
 
