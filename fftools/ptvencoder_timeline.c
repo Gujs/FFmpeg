@@ -718,14 +718,15 @@ static int mnt_place(const TlStream *s, int64_t *ref)
  * chance. Simulated on 14 real series of 24-80 min, asked every minute to their end: 120 ms off taken for back in 0.1 %
  * (0.7 % at worst), sound that is back found on 13 of them (always on the steady ones, 9-78 % on the others). A source without a
  * steady minute (NATiV: its place moves by up to 1.2 s from one to the next) is never answered: status only, no repair ever.
- * A minute lies between two events and holds no open question (tl_event, below): what came before says nothing about after.
+ * A minute, and the 5 back at its place, lie between two events: what came before says nothing about after (tl_event, below).
+ * Not seen: a mux that moves its sound and relabels it back by as much in the same minute, before the 5.
  * Takes one reading; 1 = this ended the wait */
 static int chk_minute(TlStream *s, int64_t d, int64_t v)
 {
     int64_t m, ref;
     int n;
     if (s->chk == TL_CHK_OPEN || v - s->mnt_l > TL_MIN_GAP)
-        s->mnt_n = 0;
+        s->mnt_n = s->mnt_run = 0;
     s->mnt_l = v;
     if (s->chk == TL_CHK_OPEN)
         return 0;
@@ -856,7 +857,7 @@ static void tl_event(PtvTimeline *t)
             s->chk_keep_ok = 1;
         }
         chk_again(t, s);
-        s->mnt_n = 0;
+        s->mnt_n = s->mnt_run = 0;
     }
 }
 
