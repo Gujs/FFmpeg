@@ -272,6 +272,7 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
         if (d->pass[pi].sil && out->dts != AV_NOPTS_VALUE) {
             PassStream *ps = &d->pass[pi];
             int64_t exp = ps->real_end;              /* where this track's next frame belongs */
+            int64_t maxgap = 3000000;
             if (ps->start_fill && ps->fill_end != AV_NOPTS_VALUE && out->dts > ps->fill_end &&
                 out->dts - ps->fill_end <= av_rescale_q(60000000, AV_TIME_BASE_Q, ps->in_tb)) {
                 /* 2.0.0-pre9.6: the first real packet of a track absent since the start comes in ahead of the video
@@ -299,6 +300,8 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
                            ps->cname,
                            ps->fill_n, ps->drop_n);
                 exp = ps->fill_end;
+                maxgap = 60000000;       /* 2.4.2 T-722: the silence reaches the first real frame, as for a start fill (a
+                                          * return after an outage: 2.9 s, over 3 s when the output ran slower before it) */
                 ps->fill_end = AV_NOPTS_VALUE;
                 ps->fill_n = ps->drop_n = 0;
                 if (pi < PTV_MAX_PASS)
@@ -308,8 +311,8 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
              * BEHIND where the track already is (the overlap a damaged PES leaves: the parser cut frames from
              * corrupt data and ran ahead) is dropped — the transcoded track's pre9.3 rule; it used to be bumped
              * 1 tick past the previous one, stacking frames on one instant. A frame up to 3 s AHEAD (frames lost
-             * or corrupt-discarded, or a house_skew dup step) gets the gap filled with silent frames first —
-             * nothing real is ever dropped for it. Longer gaps: the hold fill / copy_gap_watch. Both windows widen
+             * or corrupt-discarded, or a house_skew dup step; up to 60 s ahead after a fill) gets the gap filled with
+             * silent frames first — nothing real is ever dropped for it. Longer gaps: the hold fill / copy_gap_watch. Both windows widen
              * by the house_skew change since the last real frame: the copy rides it, so a house_skew drop (the
              * video leapt over content: 1.08 s → 0 measured under loss) is an overlap of exactly the content the
              * video skipped, and a rise is time the video spent repeating frames. */
@@ -327,7 +330,7 @@ static int demux_pass_one(DemuxArgs *d, AVPacket *out, int64_t vm_out_us)
                     av_packet_free(&out);
                     return 0;
                 }
-                if (gap > half && gap <= av_rescale_q(3000000, AV_TIME_BASE_Q, ps->in_tb) + FFMAX(hsd, 0)) {
+                if (gap > half && gap <= av_rescale_q(maxgap, AV_TIME_BASE_Q, ps->in_tb) + FFMAX(hsd, 0)) {
                     int64_t cur = exp;
                     if (ps->last_dts != AV_NOPTS_VALUE && cur < ps->last_dts + ps->sil_dur)
                         cur = ps->last_dts + ps->sil_dur;   /* after the frame on the wire (2.0.0-pre9.4) */
