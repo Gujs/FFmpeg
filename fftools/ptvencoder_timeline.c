@@ -714,6 +714,12 @@ static int mnt_place(const TlStream *s, int64_t *ref)
     return FFMAX(m[TL_MIN_K - 1] - *ref, *ref - m[0]) <= TL_MIN_TOL;
 }
 
+/* ... which events that left no whole minute for two by v have made too old: not its last place */
+static int mnt_old(const TlStream *s, int64_t v)
+{
+    return v - s->mnt_rv > 2 * g_tl_min_us + TL_MIN_GAP;
+}
+
 /* T-668: a source whose sound has no steady place over seconds (big PES, a muxer that catches up slowly) often has one over
  * minutes: the medians of 60 s of 125 ms readings. Asking the 5 s question on and on would some day find a relabel "back" by
  * chance. Simulated on 14 real series of 24-80 min, asked every minute to their end: 120 ms off taken for back in 0.1 %
@@ -728,8 +734,8 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
     int n;
     if (s->chk == TL_CHK_OPEN || v - s->mnt_l > TL_MIN_GAP)
         s->mnt_n = s->mnt_run = 0;
-    if (s->chk == TL_CHK_NONE && (v - s->mnt_l > TL_MIN_GAP || v - s->mnt_rv > 2 * g_tl_min_us + TL_MIN_GAP))
-        s->mnt_refs = 0;                       /* interrupted, or events left no whole minute for two: not its last place */
+    if (s->chk == TL_CHK_NONE && (v - s->mnt_l > TL_MIN_GAP || mnt_old(s, v)))
+        s->mnt_refs = 0;
     s->mnt_l = v;
     if (s->chk == TL_CHK_OPEN)
         return 0;
@@ -925,9 +931,10 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
     if (!js || (s->chk != TL_CHK_OPEN && llabs(js) < TL_CHK_MIN))
         return;
     /* T-668: the minutes from before are the reference from the first step of a question on; without a question its place is
-     * another now. A repair taken back (js) leaves its labels as they were */
+     * another now. A repair taken back (js) leaves its labels as they were. Old by its last reading: an outage does not count */
     s->mnt_n = s->mnt_run = 0;
-    if (s->chk == TL_CHK_NONE && (end == AV_NOPTS_VALUE || s->rep_us - (s->chk_isret ? js : 0) != s->mnt_rep))
+    if (s->chk == TL_CHK_NONE && (end == AV_NOPTS_VALUE || s->rep_us - (s->chk_isret ? js : 0) != s->mnt_rep ||
+                                   (s->skew_n && mnt_old(s, s->skew[0].v))))
         s->mnt_refs = 0;
     if (s->chk == TL_CHK_UNANSWERED) {
         s->chk_s += js;
