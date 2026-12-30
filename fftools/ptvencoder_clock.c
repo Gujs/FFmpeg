@@ -942,7 +942,7 @@ void *cc_thread(void *arg)
 /* 0.9.18 R2 (map §2.4): the house-rate correction LADDER, extracted verbatim from
  * output_thread's master block. Returns the correction (ppm; positive = slow the house)
  * the master publishes and every rung applies. Priority order, unchanged:
- *   P-servo → reprime override → +1.5% sustained cap → hard ±6% clamp →
+ *   P-servo → reprime override → +2% sustained cap → hard ±6% clamp →
  *   gentle zone ±0.6% → bank top-up floor → clock-follow subtraction.
  * Inputs are the parameters plus the published bank atomics; the servo EMA, reprime
  * state machine and clock-follow latch live in *hr, the published estimator rates in
@@ -967,6 +967,14 @@ static int64_t house_rate_corr_ppm(HouseRateState *hr, const RateEstimator *est,
     hr->occ_ema_milli += ((int64_t)occ * 1000 - hr->occ_ema_milli) / 16;   /* EMA N=16 → smooth fractional occ */
     int64_t err_milli = (int64_t)sp * 1000 - hr->occ_ema_milli;          /* setpoint − occ (milli-frames) */
     int64_t corr = (err_milli * 500) / 1000;                           /* ρ = Kp·err, Kp=500 ppm/frame (PROPORTIONAL, no accumulation) */
+    /* 2.4.2 T-713 (cow-1 Greater_Love_TV: time stamps 0.7-2.2 % slower than its PCR, 1.3 % on average): under the base
+     * floor up to 2 %, reached with half of the base buffer left, at any frame rate (a steady 1.75 % and more still gets
+     * to the RE-PRIME below, which counts whole pictures; 1.5 % did before). 500 ppm a
+     * picture reached its 1.5 % only with frame_q empty: such a source sat at the edge and repeated a picture at every
+     * small swing. From where the gentle zone above the floor ends, so a raised cushion has no jump there */
+    int64_t under = (int64_t)base_sp * 1000 - hr->occ_ema_milli;
+    if (under > 0)
+        corr = under * 40 / base_sp + (sp > base_sp ? FFMIN((int64_t)(sp - base_sp) * 500, 6000) : 0);
     int64_t hi = 60000;                                            /* +6% normal positive clamp */
     /* 2.0.1 T-381 (measured, 50 % loss): no RE-PRIME while the source is damaged — an empty queue there is lost
      * content (the decoder waits for an IDR), not a buffer to refill: the house ran 0.77x for 10 s and the output
@@ -989,7 +997,7 @@ static int64_t house_rate_corr_ppm(HouseRateState *hr, const RateEstimator *est,
             (hr->reprime_last_end == 0 || nw2 - hr->reprime_last_end > 300LL * 1000000))
             hr->reprime_start = nw2;                               /* begin a new engagement (cooldown clear) */
         if (hr->reprime_start && nw2 - hr->reprime_start <= 10LL * 1000000) {
-            corr = 300000; hi = 300000;                            /* ≈ house 0.77x, bounded to 10s */
+            corr = 300000; hi = 300000;                            /* = house 0.70x, bounded to 10s */
             repriming = 1;
         } else if (hr->reprime_start) {
             hr->reprime_last_end = nw2; hr->reprime_start = 0;     /* cap hit → end + cooldown */
@@ -997,11 +1005,9 @@ static int64_t house_rate_corr_ppm(HouseRateState *hr, const RateEstimator *est,
     } else if (hr->reprime_start) {
         hr->reprime_last_end = av_gettime_relative(); hr->reprime_start = 0;   /* occ recovered → end + cooldown */
     }
-    if (!repriming && corr > 15000) corr = 15000;                  /* 0.9.10.1: sustained positive (slow-down) authority capped at 1.5%
-                                                                    * — the proven pre-0.9.10 level (Kp x base_sp). The servo must never
-                                                                    * RATE-MATCH a sustained content-rate deficit (23.976 film in a 29.97
-                                                                    * container = 24 AU/s is LEGITIMATE; dups there are 3:2 pulldown).
-                                                                    * Real source-clock offsets are ppm-scale; 1.5% covers any crystal. */
+    if (!repriming && corr > 20000) corr = 20000;                  /* 2 % slow at most, as CLOCK-FOLLOW (0.9.10.1 .. 2.4.2-pre1: 1.5 %; its
+                                                                    * reason, 23.976 film in a 29.97 container read as a deficit, is
+                                                                    * gone: film holds frame_q at the setpoint with rho ~0) */
     if (corr >  hi)     corr =  hi;
     if (corr < -60000)  corr = -60000;
     /* v0.9.10 gentle zone: above the BASE safety floor the servo only nudges (±0.6%) —
@@ -2259,7 +2265,7 @@ void *output_thread(void *arg)
                         }
                     }
                     /* 2.0.0-pre4: a hold is not a rate signal — nominal pacing, no REPRIME (it would run
-                     * the house at 0.77x, then 1.5 % slow, for as long as the source is gone) */
+                     * the house at 0.70x, then 2 % slow, for as long as the source is gone) */
                     int quiet = 0;
                     if (v->dbg_video_q) {   /* 2.0.1 T-361: the bank margin at the last video arrival */
                         int64_t arr = atomic_load_explicit(&g_src_vread_wc, memory_order_relaxed);
