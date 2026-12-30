@@ -5,13 +5,15 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
-## 2.4.2-pre3 — a lip sync reading that comes back (T-668)
+## 2.4.2-pre3 — a lip sync reading that comes back (T-668), cheaper loudness (T-721)
 
 - **T-668** `lipsync=--` no longer stays until the next reopen after a step of the sound's labels that could not be answered (sound
   without a steady place over seconds: big PES, a slow muxer). The sound's place is taken minute by minute: at the place of the last
   5 minutes before the step for 5 minutes in a row, the reading comes back ("back at its place from before it for 5 min"). Only the
   status changes: labels stay as sent, nothing is repaired. A source whose place moves from minute to minute, or was not known
   before the step, keeps `--`.
+- **T-721** The loudness filter (patch 0008) needs 76 % less CPU: it keeps the energy of each 100 ms instead of adding up the last
+  seconds again ten times a second. The sound is the same to the last bits.
 
 ## 2.4.2-pre2 — fewer repeated pictures on a slow source (T-713)
 
