@@ -159,6 +159,7 @@ typedef struct TlStream {
     int64_t mnt[TL_MIN_N], mnt_v, mnt_l;      /* T-668: the readings of the current minute, its first and last at these v_run ... */
     int     mnt_n;
     int64_t mnt_ref[TL_MIN_K], mnt_rep;       /* ... the medians of the last minutes without a question, with this repair on it ... */
+    int64_t mnt_rv;                           /* ... when the last of them ended ... */
     int     mnt_refs, mnt_run;                /* ... how many; the minutes in a row at their place since it ended unanswered */
     int     er_past;                          /* T-661: past the span the last program event erased (er_lo/er_hi) — its own:
                                                * the first audio past it ended it for the others */
@@ -727,8 +728,8 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
     int n;
     if (s->chk == TL_CHK_OPEN || v - s->mnt_l > TL_MIN_GAP)
         s->mnt_n = s->mnt_run = 0;
-    if (s->chk == TL_CHK_NONE && v - s->mnt_l > TL_MIN_GAP)
-        s->mnt_refs = 0;                       /* the reference is of minutes in a row too */
+    if (s->chk == TL_CHK_NONE && (v - s->mnt_l > TL_MIN_GAP || v - s->mnt_rv > 2 * g_tl_min_us + TL_MIN_GAP))
+        s->mnt_refs = 0;                       /* interrupted, or events left no whole minute for two: not its last place */
     s->mnt_l = v;
     if (s->chk == TL_CHK_OPEN)
         return 0;
@@ -744,6 +745,7 @@ static int chk_minute(TlStream *s, int64_t d, int64_t v)
                 memmove(s->mnt_ref + 1, s->mnt_ref, (TL_MIN_K - 1) * sizeof(*s->mnt_ref));
                 s->mnt_ref[0] = m;
                 s->mnt_refs   = FFMIN(s->mnt_refs + 1, TL_MIN_K);
+                s->mnt_rv     = v;
             }
         } else {
             if (n >= TL_MIN_LEAST && mnt_place(s, &ref) && llabs(m - ref) <= TL_MIN_TOL)
