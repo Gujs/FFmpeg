@@ -3472,6 +3472,8 @@ static void slot_bind_audio(AudioState *a, AVPacket *pkt)
     if (a->afs ? a->wd_frame_us != 0 : a->pts_set) {   /* 2.2 T-427 (AFS has no anchor: a packet came before): a re-bind of a live track — same source clock, the timing carries on */
         a->dec_ts_carry = AV_NOPTS_VALUE;
         a->wd_pkts      = 0;
+        if (a->wd_frame_us)
+            a->wd_frame_us = av_gettime_relative();   /* the new decoder's own watchdog window */
         av_log(NULL, AV_LOG_INFO, "[PTV-BIND] a%d(in%d) decoder %s %d Hz %dch open — the track continues from it\n",
                a->dbg_k, a->dbg_in, c->name, b->par->sample_rate, b->par->ch_layout.nb_channels);
     } else
@@ -3489,6 +3491,11 @@ static int audio_anchor_and_feed(AudioState *a, AVFrame *frame, int64_t h0)
     int64_t ts = frame->best_effort_timestamp;
     if (ts == AV_NOPTS_VALUE) return 0;
     if (!a->pts_set) {
+        int64_t js = atomic_load_explicit(&g_join_src_us, memory_order_acquire);
+        if (js != AV_NOPTS_VALUE && av_rescale_q(ts, a->ist_tb, AV_TIME_BASE_Q) < js) {   /* T-506: never over the bars */
+            a->anchor_drop_pre++;
+            return 0;
+        }
         int64_t house_us = av_rescale_q(ts, a->ist_tb, AV_TIME_BASE_Q) - h0;
         int64_t fill_us  = 0;
         if (house_us < 0) { a->anchor_drop_pre++; return 0; }   /* audio precedes video anchor: drop */
@@ -4583,7 +4590,7 @@ void *audio_thread(void *arg)
             av_packet_free(&pkt);
             /* 2.3 T-543: a placeholder (no source yet) gets no video packets to pump it while the source holds — its
              * silence follows the house output here, not in one catch-up at the return */
-            if (g_decl_on && a->slot_deferred && !a->pts_set) {   /* declared channels only (Codex re-review M1) */
+            if ((g_decl_on || g_standby_start) && a->slot_deferred && !a->pts_set) {   /* declared channels only (Codex re-review M1) */
                 if ((ret = slot_pump(a)) < 0)
                     break;
                 continue;

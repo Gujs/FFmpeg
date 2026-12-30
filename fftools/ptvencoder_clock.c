@@ -179,6 +179,7 @@ static int encode_push(AVThreadMessageQueue *mux_q, AVCodecContext *enc,
  * house origin has a NEGATIVE index (a source whose time went back further than the channel has run); this lies far
  * below any of those, and far enough from INT64_MIN that the clock's sums with it cannot overflow */
 #define PTV_NO_CI (INT64_MIN / 4)
+#define PTV_SB_GATHER_US 300000     /* 2.4.1 T-506: the probe's backlog is decoded before the join is placed */
 
 static int64_t content_index(VideoCtx *v, int64_t src_pts)
 {
@@ -1196,7 +1197,7 @@ static void rung_follow_loop(VideoCtx *v)
     AVFrame *held = av_frame_alloc(), *nextf = NULL, *blk = NULL, *hpic = NULL, *f;
     int64_t tail = -1, cur_seq = -1, cur_us = AV_NOPTS_VALUE, next_seq = -1, next_us = AV_NOPTS_VALUE;
     int64_t miss = 0, miss_run = 0, skip_n = 0, log_wc = 0, diag_wc = av_gettime_relative(), diag_miss = 0;
-    int have = 0, ret = 0;
+    int have = 0, ret = 0, boot = 0;                /* boot: held is a standby picture, no source picture yet (T-506) */
     int lag_max = FFMIN(g_cp.frameq_cap, PTV_RF_N - 16);
 
     if (!held)
@@ -1249,9 +1250,29 @@ static void rung_follow_loop(VideoCtx *v)
             }
         }
 
+        /* 2.4.1 T-506: a start without the source — the master's first picture was the bars; this rung's come out of the
+         * same render, a moment later */
+        if (!have && r.kind == 1 && v->hold_pic) {
+            int64_t w0 = av_gettime_relative();
+            AVFrame *np;
+            while (!(np = atomic_exchange_explicit(v->hold_pic, NULL, memory_order_acq_rel)) &&
+                   !nextf && av_gettime_relative() - w0 < 1000000)
+                av_usleep(1000);
+            if (np) {
+                av_frame_unref(held); av_frame_move_ref(held, np); av_frame_free(&np);
+                held->opaque = NULL;
+                have = boot = 1;
+            } else if (nextf && black_like(&blk, nextf) >= 0) {   /* no bars, the source's picture is here: black, as rung 0 */
+                av_frame_side_data_free(&blk->side_data, &blk->nb_side_data);
+                av_dict_free(&blk->metadata);        /* (no picture of the source: not its serial either) */
+                av_frame_unref(held); av_frame_move_ref(held, blk); av_frame_free(&blk);
+                have = boot = 1;
+            }
+        }
+
         /* the picture of this tick: already held, or taken from the queue. Older pictures are ones the master passed
          * over (surplus of a faster source, or shown on ticks this rung skipped); a newer one waits for its tick */
-        if (!have || rf_cmp(cur_seq, cur_us, &r)) {
+        if (!have || boot || rf_cmp(cur_seq, cur_us, &r)) {
             int64_t w0 = 0;
             for (;;) {
                 int c;
@@ -1285,10 +1306,10 @@ static void rung_follow_loop(VideoCtx *v)
                 }
                 av_frame_unref(held); av_frame_move_ref(held, nextf); av_frame_free(&nextf);
                 cur_seq = next_seq; cur_us = next_us;
-                have = 1; got = 1;
+                have = 1; got = 1; boot = 0;
                 break;
             }
-            if (!got && have) {
+            if (!got && have && !boot) {
                 miss++;
                 /* a rung that holds a newer picture yet matches none of the master's for 2 s of fresh ticks cannot
                  * identify pictures (its filters changed the labels): start over from the queue's newest */
@@ -1512,6 +1533,9 @@ void *output_thread(void *arg)
         int64_t pm_late_wc = 0;                     /* first late drop of the current run (no picture shown since) */
         int64_t pm_late_hc = 0;                     /* T-600: content index of its first late picture */
         int     relock_held = 0;                    /* T-582: re-locked, the old picture still on air until the new one */
+        int     sb_wait = 0;                        /* 2.4.1 T-506: nextf is the first source picture of a standby start, */
+        int64_t sb_per = 0;                         /* ... its declared period, taken once */
+        int64_t sb_wc = 0;                          /* ... since when; its slot is not decided yet */
         int64_t back_run = 0;                       /* T-582: pictures in a row more than PTV_SURPLUS_US behind the cursor */
         if (v->is_master)
             ptv_pmap_rate(v->out_fps);
@@ -1520,7 +1544,31 @@ void *output_thread(void *arg)
         int fresh = 0, cadence_hold = 0;
         if (v->is_master)
             PTV_HB_OUT(PTV_HB_OUT_LOOP);   /* 1.0.1-pre21 heartbeat: stats-thread loop top */
-        if (next_have && vgap_park &&
+        if (g_standby_start && !sb_per && (sb_per = atomic_load_explicit(&g_join_src_per, memory_order_acquire)) &&
+            !v->src_per_us && sb_per < v->tick_dur_us)
+            v->src_per_us = sb_per;                 /* T-506: a faster source, as the live start's probed period (T-413) */
+        if (sb_wait && av_gettime_relative() - sb_wc >= PTV_SB_GATHER_US) {
+            /* 2.4.1 T-506: the join. The clock runs since the bars began; the first source picture is due once the base
+             * cushion stands behind it (what the probe and the decoder's burst have queued already counts), and that
+             * makes the program's zero point: h0 = its label - its place. D stays 0, so sound, captions and copies are
+             * placed by the same h0. 8 ticks at least: the sound needs its own way through the filters */
+            int     occ  = occ_ticks(v, 1 + av_thread_message_queue_nb_elems(v->frame_q) +
+                                        (v->dbg_video_q ? av_thread_message_queue_nb_elems(v->dbg_video_q) : 0));
+            int64_t J    = last_vpts + 1 + FFMAX(8, sp_cap(v, base_sp) - occ);
+            int64_t su   = av_rescale_q(nextf->pts, v->out_tb, AV_TIME_BASE_Q);
+            int64_t ju   = v->out_fps.num > 0 ? av_rescale(J, 1000000LL * v->out_fps.den, v->out_fps.num) : J * v->tick_dur_us;
+            atomic_store_explicit(&g_join_src_us, su, memory_order_release);
+            pthread_mutex_lock(v->h0_lock);
+            *v->h0 = su - ju;
+            pthread_mutex_unlock(v->h0_lock);
+            atomic_store_explicit(&g_t_dec_us, sb_wc, memory_order_relaxed);
+            sb_wait = 0;
+            av_log(NULL, AV_LOG_INFO, "[PTV-ANCHOR] h0 anchored at %"PRId64"ms (standby: the first source picture %.3f s "
+                   "is due at house %.3f s, %d pictures queued)\n", (su - ju) / 1000, su / 1e6, ju / 1e6, occ);
+        }
+        if (sb_wait)
+            cadence_hold = 1;
+        else if (next_have && vgap_park &&
             content_index(v, nextf->pts) +
             ptv_pmap_ticks(av_rescale_q(nextf->pts, v->out_tb, AV_TIME_BASE_Q)) > last_vpts + 1) {
             cadence_hold = 1;                       /* 2.0.0-pre9.4 (T-083): still inside the content gap — repeat */
@@ -1551,6 +1599,16 @@ void *output_thread(void *arg)
             int pops = 0, got_eof = 0;
             for (;;) {
                 ret = av_thread_message_queue_recv(v->frame_q, &f, AV_THREAD_MESSAGE_NONBLOCK);
+                if (ret >= 0 && ptv_standby() && *v->h0 == AV_NOPTS_VALUE) {   /* 2.4.1 T-506: the first source picture */
+                    if (f->pts == AV_NOPTS_VALUE || f->opaque == &ptv_hold_tag) {
+                        av_frame_free(&f);
+                        continue;
+                    }
+                    nextf = f; next_have = 1; vgap_park = 1; vgap_src = 1;
+                    sb_wait = 1; sb_wc = av_gettime_relative();
+                    cadence_hold = 1;
+                    break;
+                }
                 if (ret >= 0 && f->pts != AV_NOPTS_VALUE && f->opaque != &ptv_hold_tag) {
                     /* 2.1 T-413: the source period for content_index()'s decision line, learned over each 2 s of
                      * CONTENT (every rung pops the same pictures: the same period at the same picture, the rungs
@@ -1792,6 +1850,25 @@ void *output_thread(void *arg)
             }
             if (got_eof)
                 break;                              /* decode finished, queue drained */
+        }
+        if (!have && ptv_standby() && v->hold_pic) {   /* 2.4.1 T-506: the first picture is the bars; no preroll for them */
+            AVFrame *np = atomic_exchange_explicit(v->hold_pic, NULL, memory_order_acq_rel);
+            if (np) {
+                av_frame_unref(held); av_frame_move_ref(held, np); av_frame_free(&np);
+                held->opaque = NULL;
+                hpic    = av_frame_clone(held);        /* shown as the hold's picture, which the other rungs start on */
+                hpic_wc = av_gettime_relative();
+                have = primed = 1;
+            } else if (sb_wait && black_like(&blk, nextf) >= 0) {   /* no bars came out (a filter swallowed them): the
+                                                                     * clock that brings the source on air runs on black */
+                av_frame_side_data_free(&blk->side_data, &blk->nb_side_data);
+                av_dict_free(&blk->metadata);        /* (no picture of the source: not its serial either) */
+                av_frame_unref(held); av_frame_move_ref(held, blk); av_frame_free(&blk);
+                held->pts = av_rescale_q(PTV_SB_BAR_S, (AVRational){ 1, 1 }, v->out_tb);
+                hpic    = av_frame_clone(held);
+                hpic_wc = av_gettime_relative();
+                have = primed = 1;
+            }
         }
         if (!have) {                                /* await first frame (no startup dups) */
             /* 1.0.1-pre23 STARTUP SANITY (PTV_NOVIDEO_EXIT_S, default 300s; 0 disables): a
@@ -2421,7 +2498,7 @@ void *output_thread(void *arg)
                     AVFrame *np = atomic_exchange_explicit(v->hold_pic, NULL, memory_order_acq_rel);
                     if (np) { av_frame_free(&hpic); hpic = np; hpic_wc = nw; }
                 }
-                if (hpic && nw - hpic_wc < 1000000) {
+                if (hpic && (nw - hpic_wc < 1000000 || ptv_standby())) {   /* (T-506: the last bars until the source's own) */
                     hpic->pts = held->pts; hpic->pkt_dts = AV_NOPTS_VALUE; hpic->duration = 0; hpic->opaque = NULL;
                     emit = hpic;
                 } else if (g_hold_black || (g_freeze_max_us > 0 && hs0 && nw - hs0 >= g_freeze_max_us)) {
@@ -2501,6 +2578,13 @@ void *output_thread(void *arg)
                            "video_q empty, no video for %.1f s (threshold %.1f s)\n", g_src_hold_act ? "" : " (observe-only)",
                            (nw - arr) / 1e6, thr / 1e6);
                 }
+            } else if (fresh && ptv_standby()) {      /* 2.4.1 T-506: a birth, not a rejoin — nothing to resume */
+                int64_t hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
+                atomic_store_explicit(&g_src_state, 0, memory_order_relaxed);
+                atomic_store_explicit(&g_src_hold_start, 0, memory_order_relaxed);
+                atomic_store_explicit(&g_standby, 0, memory_order_release);
+                av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 STANDBY \xe2\x86\x92 LIVE: the source is on air after %.1f s of "
+                       "bars\n", (nw - hs0) / 1e6);
             } else if (fresh) {
                 int64_t hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
                 atomic_store_explicit(&g_src_state, 0, memory_order_relaxed);
@@ -2517,8 +2601,9 @@ void *output_thread(void *arg)
                            ptv_src_audio_flowing() ? " — its sound keeps arriving: no reopen while it does (T-529)" : "");
                 }
                 if (nw >= src_note) {   /* reminders: 1/min for 10 min, then every 10 min */
-                    av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 still STALLED after %.0f s\n",
-                           (nw - hs0) / 1e6);
+                    if (!ptv_standby())     /* (the acquire reports a source that has not come yet) */
+                        av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 still STALLED after %.0f s\n",
+                               (nw - hs0) / 1e6);
                     src_note = nw + (nw - hs0 < 600000000 ? 60000000 : 600000000);
                 }
             }
@@ -2732,7 +2817,7 @@ void *output_thread(void *arg)
                 if (g_src_watch) {
                     int64_t hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
                     if (atomic_load_explicit(&g_src_state, memory_order_relaxed) && hs0)
-                        snprintf(srcs, sizeof srcs, " src=stalled hold=%.1f", (av_gettime_relative() - hs0) / 1e6);
+                        snprintf(srcs, sizeof srcs, " src=%s hold=%.1f", ptv_standby() ? "waiting" : "stalled", (av_gettime_relative() - hs0) / 1e6);
                     else
                         snprintf(srcs, sizeof srcs, " src=live");
                 }
@@ -2778,7 +2863,7 @@ void *output_thread(void *arg)
                             snprintf(ccs + cn, sizeof ccs - cn, " ccmux=%lld", (long long)cx);
                     }
                 }
-                char urs[48] = "";                                   /* 2.2 T-444: inputs passing unregulated (their
+                char urs[80] = "";                                   /* 2.2 T-444: inputs passing unregulated (their
                                                                       * PCR is no clock now) — shown when >0 */
                 if (ptv_regulate_unregulated() > 0)
                     snprintf(urs, sizeof urs, " unreg=%d", ptv_regulate_unregulated());
@@ -2787,6 +2872,9 @@ void *output_thread(void *arg)
                     int ds = atomic_load_explicit(&g_decl_state, memory_order_relaxed);
                     if (ds > 0 && ds < 4 && strlen(urs) + strlen(dn[ds]) < sizeof urs)
                         av_strlcat(urs, dn[ds], sizeof urs);
+                }
+                {   /* 2.4.1 T-554: a start without the source: do its outputs fit what came? (-layout_dir only) */
+                    av_strlcat(urs, ptv_layout_token(), sizeof urs);
                 }
                 av_log(NULL, AV_LOG_INFO,
                     "frame=%6"PRId64" fps=%4.1f time=%02d:%02d:%05.2f "

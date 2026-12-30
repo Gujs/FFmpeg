@@ -149,6 +149,7 @@ typedef struct AfsState {
     int64_t  lw_marg, lw_up;        /* ... the last step's margin, and when it was */
     int      lw_gen, lw_reop;       /* ... of one label edit and one decoder */
     int64_t  lw_end;                /* ... the latest label end that came (T-683) */
+    int         joined;          /* 2.4.1 T-506: the first sound after a standby start has been placed */
 } AfsState;
 
 /* the house anchor: the last tick's wall time and output position (seqlock, one writer), and its end */
@@ -1176,7 +1177,15 @@ static int place_tick(AudioState *a, AfsState *st, AVFrame *out, int64_t P, int6
             break;
         {   /* a new run starts at its place */
             int     step, skip;
-            int64_t s0;
+            int64_t s0, js = atomic_load_explicit(&g_join_src_us, memory_order_acquire);
+            if (js != AV_NOPTS_VALUE && !st->joined) {   /* 2.4.1 T-506: sound from before the first source picture is
+                                                          * not played over the bars */
+                if (it->lab_us < js) {
+                    fifo_pop(&st->q, 1);
+                    continue;
+                }
+                st->joined = 1;
+            }
             went_back(st, it);
             if (!a->tl_map)
                 st->tab.lag0 = afs_door_us(a, it->lab_us - it->off_us + av_rescale(it->off, 1000000, rate));

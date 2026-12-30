@@ -211,12 +211,47 @@ void ptv_hold_route(AVFrame *out, int rung)
     av_frame_free(&old);
 }
 
+/* a hold picture that left the graph (tb = that sink's time base) */
+int ptv_hold_is_bar(const AVFrame *f, AVRational tb)
+{
+    return f->opaque == &ptv_hold_tag ||
+           (g_standby_start && f->pts != AV_NOPTS_VALUE &&
+            av_compare_ts(f->pts, tb, PTV_SB_BAR_S / 10, (AVRational){ 1, 1 }) < 0);
+}
+
+/* 2.4.1 T-506: the picture before any source picture exists — the reference shape the bars are built in, and the render
+ * cadence the master otherwise publishes with its first tick */
+int ptv_hold_standby(DecodeCtx *d, int w, int h, AVRational sar, int fmt, int64_t tick_us)
+{
+    AVFrame *f = av_frame_alloc();
+    ptrdiff_t ls[4];
+    int k, ret;
+    if (!f)
+        return AVERROR(ENOMEM);
+    f->width = w; f->height = h; f->format = fmt;
+    f->sample_aspect_ratio = sar;
+    if ((ret = av_frame_get_buffer(f, 0)) >= 0) {
+        for (k = 0; k < 4; k++)
+            ls[k] = f->linesize[k];
+        ret = av_image_fill_black(f->data, ls, fmt, AVCOL_RANGE_MPEG, w, h);
+    }
+    if (ret < 0) {
+        av_frame_free(&f);
+        return ret;
+    }
+    av_frame_free(&d->hr_last);
+    d->hr_last = f;
+    d->hr_pts  = av_rescale_q(PTV_SB_BAR_S, (AVRational){ 1, 1 }, d->ist_tb);
+    atomic_store_explicit(&g_house_tick_us, tick_us, memory_order_relaxed);
+    return 0;
+}
+
 void ptv_hold_render(DecodeCtx *d)
 {
     HoldPic *hp = d->hr_pic;
     AVFrame *f;
     int64_t now, tick, hs0, el;
-    int frozen, i;
+    int frozen, content, i;
 
     if (!g_hold_render || d->hold || !d->hr_last || !ptv_src_holding())
         return;
@@ -233,7 +268,7 @@ void ptv_hold_render(DecodeCtx *d)
     hs0 = atomic_load_explicit(&g_src_hold_start, memory_order_relaxed);
     if (hs0 != hp->hold_id) { hp->hold_id = hs0; hp->logged = 0; hp->n = 0; }
     el = hs0 ? now - hs0 : 0;
-    frozen = g_hold_mode != PTV_HOLD_BLACK && (!g_freeze_max_us || el < g_freeze_max_us);
+    frozen = !ptv_standby() && g_hold_mode != PTV_HOLD_BLACK && (!g_freeze_max_us || el < g_freeze_max_us);
     if (frozen) {
         f = av_frame_clone(d->hr_last);
     } else {
@@ -246,6 +281,7 @@ void ptv_hold_render(DecodeCtx *d)
             static const char *const name[] = { "black", "bars", "slate" };
             hp->logged = 1;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 held picture \xe2\x86\x92 %s (%s)\n", name[kind],
+                   ptv_standby() ? "no source at the start" :
                    g_hold_mode == PTV_HOLD_BLACK ? "-hold black" : "-freeze_max reached");
         }
         if ((f = av_frame_clone(hp->pic))) {
@@ -275,14 +311,25 @@ void ptv_hold_render(DecodeCtx *d)
     }
     if (av_buffersrc_add_frame(d->fsrc, f) < 0) { av_frame_free(&f); return; }
     av_frame_free(&f);
+    /* T-506: the source came and stopped again before its first picture was on air — that picture, if a filter held it, keeps
+     * its place in the queue, it is no bar */
+    content = ptv_standby() && d->hr_real_set;
+    if (content)
+        atomic_fetch_add_explicit(&g_rf_fo_begun, 1, memory_order_release);
     for (i = 0; i < d->n_rung; i++) {
         AVFrame *out;
         /* everything leaving the graph now is a hold picture — including a real frame a temporal filter
          * (bwdif) still held from before the outage: it is the frozen picture */
-        while ((out = av_frame_alloc()) && av_buffersink_get_frame(d->fsink[i], out) >= 0)
-            ptv_hold_route(out, i);
+        while ((out = av_frame_alloc()) && av_buffersink_get_frame(d->fsink[i], out) >= 0) {
+            if (content && !ptv_hold_is_bar(out, av_buffersink_get_time_base(d->fsink[i])))
+                ptv_graph_push(d, i, out);
+            else
+                ptv_hold_route(out, i);
+        }
         av_frame_free(&out);
     }
+    if (content)
+        atomic_store_explicit(&g_rf_fo_done, atomic_load_explicit(&g_rf_fo_begun, memory_order_relaxed), memory_order_release);
 }
 
 /* 2.2.1 T-474: the hold's bars / black / slate picture when the hold has gone past -freeze_max (or -hold black) and the
@@ -315,7 +362,8 @@ void ptv_hold_note_frame(DecodeCtx *d, const AVFrame *frame)
     if (frame->duration > 0)
         d->hr_dur = frame->duration;
     if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
-        d->hr_pts      = frame->best_effort_timestamp + d->hr_dur;
+        if (!ptv_standby())                      /* (T-506: the bars keep their own labels until the source is on air) */
+            d->hr_pts  = frame->best_effort_timestamp + d->hr_dur;
         d->hr_real_pts = frame->best_effort_timestamp;   /* T-474 */
         d->hr_real_set = 1;
     }

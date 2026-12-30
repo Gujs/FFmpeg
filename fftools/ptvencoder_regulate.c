@@ -174,6 +174,7 @@ typedef struct Regulator {
     int64_t         fe_y, fe_bin_t, fe_bin_min, fe_bin_x, fe_ppm;
     int64_t         fe_x[REG_FE_NB], fe_o[REG_FE_NB];
     int             fe_on, fe_bin_has, fe_n, fe_head, fe_ok;
+    _Atomic int     seen;                           /* 2.4.1 T-506: data has arrived */
     _Atomic int64_t fe_ppm_pub;                     /* + = the source's clock runs fast */
     _Atomic int     fe_ok_pub;
     _Atomic int64_t fe_se_pub, fe_pub_wc;           /* rc8: the slope's standard error (ppm); when last published */
@@ -433,6 +434,12 @@ static void fe_feed(Regulator *r, int64_t dus, int64_t now)
         r->sv_rho = getenv("PTV_TEST_REG_NOSERVO") ? 0 :
                     av_clip64(r->sv_p - (r->fe_ok ? r->fe_ppm : 0), -REG_SV_MAX, REG_SV_MAX);
     }
+}
+
+int ptv_regulate_seen(int k)
+{
+    Regulator *r = k >= 0 && k < PTV_MAX_INPUT ? regs[k] : NULL;
+    return r && atomic_load_explicit(&r->seen, memory_order_relaxed);
 }
 
 int ptv_regulated(int k)
@@ -1262,6 +1269,7 @@ static void *reg_reader(void *arg)
             int64_t now = av_gettime_relative();
             if (n <= 0)
                 break;                              /* a read error / the source's timeout: reopen */
+            atomic_store_explicit(&r->seen, 1, memory_order_relaxed);
             reg_bursty(r, now);
             if (r->rd_last) {                       /* T-441: the longest arrival stop since the last PCR */
                 r->stop_max = FFMAX(r->stop_max, now - r->rd_last);

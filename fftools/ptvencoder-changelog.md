@@ -5,6 +5,35 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.1-pre1 — a start needs neither ffprobe nor the source (T-506, T-554)
+
+**Bars and silence from the first second (T-506).** `-standby WxH@rate`: a start without the source puts bars and silence on every
+output at once; the source joins the running outputs, lip sync as at a live start.
+
+**The encoder remembers what each input carries (T-554).** `-layout_dir <dir>`: one small file per input address, saved after 60 s of
+a steady source, refreshed daily, gone after 90 days. A start without the source, a mosaic with any of its cells missing too, builds
+its outputs from it: sizes, rate, every sound, copied sounds, subtitles and SCTE-35, on the PIDs they had. A sound or copy finds its
+stream by language and role, not by its place in the PMT. Outputs that turn out wrong are corrected by one restart (exit 5), 60 s
+after the source is steady; a mosaic waits up to 3 min for its other late cells. `layout=` in the status line, `[PTV-LAYOUT]`.
+
+**Choices the launcher's probe made**: a mosaic without `-r` runs at 25 or 29.97, whichever most of its cells have, and `-r max:<rate>`
+caps that; `-map K:s:main` = one subtitle per cell by language; `-cc_auto` = a caption track only where the source has captions and no
+subtitles; `-ladder` widths may be `auto` and the rungs above the source's height go with `-max_res auto`.
+
+**Declared outputs against the source (T-559).** With `-audio_langs`: `decl=degraded` also when the output has a caption track and the
+source sent no caption data for 10 min; the languages the source carries that nobody declared are named once. An alarm only, never a
+restart.
+
+**The same loudness on every channel (T-715, patch 0008).** loudlive measures the last 20 minutes of audible sound, not the whole
+run: after weeks on air its gain hardly moved any more, and a programme much quieter than the average stayed quiet. Loud passages
+count only a little, so a long ad break does not pull the programme down much; ads that go on come down to the target, a long quiet
+programme comes up. A quiet passage does not bring its noise up. No change to the command line; new options `memory`, `floor`,
+`slew`, `max_gain`, `loud`, `over`, `under`.
+
+**Also**: a mosaic cell may come back with subtitles or data missing or added at the end (was: retried until all were back); a cell's
+sound that comes after its picture is taken (was: silent for the run); a source that comes back tagged `und` instead of untagged is the
+same source (was: exit 4); AC-3 and other copies lose nothing at the join of a start on bars (T-703).
+
 ## 2.4.0 — release (= 2.4.0-pre5)
 
 The first stable release of the 2.4 line. Same running code as 2.4.0-pre5: only the version and these notes change.

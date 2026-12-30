@@ -188,6 +188,34 @@ int ptv_prog_member(const AVFormatContext *f, int vstream, int si)
     return 1;
 }
 
+/* 2.4.1 T-554: what -map K:s:main picks: of the picture's programme the first subtitle in the language want, else the first one.
+ * codec = only of this one (0 = any). *lang = where want stands in the languages of the PID (teletext lists several), -1 = it
+ * is not there. -1 = none */
+int ptv_sub_main(const AVFormatContext *f, int vstream, const char *want, int codec, int *lang)
+{
+    int si, n, first = -1;
+    *lang = -1;
+    for (si = 0; si < (int)f->nb_streams; si++) {
+        const AVDictionaryEntry *l = av_dict_get(f->streams[si]->metadata, "language", NULL, 0);
+        const enum AVCodecID id = f->streams[si]->codecpar->codec_id;
+        const char *p;
+        if ((id != AV_CODEC_ID_DVB_SUBTITLE && id != AV_CODEC_ID_DVB_TELETEXT && id != AV_CODEC_ID_ARIB_CAPTION &&
+             id != AV_CODEC_ID_HDMV_PGS_SUBTITLE) || (codec && id != codec) || !ptv_prog_member(f, vstream, si))
+            continue;
+        if (first < 0)
+            first = si;
+        for (p = l && want && *want ? l->value : NULL, n = 0; p; p = strchr(p, ','), p += !!p, n++) {
+            if (strcspn(p, ",") == strlen(want) && !strncmp(p, want, strlen(want))) {
+                *lang = n;
+                return si;
+            }
+            if (!strchr(p, ','))
+                break;
+        }
+    }
+    return first;
+}
+
 int ptv_bind_parse(const char *spec, PtvBindRule *r)
 {
     static const char *kinds[] = { "main", "langs", "lang=", "multich", "pid=", "index=" };
@@ -298,12 +326,6 @@ int ptv_decl_lang_of(const AVFormatContext *f, int fidx, int si, char nl[4])
     return 1;
 }
 
-int ptv_bind_audio(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
-                   PtvBindPick *out, int max, int verbose)
-{
-    return ptv_bind_audio_in(f, fidx, r, mosaic, 0, NULL, 0, out, max, verbose);
-}
-
 int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, int mosaic,
                       uint64_t present, const char *id_lang, int id_role, PtvBindPick *out, int max, int verbose)
 {
@@ -355,7 +377,8 @@ int ptv_bind_audio_in(const AVFormatContext *f, int fidx, const PtvBindRule *r, 
         p->stream = sel[i]->si;
         av_strlcpy(p->lang, r->label ? r->label : sel[i]->lang, sizeof p->lang);
         av_strlcpy(p->key_lang, sel[i]->lang, sizeof p->key_lang);
-        p->disp = (st->disposition & ~AV_DISPOSITION_DEFAULT) |   /* the source's flags carry through (§7.2); */
+        p->disp = (mosaic ? 0 : st->disposition & ~AV_DISPOSITION_DEFAULT) |   /* the source's flags carry through (§7.2),
+                                                   * not into a mosaic: a view's track is only that view's sound (T-554) */
                   (sel[i]->ad ? AV_DISPOSITION_VISUAL_IMPAIRED : 0) |   /* the rule decides default; AD says VI */
                   ((r->dflt || (i == 0 && !sel[i]->ad && (r->kind == PTV_BIND_MAIN || r->kind == PTV_BIND_LANGS)))
                    ? AV_DISPOSITION_DEFAULT : 0);
