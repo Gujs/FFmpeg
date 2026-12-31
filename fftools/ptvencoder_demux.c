@@ -2026,23 +2026,32 @@ static int slot_match(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb
     return order ? 0 : miss;
 }
 
-/* 2.4.3 T-710: a slot's sound is of another language than its track had, or of none: it stands in until its own comes (standby_adopt) */
-static void slot_stand_ins(DemuxArgs *d)
+/* 2.4.3 T-710: is the sound of a slot's track of another language or role than the track had, or of none? -1 = nothing to say */
+static int slot_stands_in(const DemuxArgs *d, int j)
 {
     PtvBindRule r;
-    int j, role;
+    int role;
     char l[8];
+    const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
+    const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
+    if (d->astream[j] < 0 || !*own || (!plan && !*no_und(own)) || !(rule || (plan && ptv_bind_parse(d->abind[j], &r) <= 0)) ||
+        ptv_bind_ident(d->ifmt, FFMAX(d->rsync_slot, 0), d->astream[j], l, &role) < 0)
+        return -1;
+    return strcmp(l, own) || role != (plan ? d->aplan_role[j] : d->aid_role[j]);
+}
+
+/* a slot was opened again: what stands in does so until its track's own sound comes (standby_adopt) */
+static void slot_stand_ins(DemuxArgs *d)
+{
+    int j, fb;
     d->a_orphan = 0;                             /* (of the old source: judged anew) */
     d->a_sent = 0;
     for (j = 0; j < d->n_audio; j++)             /* a source that comes and goes adds up; its own sound has 1 s to come first */
         d->a_miss_us[j] = av_clip64(d->a_miss_us[j], 0, FFMAX(g_lost_after_us - 1000000, 0));
     for (j = 0; j < d->n_audio && j < 32; j++) {
-        const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
-        const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
-        if (d->astream[j] < 0 || !*own || (!plan && !*no_und(own)) || !(rule || (plan && ptv_bind_parse(d->abind[j], &r) <= 0)) ||
-            ptv_bind_ident(d->ifmt, FFMAX(d->rsync_slot, 0), d->astream[j], l, &role) < 0)
+        if ((fb = slot_stands_in(d, j)) < 0)
             continue;
-        d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)(strcmp(l, own) || role != (plan ? d->aplan_role[j] : d->aid_role[j])) << j;
+        d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
         d->a_stood |= d->aplan_fb & 1u << j;
     }
 }
@@ -3379,15 +3388,15 @@ static int decl_adopt(DemuxArgs *d, int si)
 /* 2.4.1 T-506: a planned track of a standby start whose sound was not there when the source was bound (the picture came
  * first, the sound with a later PMT) takes the first stream its -map names — was: silent for the run. Every track whose
  * -map names it, as at a live start */
-static int standby_adopt(DemuxArgs *d, int si)
+static int standby_adopt(DemuxArgs *d, int si, int junk)
 {
     uint32_t way = 0;                            /* T-710: a slot's tracks whose stream is gone, free for another language */
     AVFormatContext *f = d->ifmt;
     uint64_t memb = 0, any = 0;
     int64_t now = av_gettime_relative(), dt;
     int j, cur, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
-    if (!g_standby_start && d->single)   /* (a mosaic slot that joined late too: only its unbound tracks are looked at) */
-        return 0;
+    if (d->single ? !g_standby_start : junk)     /* (a mosaic slot that joined late too: only its unbound tracks are looked at; */
+        return 0;                                /* a packet that is thrown away is no sound) */
     dt = FFMIN(now - d->a_any_wc, 500000);       /* (a hole in the whole source is nobody's silence) */
     if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
         d->a_any_wc = now;
@@ -3400,7 +3409,12 @@ static int standby_adopt(DemuxArgs *d, int si)
             d->a_miss_us[j] = 0;
             d->a_sent |= 1u << j;
             if (si < d->nb_streams_cap && si < 64)
-                d->sb_last[si] = now;            /* it flows: a stand-in that is the own one again (its language came) stays */
+                d->sb_last[si] = now;            /* it flows */
+            if ((d->aplan_fb >> j & 1) && !slot_stands_in(d, j)) {
+                d->aplan_fb &= ~(1u << j);       /* its language came: it is the track's own again */
+                if (d->aplan >> j & 1)
+                    d->aid_set &= ~(1u << j);
+            }
             continue;
         }
         d->a_miss_us[j] += dt;                   /* lost: as long as -lost_after; no more in the PMT (rule_rebind): 1 s */
@@ -3430,21 +3444,23 @@ static int standby_adopt(DemuxArgs *d, int si)
         PtvBindRule r;
         PtvBindPick pk;
         int pp, fb = 0, was = d->astream[j];
+        const int gone = was >= 0 && was < 64 && j < 32 && (way >> j & 1);
+        const uint64_t mm = memb & ~((uint64_t)gone << (gone ? was : 0)), aa = any & ~((uint64_t)gone << (gone ? was : 0));
         if ((was >= 0 && !((d->aplan_fb | way) >> j & 1)) || was == si || !d->abind[j][0])
-            continue;
-        if ((pp = plan_pick(d, f, j, memb, any, 0)) != -2) {   /* T-554 */
+            continue;                                /* (mm, aa: without the one that is lost, however good) */
+        if ((pp = plan_pick(d, f, j, mm, aa, 0)) != -2) {   /* T-554 */
             if (pp == -1 && (was < 0 || (way >> j & 1)) && now - d->sb_first[si] >= 1000000)
-                pp = plan_pick(d, f, j, memb, any, 1), fb = 1;
+                pp = plan_pick(d, f, j, mm, aa, 1), fb = 1;
             if (pp != si)
                 continue;
         } else if (ptv_bind_parse(d->abind[j], &r) > 0) {
             /* T-710: a cell's track that had a sound: that language and role; the rule's choice only stands in for it */
             const int had = !d->single && d->aid_lang[j][0];
-            if (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
+            if (!mm && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
                 continue;
-            if (!had || ptv_bind_audio_in(f, slot, &r, 1, memb, d->aid_lang[j], d->aid_role[j], &pk, 1, 0) != 1) {
+            if (!had || ptv_bind_audio_in(f, slot, &r, 1, mm, d->aid_lang[j], d->aid_role[j], &pk, 1, 0) != 1) {
                 if ((was >= 0 && !(way >> j & 1)) ||
-                    ptv_bind_audio_in(f, slot, &r, !d->single, memb, NULL, 0, &pk, 1, 0) != 1)
+                    ptv_bind_audio_in(f, slot, &r, !d->single, mm, NULL, 0, &pk, 1, 0) != 1)
                     continue;
                 fb = had;
             }
@@ -4255,7 +4271,8 @@ void *demux_thread(void *arg)
             /* 2.3 T-543: a declared track still waiting for its language adopts the first audio stream that appears in it
              * (a PMT update, a new PID): followed from here on, on the program clock, its decoder opened ahead of its
              * next packet — the same track and output PID, no restart */
-            if (!adopt && (decl_adopt(d, pkt->stream_index) || standby_adopt(d, pkt->stream_index)))
+            if (!adopt && (decl_adopt(d, pkt->stream_index) ||
+                           standby_adopt(d, pkt->stream_index, (pkt->flags & AV_PKT_FLAG_CORRUPT) && g_discardcorrupt)))
                 adopt = 1;
             /* 2.2.1 T-484: the source renumbered its audio (renumber_return: 0x101 -> 0x201 with the video's move; the
              * video was taken over above, the sound stayed dark for good — "audio track 0 silent for 10 s"). A late-born
@@ -4296,7 +4313,7 @@ void *demux_thread(void *arg)
         }
         /* T-506: a sound born later than one adopted before it, or one the open count holds, still waited for by its track */
         if (pkt->stream_index != d->vstream)
-            standby_adopt(d, pkt->stream_index);
+            standby_adopt(d, pkt->stream_index, (pkt->flags & AV_PKT_FLAG_CORRUPT) && g_discardcorrupt);
         /* 2.3 T-620 (Fable M1): an audio a reopen found new inside the kept range is still a T-484 take-over candidate */
         if (pkt->stream_index < 64 && ((d->reopen_new | d->grow_new) >> pkt->stream_index & 1) && d->reopen && !decl_any(d) &&
             !d->amove_to[pkt->stream_index] && !reopen_consumed(d, pkt->stream_index))   /* re-check H1: not bound */
