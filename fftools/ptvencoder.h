@@ -1875,7 +1875,8 @@ typedef struct DemuxArgs {
     int              aplan_pid[PTV_MAX_AUDIO], aplan_map[PTV_MAX_AUDIO];   /* ... its PID; which -map made the track */
     unsigned         aplan, aplan_fb;             /* fb bit j: another sound plays there until the planned one comes */
     unsigned         a_stood;                     /* 2.4.3 T-710: bit j: a slot's track may have a stand-in: had one, or its source came back changed */
-    int64_t          a_sent_wc[PTV_MAX_AUDIO];    /* ... when its stream last sent something playable (0 = not since the reopen) */
+    unsigned         a_sent;                      /* ... its stream sent something playable since the reopen */
+    int64_t          a_miss_us[PTV_MAX_AUDIO], a_any_wc;   /* ... how long it has sent nothing while others did; the last sound of the slot */
     char             aid_lang[PTV_MAX_AUDIO][8];  /* 2.2 T-427: a rule track's identity (relabelled language + role), from */
     int              aid_role[PTV_MAX_AUDIO];     /* ... its first bind: a re-bind stays inside it (spec D36) */
     unsigned         aid_set, a_orphan;           /* ... identity taken (bit j); nothing in its group logged (bit j) */

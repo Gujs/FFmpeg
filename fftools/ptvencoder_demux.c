@@ -1745,12 +1745,15 @@ static int slot_picture(const DemuxArgs *d, const AVFormatContext *nf, unsigned 
 {
     const ReopenShape *was = &old[d->vstream];
     unsigned n;
-    int best = 0, si = -1, videos = 0;
+    int best = 0, si = -1, videos[2] = { 0 };    /* all, those a decoder is there for */
     for (n = 0; n < nb; n++)
-        videos += nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+        if (nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            videos[0]++;
+            videos[1] += !!avcodec_find_decoder(nf->streams[n]->codecpar->codec_id);
+        }
     for (n = 0; n < nb; n++) {
         const AVStream *st = nf->streams[n];
-        const int fresh = !slot_beside(d, nf, n, old_nb, old);
+        const int fresh = !slot_beside(d, nf, n, old_nb, old), plays = !!avcodec_find_decoder(st->codecpar->codec_id);
         int sc;
         if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
             continue;
@@ -1759,9 +1762,9 @@ static int slot_picture(const DemuxArgs *d, const AVFormatContext *nf, unsigned 
             sc += 16;
         else if (sc || st->codecpar->codec_id == was->codec_id)
             sc += 2 + 4 * fresh + (fresh && (int)n == d->vstream);
-        else if (videos == 1)
+        else if (videos[plays] == 1)
             sc = 1;
-        if (sc && avcodec_find_decoder(st->codecpar->codec_id))
+        if (sc && plays)
             sc += 32;
         if (sc > best) {
             best = sc;
@@ -1956,7 +1959,7 @@ static int slot_by_number(const DemuxArgs *d, const ReopenShape *old, int i)
  * a single input's (reopen_match), a sound also by its rule. Was: only the old layout, tried for good, the cell on bars.
  * Where the order fits (what 2.4.2 took) it is taken: the picture and the copies stay at their places, nothing is waited for, only
  * a rule's or a pinned PID's sound that is not at its place is looked for. Not so when the picture is elsewhere for certain (its PID; its
- * programme, its place is in another; a new one, its place has one that was beside it), but for a sound used by its number: that means the place, whatever is there.
+ * programme, its place is in another; nothing decodes what is at its place; a new one, its place has one that was beside it), but for a sound used by its number: that means the place, whatever is there.
  * (was = old with its streams as they were: old has a taken-over sound on its new PID)
  * Returns how many of its sounds and unplanned copies are not there, <0 = its picture is not, or a sound nothing could bind
  * again (a classic -map) */
@@ -1969,7 +1972,9 @@ static int slot_match(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb
         return AVERROR(EINVAL);
     vs    = slot_picture(d, nf, nb, old_nb, old);
     order = (vs < 0 || vs == d->vstream || slot_by_number(d, was, -1) ||
-             !(nf->streams[vs]->id == was[d->vstream].id || (slot_followed(d, nf, vs) && !slot_followed(d, nf, d->vstream)) ||
+             !(nf->streams[vs]->id == was[d->vstream].id ||
+               (d->vstream < (int)nb && avcodec_find_decoder(nf->streams[vs]->codecpar->codec_id) &&
+                !avcodec_find_decoder(nf->streams[d->vstream]->codecpar->codec_id)) || (slot_followed(d, nf, vs) && !slot_followed(d, nf, d->vstream)) ||
                (d->vstream < (int)nb && slot_beside(d, nf, d->vstream, old_nb, was) && !slot_beside(d, nf, vs, old_nb, was)))) &&
             slot_by_place(d, nf, nb, old_nb, was, perm, inv);
     if (order)
@@ -2028,7 +2033,8 @@ static void slot_stand_ins(DemuxArgs *d)
     int j, role;
     char l[8];
     d->a_orphan = 0;                             /* (of the old source: judged anew) */
-    memset(d->a_sent_wc, 0, sizeof d->a_sent_wc);
+    d->a_sent = 0;
+    memset(d->a_miss_us, 0, sizeof d->a_miss_us);
     for (j = 0; j < d->n_audio && j < 32; j++) {
         const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
         const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
@@ -3377,19 +3383,30 @@ static int standby_adopt(DemuxArgs *d, int si)
     uint32_t way = 0;                            /* T-710: a slot's tracks whose stream is gone, free for another language */
     AVFormatContext *f = d->ifmt;
     uint64_t memb = 0, any = 0;
-    int64_t now = av_gettime_relative();
+    int64_t now = av_gettime_relative(), dt;
     int j, cur, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (!g_standby_start && d->single)   /* (a mosaic slot that joined late too: only its unbound tracks are looked at) */
         return 0;
-    for (j = 0; j < d->n_audio && j < 32; j++)
-        if (d->astream[j] == si) {
-            if (avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
-                d->a_sent_wc[j] = now;
-        } else if (!d->single && (cur = d->astream[j]) >= 0 && (d->a_orphan >> j & 1) &&
-                   now - d->a_sent_wc[j] >= (pmt_lists(d, f->streams[cur < PTV_AMOVE_MAX && d->amove_from[cur] ?
-                                                                     d->amove_from[cur] - 1 : cur]->id) ? g_lost_after_us : 1000000) &&
-                   (((d->aplan_fb | d->a_stood) >> j & 1) || !d->a_sent_wc[j]))   /* (or nothing since the reopen) */
+    dt = FFMIN(now - d->a_any_wc, 500000);       /* (a hole in the whole source is nobody's silence) */
+    if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
+        d->a_any_wc = now;
+    else
+        dt = 0;
+    for (j = 0; j < d->n_audio && j < 32 && !d->single && d->a_any_wc == now; j++) {
+        if ((cur = d->astream[j]) < 0)
+            continue;
+        if (cur == si) {
+            d->a_miss_us[j] = 0;
+            d->a_sent |= 1u << j;
+            continue;
+        }
+        d->a_miss_us[j] += dt;                   /* lost: as long as -lost_after; no more in the PMT (rule_rebind): 1 s */
+        if ((((d->aplan_fb | d->a_stood) >> j & 1) || !(d->a_sent >> j & 1)) &&
+            (d->a_miss_us[j] >= g_lost_after_us ||
+             (d->a_miss_us[j] >= 1000000 && (d->a_orphan >> j & 1) &&
+              !pmt_lists(d, f->streams[cur < PTV_AMOVE_MAX && d->amove_from[cur] ? d->amove_from[cur] - 1 : cur]->id))))
             way |= 1u << j;
+    }
     for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !((d->aplan_fb | way) >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
@@ -3440,7 +3457,8 @@ static int standby_adopt(DemuxArgs *d, int si)
         n++;
         d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
         d->a_stood |= (unsigned)fb << j;
-        d->a_sent_wc[j] = now;
+        d->a_sent |= 1u << j;
+        d->a_miss_us[j] = 0;
         if (was >= 0) {                              /* the planned one is there: its own identity again (T-427) */
             if (!fb)
                 d->aid_set &= ~(1u << j);
