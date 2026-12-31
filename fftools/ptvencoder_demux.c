@@ -1935,10 +1935,11 @@ accepted:
     memset(d->amove_to, 0, sizeof(d->amove_to));     /* 2.2.1 T-484: new demuxer, new stream indices */
     memset(d->amove_from, 0, sizeof(d->amove_from));
     memset(d->amove_alt, 0, sizeof(d->amove_alt));
-    d->amove_clip = 0;
+    d->amove_clip = d->amove_ended = 0;
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->amove_last, 0, sizeof(d->amove_last));
     memset(d->amove_run, 0, sizeof(d->amove_run));
+    memset(d->a_gone_wc, 0, sizeof(d->a_gone_wc));
     memset(d->sb_first, 0, sizeof(d->sb_first));
     memset(d->sb_last, 0, sizeof(d->sb_last));
     ptv_tl_reopened(d->tl);
@@ -2782,6 +2783,12 @@ static void amove_drop(DemuxArgs *d, int oi)
             d->amove_to[k] = d->amove_alt[k] = 0, d->amove_seen[k] = 0;
 }
 
+/* 2.4.2 T-725: PID si still carries the codec of the stream it feeds (an ad in another one: not for that stream's decoder) */
+static int amove_codec(const DemuxArgs *d, int si)
+{
+    return d->ifmt->streams[si]->codecpar->codec_id == d->ifmt->streams[d->amove_to[si] - 1]->codecpar->codec_id;
+}
+
 /* 2.4 T-691: a PID the T-484 rule itself had taken over feeds (or fed) bound stream oi: that rule takes it over once only */
 static int amove_held(const DemuxArgs *d, int oi)
 {
@@ -2799,8 +2806,8 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int ni = si_new, oi, best = -1, only_clip = 0;
     int grown = ni < 64 && (d->grow_new >> ni & 1) && !(d->reopen_new >> ni & 1);   /* T-691: only together with the video */
     int64_t now = av_gettime_relative();
-    if (d->amove_alt[ni])
-        return;                                /* T-691: it has its track: back on it with its next packet */
+    if (d->amove_alt[ni] || d->amove_to[ni])
+        return;                                /* T-691: it has its track: back on it with its next packet (T-725: or its codec) */
     if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
@@ -2823,7 +2830,7 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
              * after it: born, or back after 10 s away (an ad clip's PID at a later break) */
             int with_video = d->vmove_wc && now - d->vmove_wc < 5000000 && olast <= d->vmove_wc && olast > d->vmove_wc - 5000000;
             int clip = with_video && ((!grown && d->amove_seen[ni] >= olast) ||
-                                      (d->amove_run[ni] >= olast && now - d->amove_run[ni] >= 1000000));
+                                      (d->amove_run[ni] >= olast - PTV_AMOVE_LAP_US && now - d->amove_run[ni] >= 1000000));
             for (j = 0; j < d->n_audio; j++)
                 mapped |= d->astream[j] == oi;
             if (!mapped || !olast || now - olast < 2000000 || !(late ? t484 : clip) || !amove_fits(ls, os) ||
@@ -3268,6 +3275,15 @@ static void decl_watch(DemuxArgs *d, int64_t now)
     av_bprint_finalize(&bp, NULL);
 }
 
+static int pmt_lists(const DemuxArgs *d, int id)
+{
+    int b;
+    for (b = 0; b < d->pmt_n; b++)
+        if (d->pmt_pid[b] == id)
+            return 1;
+    return 0;
+}
+
 /* 2.2 T-427 (spec §7.3, D36): a rule's track follows its source inside its language + role. Its stream gone from the PMT
  * or silent past -lost_after → the rule runs again on what is there now, limited to the track's identity; the original
  * back and ranking first again → back to it. Nothing in the group → the track stays silent (strict across languages).
@@ -3276,12 +3292,12 @@ static void decl_watch(DemuxArgs *d, int64_t now)
 static void rule_rebind(DemuxArgs *d, int64_t now)
 {
     AVFormatContext *f = d->ifmt;
-    int slot = d->rsync_slot > 0 ? d->rsync_slot : 0, j, si, b;
+    int slot = d->rsync_slot > 0 ? d->rsync_slot : 0, j, si;
     for (j = 0; j < d->n_audio && j < 32; j++) {
         PtvBindRule r;
         PtvBindPick pk;
         uint64_t present = 0;
-        int cur = d->astream[j];
+        int cur = d->astream[j], feed, leaving, moved, moving;
         if (cur < 0 || !d->abind[j][0] || ptv_bind_parse(d->abind[j], &r) <= 0 ||
             r.kind == PTV_BIND_PID || r.kind == PTV_BIND_INDEX)
             continue;
@@ -3290,10 +3306,11 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
                 continue;
             d->aid_set |= 1u << j;
         }
+        feed = cur < PTV_AMOVE_MAX && d->amove_from[cur] ? d->amove_from[cur] - 1 : cur;   /* T-725: the PID it comes from */
         for (si = 0; si < d->nb_streams_open && si < 64; si++) {
             int64_t last = d->wrap_wall_last ? d->wrap_wall_last[si] : 0;
             int k;
-            if (si < PTV_AMOVE_MAX && (d->amove_to[si] ||
+            if (si < PTV_AMOVE_MAX && ((d->amove_to[si] && amove_codec(d, si)) ||
                                        (d->amove_alt[si] && reopen_consumed(d, d->amove_alt[si] - 1))))
                 continue;                    /* T-620 (Codex re-check H1): its packets go on as the bound stream's (T-484);
                                               * T-691: so will a linked one's */
@@ -3302,24 +3319,36 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
                 if (k < d->n_audio)
                     continue;
             }
-            for (b = 0; b < d->pmt_n && d->pmt_pid[b] != f->streams[si]->id; b++) ;
             /* 2.3 T-543 (review), 2.4.1 T-506 every rule: a bound stream that never sent a packet counts from its bind (or
              * the video's flow) — gone after -lost_after like a stream that stopped; was present for good */
             if (!last && si == cur)
                 last = FFMAX(d->a_bind_wc[j], 1);
-            if (b < d->pmt_n && avcodec_find_decoder(f->streams[si]->codecpar->codec_id) &&
+            if (pmt_lists(d, f->streams[si == cur ? feed : si]->id) && avcodec_find_decoder(f->streams[si]->codecpar->codec_id) &&
+                (si != cur || feed == cur || amove_fits(f->streams[feed], f->streams[cur])) &&   /* (its codec, no new role) */
                 (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
                            : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
                 present |= 1ULL << si;   /* 2.3 T-543: a seeded stream's wall stamp is the video's, not an arrival */
         }
         if (!d->pmt_seen)
             continue;                    /* the PMT not read yet (start, a reopen): nothing to judge against */
+        /* 2.4.2 T-725: the picture is on its way to another PID too (an ad clip, the return from one): audio_move_check follows
+         * the program with both, on this stream's program clock. A re-bind here came first, on the other stream's. Its two
+         * windows (the sound's stop to the video's move, that to its own) are over 10 s after this stream went */
+        if (cur < 64 && (present >> cur & 1))
+            d->a_gone_wc[j] = 0;
+        else if (!d->a_gone_wc[j])
+            d->a_gone_wc[j] = now;
+        leaving = !pmt_lists(d, f->streams[d->vstream]->id);     /* its move is still to come */
+        moved   = d->vmove_wc && now - d->vmove_wc < 5000000;
+        moving = cur < PTV_AMOVE_MAX && d->a_gone_wc[j] && now - d->a_gone_wc[j] < 10000000 && d->reopen && !decl_any(d) &&
+                 (leaving || moved);
         /* Codex re-review (T-543) M4: present = 0 means "all" to the selector — here it means nothing qualifies; a pick
          * past the 64-stream window or (a declared track) one without a decoder is no pick either */
         if (!present || ptv_bind_audio_in(f, slot, &r, !d->single, present, d->aid_lang[j], d->aid_role[j],
                                           &pk, 1, 0) != 1 || pk.stream < 0 || pk.stream >= 64 ||
             (r.decl && !avcodec_find_decoder(f->streams[pk.stream]->codecpar->codec_id))) {
-            if ((cur >= 64 || !(present >> cur & 1)) && !(d->a_orphan & (1u << j))) {
+            if ((cur >= 64 || !(present >> cur & 1)) && !moving && !(d->a_orphan & (1u << j)) &&
+                !(feed != cur && amove_codec(d, feed) && now - d->amove_last[feed] < 2000000)) {   /* (still heard, for want of a better one) */
                 d->a_orphan |= 1u << j;
                 av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d a:%d %s: pid 0x%x gone and no other %s track — silent until "
                        "one comes (the output track stays)\n", slot, j, d->abind[j], f->streams[cur]->id, d->aid_lang[j]);
@@ -3327,9 +3356,17 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             continue;
         }
         d->a_orphan &= ~(1u << j);
+        if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
+            !reopen_consumed(d, pk.stream) && d->amove_run[pk.stream] >= d->amove_last[feed] - PTV_AMOVE_LAP_US &&
+            /* the sound stopped for the picture's last move, or for the one to come (2.5-3 s after its last packet): within 5 s of it */
+            (moved && d->amove_last[feed] <= d->vmove_wc ? d->vmove_wc - d->amove_last[feed] < 5000000 :
+             leaving && d->v_last_wc - d->amove_last[feed] < 3000000) &&
+            amove_fits(f->streams[pk.stream], f->streams[cur]))
+            continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
             continue;
         d->a_silent &= ~(1u << j);       /* (the stream it left was) */
+        d->a_gone_wc[j] = 0;
         av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d a:%d %s re-bound: pid 0x%x → 0x%x %s %dch %s (%s)\n", slot, j,
                d->abind[j], f->streams[cur]->id, f->streams[pk.stream]->id,
                avcodec_get_name(f->streams[pk.stream]->codecpar->codec_id),
@@ -3680,14 +3717,21 @@ void *demux_thread(void *arg)
             int64_t awc = av_gettime_relative(), away = awc - d->amove_last[si];
             /* T-691: away for longer than the window in audio_move_check: a stream that ran across the bound one's stop is
              * never born anew */
-            if (!d->amove_run[si] || awc - d->amove_last[si] > 10000000)
+            /* (T-725: its pause within 10 s of a take-over's end, too: the PID of a clip, back at the next one however soon) */
+            if (!d->amove_run[si] || awc - d->amove_last[si] > ((d->amove_ended >> si & 1) &&
+                                                                d->amove_last[si] - d->amove_run[si] < 10000000 ? 2000000 : 10000000)) {
                 d->amove_run[si] = awc;
+                d->amove_ended  &= ~(1ULL << si);
+            }
             d->amove_last[si] = awc;
             if (d->amove_from[si]) {
                 int ni = d->amove_from[si] - 1, k;
                 for (k = 0; k < PTV_AMOVE_MAX; k++)
-                    if (d->amove_alt[k] == si + 1)
-                        d->amove_alt[k] = 0, d->amove_seen[k] = 0;
+                    if (d->amove_alt[k] == si + 1 || k == ni) {
+                        d->amove_alt[k]  = 0, d->amove_seen[k] = 0;
+                        d->amove_ended  |= 1ULL << k;
+                        d->amove_run[k]  = awc;
+                    }
                 d->amove_to[ni] = 0;
                 d->amove_from[si] = 0;
                 d->amove_seen[ni] = 0;
@@ -3714,7 +3758,7 @@ void *demux_thread(void *arg)
                                "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[cur]->id);
                     }
                 }
-                if (d->amove_to[si])
+                if (d->amove_to[si] && amove_codec(d, si))
                     pkt->stream_index = d->amove_to[si] - 1;
             }
         }

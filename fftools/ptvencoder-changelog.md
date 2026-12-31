@@ -5,6 +5,17 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.2-pre4 — sound at ad breaks on other PIDs, tracks mapped by rule (T-725)
+
+- **T-725** An ad break that moves the whole programme to other PIDs could leave a track mapped by rule (`-map 0:a:langs`, `0:a:main`,
+  the start without ffprobe) without the programme's sound for hours (Western_Bound_Int: 14 of 24 h). Two causes. The clip's program
+  table is on a PID of its own with the same version number, so on the way back FFmpeg's TS reader took the programme's unchanged
+  table for one already read (new patch 0009, libavformat). And the rule bound the clip's PID ahead of the take-over that follows
+  picture and sound together, 13 s without sound per break. The rule now waits for that take-over, at most 10 s.
+- **T-725** Tracks mapped by number too: the second of two breaks a few seconds apart, and a clip whose sound starts up to 0.5 s before
+  the programme's ends, are followed (silent before: ~13 s, ~7 s).
+- A PID that feeds a track and changes its codec no longer sends the other codec into that track's decoder.
+
 ## 2.4.2-pre3 — a lip sync reading that comes back (T-668), cheaper loudness (T-721)
 
 - **T-668** `lipsync=--` no longer stays until the next reopen after a step of the sound's labels that could not be answered (sound

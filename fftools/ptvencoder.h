@@ -1694,9 +1694,11 @@ typedef struct DemuxArgs {
     /* 2.2.1 T-484: an AUDIO stream that moved to a new PID (renumbered source) is taken over in-process: the new stream's
      * packets are routed to the bound stream's index (amove_to[new] = bound + 1; amove_from[bound] = new + 1) */
 #define PTV_AMOVE_MAX 64
+#define PTV_AMOVE_LAP_US 500000   /* 2.4.2 T-725: a clip's sound may start this long before the programme's stops */
     int8_t                amove_to[PTV_AMOVE_MAX], amove_from[PTV_AMOVE_MAX];
     int8_t                amove_alt[PTV_AMOVE_MAX];    /* 2.4 T-691: bound + 1: a PID that fed that stream before the one that feeds it now
                                                         * (an ad clip's, the programme's); it is back on it when it flows again */
+    uint64_t              amove_ended;    /* 2.4.2 T-725: PIDs whose take-over ended, until their first pause; amove_run counts from that end */
     uint64_t              amove_clip;     /* 2.4 T-691: PIDs whose take-over only the video's move allowed, not the T-484 rule */
     struct { int id; char lang[8]; } amove_pid[PTV_AMOVE_MAX];   /* ... every stream's PID and language, for a reopen */
     int64_t               amove_seen[PTV_AMOVE_MAX];   /* wall time the late-born audio stream's first packet came */
@@ -1731,6 +1733,7 @@ typedef struct DemuxArgs {
     uint32_t              decl_lost;      /* 2.3 T-620 (Codex candidate review M2): declared tracks a reordered reopen unbound —
                                            * decl_reconcile reports what became of them */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
+    int64_t               a_gone_wc[32];   /* 2.4.2 T-725: when a rule's bound stream was first seen gone (wall; 0 = there) */
     int64_t               a_bind_wc[64];   /* 2.3 T-543 review: when track j was bound to its stream at run time (wall) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
