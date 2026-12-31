@@ -3297,7 +3297,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         PtvBindRule r;
         PtvBindPick pk;
         uint64_t present = 0;
-        int cur = d->astream[j], feed, moving;
+        int cur = d->astream[j], feed, leaving, moving;
         if (cur < 0 || !d->abind[j][0] || ptv_bind_parse(d->abind[j], &r) <= 0 ||
             r.kind == PTV_BIND_PID || r.kind == PTV_BIND_INDEX)
             continue;
@@ -3338,8 +3338,9 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             d->a_gone_wc[j] = 0;
         else if (!d->a_gone_wc[j])
             d->a_gone_wc[j] = now;
+        leaving = !pmt_lists(d, f->streams[d->vstream]->id);     /* its move is still to come (vmove_wc: an earlier one's) */
         moving = cur < PTV_AMOVE_MAX && d->a_gone_wc[j] && now - d->a_gone_wc[j] < 10000000 && d->reopen && !decl_any(d) &&
-                 (!pmt_lists(d, f->streams[d->vstream]->id) || (d->vmove_wc && now - d->vmove_wc < 5000000));
+                 (leaving || (d->vmove_wc && now - d->vmove_wc < 5000000));
         /* Codex re-review (T-543) M4: present = 0 means "all" to the selector — here it means nothing qualifies; a pick
          * past the 64-stream window or (a declared track) one without a decoder is no pick either */
         if (!present || ptv_bind_audio_in(f, slot, &r, !d->single, present, d->aid_lang[j], d->aid_role[j],
@@ -3356,7 +3357,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         d->a_orphan &= ~(1u << j);
         if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
             !reopen_consumed(d, pk.stream) && d->amove_run[pk.stream] >= d->amove_last[feed] - PTV_AMOVE_LAP_US &&
-            (uint64_t)((d->vmove_wc && now - d->vmove_wc < 5000000 ? d->vmove_wc : now) - d->amove_last[feed]) < 5000000 &&
+            (uint64_t)((leaving ? now : d->vmove_wc) - d->amove_last[feed]) < 5000000 &&
             amove_fits(f->streams[pk.stream], f->streams[cur]))
             continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
