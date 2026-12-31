@@ -15,7 +15,6 @@
 #include <time.h>
 #include <unistd.h>   /* getpid() — 1.0.1-pre10 (g) per-PID phase jitter */
 
-#include "libavutil/eval.h"
 #include "libavutil/avutil.h"
 #include "libavutil/avstring.h"
 #include "libavutil/bprint.h"
@@ -4897,6 +4896,15 @@ static int look_over(const Input *in)
     return in->look_end && av_gettime_relative() >= in->look_end;
 }
 
+/* waited: a single input's time spent (for -wait_input), -1 = not bounded by it */
+static int64_t look_limit(int64_t asked, int64_t waited)
+{
+    int64_t lim = FFMIN(FFMAX(asked, PTV_LOOK_US), INT64_C(3600000000)) + PTV_LOOK_ADD_US;
+    if (waited >= 0 && g_wait_input_us > 0)          /* past it only as long as a healthy look takes */
+        lim = FFMIN(lim, FFMAX(g_wait_input_us - waited, PTV_LOOK_ADD_US));
+    return lim + FFMAX(g_regulate_us, 0);
+}
+
 static int slot_interrupt(void *opaque)
 {
     Input *in = opaque;
@@ -5114,18 +5122,17 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         }
         in->ifmt->interrupt_callback = mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
                                               : (AVIOInterruptCB){ single_interrupt, in };   /* 2.0.0-pre5 */
-        {   /* T-702: never shorter than a look the user asks for; past -wait_input only as long as a healthy one takes */
-            const AVDictionaryEntry *ad = av_dict_get(o, "analyzeduration", NULL, 0);
-            int64_t lim = FFMAX(ad ? (int64_t)av_strtod(ad->value, NULL) : 0, PTV_LOOK_US) + PTV_LOOK_ADD_US;
-            if (!mode && g_wait_input_us > 0)
-                lim = FFMIN(lim, FFMAX(g_wait_input_us - (at0 - t0), PTV_LOOK_ADD_US));
-            in->look_end = at0 + lim + FFMAX(g_regulate_us, 0);
-        }
+        in->look_end = at0 + look_limit(PTV_LOOK_US, mode ? -1 : at0 - t0);
         ret = avformat_open_input(&in->ifmt, in->url, NULL, &o);
         av_dict_free(&o);
-        if (ret >= 0) ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        if (ret >= 0) {                           /* T-702: never shorter than the look asked for (-analyzeduration) */
+            in->look_end = at0 + look_limit(in->ifmt->max_analyze_duration, mode ? -1 : at0 - t0);
+            ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        }
         cut = look_over(in);
         in->look_end = 0;
+        if (cut && ret >= 0 && in->ifmt->pb && in->ifmt->pb->error == AVERROR_EXIT)   /* the cut is no read error: reads go on */
+            in->ifmt->pb->error = in->ifmt->pb->eof_reached = 0;
         if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {   /* given up during the look: lavf may
                                                    * still call a cut look a success; the slot joins later like any other */
             if (in->ifmt) avformat_close_input(&in->ifmt);
