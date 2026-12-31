@@ -2068,6 +2068,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     uint64_t rn_keep = d->reopen_new;          /* T-620 re-check M2: take-over candidates survive a reopen */
     uint64_t gn_keep = d->grow_new;            /* T-691: the same */
     uint64_t rn_seed = 0;                      /* Fable L-a: paired new PIDs join the program clock */
+    for (r = 0; r < d->n_audio; r++)           /* 2.4.3 T-710: gone before a sound's first packet: its decoder is of the old codec */
+        if (!d->acodec[r] && d->astream[r] >= 0 && d->astream[r] < (int)old_nb)
+            d->acodec[r] = old[d->astream[r]].codec_id;
     if (!(nf = avformat_alloc_context()))
         return AVERROR(ENOMEM);
     if (d->single)
