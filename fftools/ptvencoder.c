@@ -7660,11 +7660,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             d->mux_q[r] = rung[r].mux_q;
             d->gate[r]  = delivery_on ? &rung[r].gate : NULL;   /* §7.5a: dense copied audio rides the gate */
         }
-        d->n_audio = 0;
+        d->vcodec  = d->vstream >= 0 && inputs[kk].vdec ? inputs[kk].vdec->codec_id : 0;   /* 2.4.3 T-710: what the decoders run, */
+        d->n_audio = 0;                                 /* also when the source is gone before the first packet and back in another codec */
         d->aplan   = d->aplan_fb = 0;
         for (k = 0; k < n_audio; k++)
             if (asrc_in[k] == kk) {
                 d->audio_q[d->n_audio] = audio_q[k]; d->astream[d->n_audio] = asrc[k];
+                d->acodec[d->n_audio] = asrc[k] >= 0 && as[k].dec && avcodec_find_decoder(d->ifmt->streams[asrc[k]]->codecpar->codec_id) ?
+                                        as[k].dec->codec_id : 0;   /* (no decoder for it: a placeholder's) */
                 av_strlcpy(d->abind[d->n_audio], as[k].bind_spec, sizeof d->abind[0]);   /* 2.0.2 T-386 */
                 /* (a mosaic slot with one sound takes the one its -map picks, whatever its language: its label is the slot's) */
                 if (aplan[k] >= 0 && aplan_map[k] && (!multiview || plan_sibling(k, n_audio, asrc_in, aplan_map)) &&
