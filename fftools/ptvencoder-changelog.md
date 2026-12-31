@@ -5,6 +5,20 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.2 — release (= 2.4.2-pre4)
+
+Same running code as 2.4.2-pre4: only the version and these notes change. 2.4.1 was not released; what its pre-releases brought is
+in here. Against 2.4.0 (details in the 2.4.1-pre1 .. 2.4.2-pre4 sections):
+- a start without ffprobe, and without a source (opt-in in the launcher, per channel)
+- the sound follows an ad break on other PIDs also when its track is mapped by rule (T-725; nine patches, 0009 is new)
+- better pictures at the same bitrate: the encoder is told the GOP length it gets (T-714)
+- far fewer repeated pictures on a source whose time stamps run slow (T-713); a copied AC-3 track without a hole after an outage (T-722)
+- `lipsync=--` ends when the sound is back at its place (T-668)
+- the loudness filter remembers a channel's level (T-715) and needs less CPU (T-721)
+- a mosaic slot no longer stays on bars when a read timeout falls into the reopen that succeeds (T-708)
+Known: a mosaic slot whose source comes back from an outage with other streams can stay on bars until a restart (T-710, T-707; fixed
+in 2.4.3).
+
 ## 2.4.2-pre4 — sound at ad breaks on other PIDs, tracks mapped by rule (T-725)
 
 - **T-725** An ad break that moves the whole programme to other PIDs could leave a track mapped by rule (`-map 0:a:langs`, `0:a:main`,
