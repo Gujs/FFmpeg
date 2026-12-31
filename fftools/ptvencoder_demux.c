@@ -3345,7 +3345,8 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         if (!present || ptv_bind_audio_in(f, slot, &r, !d->single, present, d->aid_lang[j], d->aid_role[j],
                                           &pk, 1, 0) != 1 || pk.stream < 0 || pk.stream >= 64 ||
             (r.decl && !avcodec_find_decoder(f->streams[pk.stream]->codecpar->codec_id))) {
-            if ((cur >= 64 || !(present >> cur & 1)) && !moving && !(d->a_orphan & (1u << j))) {
+            if ((cur >= 64 || !(present >> cur & 1)) && !moving && !(d->a_orphan & (1u << j)) &&
+                !(feed != cur && amove_codec(d, feed) && now - d->amove_last[feed] < 2000000)) {   /* (still heard, for want of a better one) */
                 d->a_orphan |= 1u << j;
                 av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d a:%d %s: pid 0x%x gone and no other %s track — silent until "
                        "one comes (the output track stays)\n", slot, j, d->abind[j], f->streams[cur]->id, d->aid_lang[j]);
