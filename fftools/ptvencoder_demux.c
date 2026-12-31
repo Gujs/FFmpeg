@@ -1659,10 +1659,11 @@ static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassS
     }
     if (ps->want_any == 2)                       /* pinned to its PID */
         return now.id == ps->want_pid;
+    if (ps->want_any == 3 && si == ps->in_index)     /* by its number, at its place */
+        return 1;
     if (ps->want_type == AVMEDIA_TYPE_AUDIO && ps->want_any != 1 &&
-        (ps->want_any ? !same && !ptv_prog_member(nf, vs, si) : !ptv_prog_member(nf, vs, si) || now_ad(&now, was)))
-        return 0;                                /* a rule's: of the picture's programme, no audio description; a number's: that
-                                                  * programme's, or just what it was */
+        (!ptv_prog_member(nf, vs, si) || (!ps->want_any && now_ad(&now, was))))
+        return 0;                                /* a number's or a rule's: of the picture's programme; a rule's: no audio description */
     for (j = 0; j < (int)nf->nb_streams && !same; j++)
         if (want_score(ps, nf->streams[j]) > want_score(ps, nf->streams[si]) &&
             (ps->want_any == 1 ? in_a_pmt(nf, j) : ptv_prog_member(nf, vs, j)))
@@ -1682,11 +1683,16 @@ static int track_rule(const DemuxArgs *d, int j, PtvBindRule *r)
     return ptv_bind_parse(d->abind[j], r) > 0 && r->kind != PTV_BIND_PID && r->kind != PTV_BIND_INDEX;
 }
 
-/* does the pin of a slot's track (its PID, its number) name stream k? */
-static int pin_names(const DemuxArgs *d, const AVFormatContext *nf, const PtvBindRule *r, int k)
+/* the stream the pin of a slot's track (its PID, its number) names; does it name stream k, any? */
+static int pin_stream(const DemuxArgs *d, const AVFormatContext *nf, const PtvBindRule *r)
 {
     PtvBindPick pk;
-    return ptv_bind_audio_in(nf, FFMAX(d->rsync_slot, 0), r, 1, 0, NULL, 0, &pk, 1, 0) == 1 && pk.stream == k;
+    return ptv_bind_audio_in(nf, FFMAX(d->rsync_slot, 0), r, 1, 0, NULL, 0, &pk, 1, 0) == 1 ? pk.stream : -1;
+}
+
+static int pin_names(const DemuxArgs *d, const AVFormatContext *nf, const PtvBindRule *r, int k)
+{
+    return pin_stream(d, nf, r) == k;
 }
 
 /* a slot's stream i: is new stream k what it was, for what plays it? A rule's sound: of the programme of the picture (vs); a
@@ -1703,8 +1709,9 @@ static int slot_own(const DemuxArgs *d, const AVFormatContext *nf, int vs, int i
         if (d->astream[j] != i)
             continue;
         if (track_rule(d, j, &r) ? !ptv_prog_member(nf, vs, k) || now_ad(&now, old) :
-            !d->abind[j][0] ? now_ad(&now, old) : r.kind == PTV_BIND_INDEX && !pin_names(d, nf, &r, k))
-            return 0;
+            !d->abind[j][0] ? now_ad(&now, old) : !pin_names(d, nf, &r, k) &&
+                                                  (r.kind == PTV_BIND_INDEX || pin_stream(d, nf, &r) >= 0))
+            return 0;                            /* (a pinned PID's take-over goes on only while the PID itself is not there) */
     }
     return 1;
 }
@@ -1995,6 +2002,13 @@ static int slot_match(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb
             perm[i] = si;
             inv[si] = i;
         }
+    for (si = 0; si < (int)nb; si++)             /* a sound that is left over in the place of one nobody used: the open range */
+        for (i = 0; i < old_nb && inv[si] < 0 &&     /* reaches it, rule_rebind sees it if the one bound never sends */
+                    nf->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO; i++)
+            if (perm[i] < 0 && was[i].type == AVMEDIA_TYPE_AUDIO && !reopen_consumed(d, i)) {
+                perm[i] = si;
+                inv[si] = i;
+            }
     for (pi = 0; pi < d->n_pass; pi++) {
         si = d->pass[pi].in_index;
         miss += si >= 0 && si < (int)old_nb && perm[si] < 0 && !reopen_decoded(d, si) && !d->pass[pi].want_type &&
@@ -3390,7 +3404,8 @@ static int standby_adopt(DemuxArgs *d, int si)
             if (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
                 continue;
             if (!had || ptv_bind_audio_in(f, slot, &r, 1, memb, d->aid_lang[j], d->aid_role[j], &pk, 1, 0) != 1) {
-                if (was >= 0 || ptv_bind_audio_in(f, slot, &r, !d->single, memb, NULL, 0, &pk, 1, 0) != 1)
+                if ((was >= 0 && (d->single || !(d->a_orphan >> j & 1))) ||      /* (one that stands in and is gone: the next) */
+                    ptv_bind_audio_in(f, slot, &r, !d->single, memb, NULL, 0, &pk, 1, 0) != 1)
                     continue;
                 fb = had;
             }
@@ -3406,7 +3421,8 @@ static int standby_adopt(DemuxArgs *d, int si)
         n++;
         d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
         if (was >= 0) {                              /* the planned one is there: its own identity again (T-427) */
-            d->aid_set  &= ~(1u << j);
+            if (!fb)
+                d->aid_set &= ~(1u << j);
             d->a_orphan &= ~(1u << j);
             d->a_silent &= ~(1u << j);
         }
