@@ -2806,8 +2806,8 @@ static void audio_move_check(DemuxArgs *d, int si_new, const AVStream *ls)
     int ni = si_new, oi, best = -1, only_clip = 0;
     int grown = ni < 64 && (d->grow_new >> ni & 1) && !(d->reopen_new >> ni & 1);   /* T-691: only together with the video */
     int64_t now = av_gettime_relative();
-    if (d->amove_alt[ni])
-        return;                                /* T-691: it has its track: back on it with its next packet */
+    if (d->amove_alt[ni] || d->amove_to[ni])
+        return;                                /* T-691: it has its track: back on it with its next packet (T-725: or its codec) */
     if (!d->amove_seen[ni])
         d->amove_seen[ni] = now;
     /* rc8 (rc7 review, high): evidence of a MOVE, not a pause — the video flows, the new stream was born
@@ -3355,6 +3355,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         d->a_orphan &= ~(1u << j);
         if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
             !reopen_consumed(d, pk.stream) && d->amove_run[pk.stream] >= d->amove_last[feed] - PTV_AMOVE_LAP_US &&
+            (d->vmove_wc && now - d->vmove_wc < 5000000 ? d->vmove_wc : now) - d->amove_last[feed] < 5000000 &&
             amove_fits(f->streams[pk.stream], f->streams[cur]))
             continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
@@ -3711,8 +3712,9 @@ void *demux_thread(void *arg)
             int64_t awc = av_gettime_relative(), away = awc - d->amove_last[si];
             /* T-691: away for longer than the window in audio_move_check: a stream that ran across the bound one's stop is
              * never born anew */
-            /* (T-725: its first pause after a take-over ended, too: the PID of a clip, back at the next one however soon) */
-            if (!d->amove_run[si] || awc - d->amove_last[si] > (d->amove_ended >> si & 1 ? 2000000 : 10000000)) {
+            /* (T-725: its pause within 10 s of a take-over's end, too: the PID of a clip, back at the next one however soon) */
+            if (!d->amove_run[si] || awc - d->amove_last[si] > ((d->amove_ended >> si & 1) &&
+                                                                d->amove_last[si] - d->amove_run[si] < 10000000 ? 2000000 : 10000000)) {
                 d->amove_run[si] = awc;
                 d->amove_ended  &= ~(1ULL << si);
             }
@@ -3720,12 +3722,14 @@ void *demux_thread(void *arg)
             if (d->amove_from[si]) {
                 int ni = d->amove_from[si] - 1, k;
                 for (k = 0; k < PTV_AMOVE_MAX; k++)
-                    if (d->amove_alt[k] == si + 1)
-                        d->amove_alt[k] = 0, d->amove_seen[k] = 0;
+                    if (d->amove_alt[k] == si + 1 || k == ni) {
+                        d->amove_alt[k]  = 0, d->amove_seen[k] = 0;
+                        d->amove_ended  |= 1ULL << k;
+                        d->amove_run[k]  = awc;
+                    }
                 d->amove_to[ni] = 0;
                 d->amove_from[si] = 0;
                 d->amove_seen[ni] = 0;
-                d->amove_ended |= 1ULL << ni;
                 if (si < PTV_AAC_LBL)
                     d->tko_ok[si] = 0;                 /* T-608: the bound PID's own labels from here */
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': audio pid 0x%x flows again — the take-over of pid 0x%x "
