@@ -2034,7 +2034,8 @@ static void slot_stand_ins(DemuxArgs *d)
     char l[8];
     d->a_orphan = 0;                             /* (of the old source: judged anew) */
     d->a_sent = 0;
-    memset(d->a_miss_us, 0, sizeof d->a_miss_us);
+    for (j = 0; j < d->n_audio; j++)             /* a source that comes and goes adds up; its own sound has 1 s to come first */
+        d->a_miss_us[j] = av_clip64(d->a_miss_us[j], 0, FFMAX(g_lost_after_us - 1000000, 0));
     for (j = 0; j < d->n_audio && j < 32; j++) {
         const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
         const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
@@ -3398,6 +3399,8 @@ static int standby_adopt(DemuxArgs *d, int si)
         if (cur == si) {
             d->a_miss_us[j] = 0;
             d->a_sent |= 1u << j;
+            if (si < d->nb_streams_cap && si < 64)
+                d->sb_last[si] = now;            /* it flows: a stand-in that is the own one again (its language came) stays */
             continue;
         }
         d->a_miss_us[j] += dt;                   /* lost: as long as -lost_after; no more in the PMT (rule_rebind): 1 s */
