@@ -1690,6 +1690,7 @@ typedef struct DemuxArgs {
     enum AVCodecID        a_dec_id[PTV_MAX_AUDIO];   /* T-506: the codec a_dec_none was asked for */
     int                   a_dec_none[PTV_MAX_AUDIO]; /* ... it has no decoder here */
     int64_t               v_last_wc;      /* 2.0.2 T-387: wall time of the last packet of the bound video stream */
+    int64_t               v_wait_wc;      /* 2.4.3 T-710: a slot's last reopen, until the first one */
     int                   vmove_n;        /* ... video packets of a late-born video stream while the bound one is silent */
     int                   vmove_force;    /* ... the video moved to a new PID: reopen now (single input: -> exit 4) */
     /* 2.2.1 T-484: an AUDIO stream that moved to a new PID (renumbered source) is taken over in-process: the new stream's

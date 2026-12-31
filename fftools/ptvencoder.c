@@ -5131,7 +5131,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         }
         cut = look_over(in);
         in->look_end = 0;
-        if (cut && ret >= 0 && in->ifmt->pb && in->ifmt->pb->error == AVERROR_EXIT)   /* the cut is no read error: reads go on */
+        if (ret >= 0 && in->ifmt->pb && in->ifmt->pb->error == AVERROR_EXIT)   /* a look cut by a deadline is no read error */
             in->ifmt->pb->error = in->ifmt->pb->eof_reached = 0;
         if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {   /* given up during the look: lavf may
                                                    * still call a cut look a success; the slot joins later like any other */
