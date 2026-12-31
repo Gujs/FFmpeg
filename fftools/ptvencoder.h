@@ -1951,6 +1951,7 @@ typedef struct Input {
     AVRational            geom_sar;
     int                   acq_mode;          /* 2.4.1 T-506: PTV_ACQ_* while acquiring, for the read interrupt (0 = running) */
     int64_t               acq_t0;            /* ... when it began */
+    int64_t               look_end;          /* 2.4.3 T-702: ... when this look at the source is cut (wall; 0 = no look) */
     int                   acq_seen;          /* ... data arrived on this input (any attempt) */
     int                   idx;
     char                  vspec[64];         /* T-506: the first direct video -map of a standby start ("" = the best one) */

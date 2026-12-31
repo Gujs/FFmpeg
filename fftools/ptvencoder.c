@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>   /* getpid() — 1.0.1-pre10 (g) per-PID phase jitter */
 
+#include "libavutil/eval.h"
 #include "libavutil/avutil.h"
 #include "libavutil/avstring.h"
 #include "libavutil/bprint.h"
@@ -4883,12 +4884,23 @@ static AVPacket *silent_copy_frame(const AVCodecParameters *par, AVRational tb, 
     return p;
 }
 
+/* 2.4.3 T-702: lavf counts a look at a source in the source's time. One that sends its tables but no picture and no sound
+ * (REDE_GOSPEL 2026-12-29) has none: the look never ended, nor did -wait_input / -bind_report, and nothing said why. So a
+ * look ends by the wall clock too, well after a healthy one */
+#define PTV_LOOK_US     20000000                 /* the longest look asked for (a source with a long GOP) */
+#define PTV_LOOK_ADD_US 10000000                 /* on top: the open, the wait for the tables */
+
 /* 2.0.2 T-386: a mosaic slot's open / probe stops when the coordinator gives up on it (or at -t / EOF). The URL
  * context keeps a copy of this callback for the whole run, so the opaque is the slot's own Input. */
+static int look_over(const Input *in)
+{
+    return in->look_end && av_gettime_relative() >= in->look_end;
+}
+
 static int slot_interrupt(void *opaque)
 {
     Input *in = opaque;
-    return atomic_load_explicit(&in->acq_abort, memory_order_relaxed) ||
+    return look_over(in) || atomic_load_explicit(&in->acq_abort, memory_order_relaxed) ||
            atomic_load_explicit(&g_t_stop, memory_order_relaxed);
 }
 
@@ -4922,11 +4934,13 @@ static int sb_first_over(Input *in)
            (data ? PTV_SB_DATA_US + FFMAX(g_regulate_us, 0) : PTV_SB_NODATA_US);
 }
 
-/* the read interrupt of a -standby input, for its whole life (the URL context keeps a copy): the first look ends at its
- * deadline, any acquire at -t; once live it is the single input's own */
-static int standby_interrupt(void *opaque)
+/* the read interrupt of a single input, for its whole life (the URL context keeps a copy): a -standby's first look ends at
+ * its deadline, its acquire at -t; once live it is ptv_src_interrupt() alone */
+static int single_interrupt(void *opaque)
 {
     Input *in = opaque;
+    if (look_over(in))
+        return 1;
     if (in->acq_mode && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
         return 1;
     if (in->acq_mode == PTV_ACQ_FIRST && sb_first_over(in))
@@ -5082,7 +5096,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
     for (;;) {
         AVDictionary *o = NULL;
         char what[192];
-        int ret, st, vs, wait_s;
+        int ret, st, vs, wait_s, cut;
         int64_t now, waited, at0 = av_gettime_relative(), psize;
 
         attempt++;
@@ -5098,12 +5112,20 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
             av_dict_set_int(&o, "analyzeduration", look, AV_DICT_DONT_OVERWRITE);
             av_dict_set(&o, "probesize", "20000000", AV_DICT_DONT_OVERWRITE);
         }
-        in->ifmt->interrupt_callback = sb ? (AVIOInterruptCB){ standby_interrupt, in } :
-                                       mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
-                                              : (AVIOInterruptCB){ ptv_src_interrupt, NULL };   /* 2.0.0-pre5 */
+        in->ifmt->interrupt_callback = mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
+                                              : (AVIOInterruptCB){ single_interrupt, in };   /* 2.0.0-pre5 */
+        {   /* T-702: never shorter than a look the user asks for; past -wait_input only as long as a healthy one takes */
+            const AVDictionaryEntry *ad = av_dict_get(o, "analyzeduration", NULL, 0);
+            int64_t lim = FFMAX(ad ? (int64_t)av_strtod(ad->value, NULL) : 0, PTV_LOOK_US) + PTV_LOOK_ADD_US;
+            if (!mode && g_wait_input_us > 0)
+                lim = FFMIN(lim, FFMAX(g_wait_input_us - (at0 - t0), PTV_LOOK_ADD_US));
+            in->look_end = at0 + lim + FFMAX(g_regulate_us, 0);
+        }
         ret = avformat_open_input(&in->ifmt, in->url, NULL, &o);
         av_dict_free(&o);
         if (ret >= 0) ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        cut = look_over(in);
+        in->look_end = 0;
         if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {   /* given up during the look: lavf may
                                                    * still call a cut look a success; the slot joins later like any other */
             if (in->ifmt) avformat_close_input(&in->ifmt);
@@ -5144,7 +5166,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
                 snprintf(what, sizeof what, "no video stream in the program yet");
             st = 1;
         } else {
-            snprintf(what, sizeof what, "no data (%s)", av_err2str(ret));
+            snprintf(what, sizeof what, "no data (%s)", cut ? "the look at it did not end" : av_err2str(ret));
             st = 0;
         }
         if (mode == PTV_ACQ_FIRST)
