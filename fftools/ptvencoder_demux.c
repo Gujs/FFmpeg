@@ -1603,6 +1603,7 @@ static int mv_reopen_interrupt(void *opaque)
 
 static int want_score(const PassStream *ps, const AVStream *st);
 static int in_a_pmt(const AVFormatContext *f, int si);
+static int pmt_lists(const DemuxArgs *d, int id);
 
 /* copy ps is empty until its stream appears again (adopted as late-born); under the pass lock */
 static void pass_release(PassStream *ps)
@@ -1738,7 +1739,8 @@ static int slot_beside(const DemuxArgs *d, const AVFormatContext *nf, int n, uns
 }
 
 /* the picture of a slot in nf (whatever its codec: T-428): in its programme, else of its codec, else the only one. Its PID first,
- * then a new PID (at its place, else the first), a picture that was there beside it last. -1 = none */
+ * then a new PID (at its place, else the first), a picture that was there beside it last; one nothing decodes after every other
+ * of the programme. -1 = none */
 static int slot_picture(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old)
 {
     const ReopenShape *was = &old[d->vstream];
@@ -1752,13 +1754,15 @@ static int slot_picture(const DemuxArgs *d, const AVFormatContext *nf, unsigned 
         int sc;
         if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
             continue;
-        sc = 32 * slot_followed(d, nf, n);
+        sc = 64 * slot_followed(d, nf, n);
         if (st->id == was->id)
             sc += 16;
         else if (sc || st->codecpar->codec_id == was->codec_id)
             sc += 2 + 4 * fresh + (fresh && (int)n == d->vstream);
         else if (videos == 1)
             sc = 1;
+        if (sc && avcodec_find_decoder(st->codecpar->codec_id))
+            sc += 32;
         if (sc > best) {
             best = sc;
             si = n;
@@ -2162,6 +2166,8 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                     inv[perm[i]] = -2;
             av_free(sh);
             d->short_wc = 0;
+            if (!d->single)
+                d->a_stood = UINT32_MAX;          /* a sound chosen anew can stop again: then what flows, as before its choice */
             for (i = 0; i < nb && d->single; i++)
                 extra += inv[i] == -1 && nf->streams[i]->codecpar->codec_id != AV_CODEC_ID_EPG;   /* Fable L-f; -2 = a
                                                                      * replacement past the masks, no extra stream */
@@ -3372,15 +3378,17 @@ static int standby_adopt(DemuxArgs *d, int si)
     AVFormatContext *f = d->ifmt;
     uint64_t memb = 0, any = 0;
     int64_t now = av_gettime_relative();
-    int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    int j, cur, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (!g_standby_start && d->single)   /* (a mosaic slot that joined late too: only its unbound tracks are looked at) */
         return 0;
     for (j = 0; j < d->n_audio && j < 32; j++)
         if (d->astream[j] == si) {
             if (avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
                 d->a_sent_wc[j] = now;
-        } else if (!d->single && d->astream[j] >= 0 && (d->a_orphan >> j & 1) && now - d->a_sent_wc[j] >= 1000000 &&
-                   (((d->aplan_fb | d->a_stood) >> j & 1) || !d->a_sent_wc[j]))   /* (it had one, or nothing since the reopen) */
+        } else if (!d->single && (cur = d->astream[j]) >= 0 && (d->a_orphan >> j & 1) &&
+                   now - d->a_sent_wc[j] >= (pmt_lists(d, f->streams[cur < PTV_AMOVE_MAX && d->amove_from[cur] ?
+                                                                     d->amove_from[cur] - 1 : cur]->id) ? g_lost_after_us : 1000000) &&
+                   (((d->aplan_fb | d->a_stood) >> j & 1) || !d->a_sent_wc[j]))   /* (or nothing since the reopen) */
             way |= 1u << j;
     for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !((d->aplan_fb | way) >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
