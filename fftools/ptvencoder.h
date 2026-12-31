@@ -1170,7 +1170,7 @@ typedef struct AudioState {
     int64_t          bk_trim_us;           /* 2.0.0 T-356: backward graph-input step being trimmed (us so far) */
     /* 2.0.0-pre18 T-352: the ea ledger sampled every 0.5 s (mosaic slots) — the splice edit a format switch returns */
 #define PTV_EA_HIST 16
-    int64_t          ea_hist_v[PTV_EA_HIST], ea_hist_wc[PTV_EA_HIST];
+    int64_t          ea_hist_v[PTV_EA_HIST], ea_hist_p[PTV_EA_HIST], ea_hist_wc[PTV_EA_HIST];   /* (_p: its picture's) */
     int              ea_hist_i;
     /* memcap F1: AFMT rebuild-storm circuit-breaker (flapping origins — CORELINK 44.1<->48kHz —
      * fire rebuilds continuously; each graph free/rebuild cycle churns ~2MB of allocator

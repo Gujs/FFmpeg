@@ -2584,6 +2584,7 @@ static int audio_feed(AudioState *a, AVFrame *frame)
         if (hw - a->ea_hist_wc[(a->ea_hist_i + PTV_EA_HIST - 1) % PTV_EA_HIST] >= 500000) {
             a->ea_hist_wc[a->ea_hist_i] = hw;
             a->ea_hist_v[a->ea_hist_i]  = atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed);
+            a->ea_hist_p[a->ea_hist_i]  = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed);
             a->ea_hist_i = (a->ea_hist_i + 1) % PTV_EA_HIST;
         }
     }
@@ -2715,8 +2716,10 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                      * +348 ms for good). At a format switch the source's labels are the truth: return exactly the
                      * ledger change of the last ~4 s (the demux reads ahead of the decoder) to the labels. The PLL
                      * keeps running (measured: it does not re-track the step; a forced stale-mark instead locked in the
-                     * moment's reading: +68 ms for good on a switch WITHOUT an edit, sync_aswitch_96). */
-                    int64_t nw = av_gettime_relative(), ea_now, ea_then = AV_NOPTS_VALUE, best = INT64_MAX;
+                     * moment's reading: +68 ms for good on a switch WITHOUT an edit, sync_aswitch_96).
+                     * 2.4.3 T-730: not what moved the picture too (a source back on another clock: the whole slot was
+                     * moved 79 s, taken back for the sound alone it was never heard again) */
+                    int64_t nw = av_gettime_relative(), ea_now, ea_then = AV_NOPTS_VALUE, own = 0, best = INT64_MAX;
                     int hi;
                     ea_now = atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed);
                     for (hi = 0; hi < PTV_EA_HIST; hi++) {
@@ -2724,16 +2727,18 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                         if (a->ea_hist_wc[hi] && age >= 4000000 && age < best) {
                             best = age;
                             ea_then = a->ea_hist_v[hi];
+                            own = ea_now - ea_then - (atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
+                                                      a->ea_hist_p[hi]);
                         }
                     }
-                    if (ea_then != AV_NOPTS_VALUE && ea_now != ea_then) {
-                        a->glue_off_us -= ea_now - ea_then;
+                    if (ea_then != AV_NOPTS_VALUE && ea_now != ea_then && own) {
+                        a->glue_off_us -= own;
                         if (a->afs)                           /* 2.4 T-643: a label edit — the reader's sensor re-seeds */
                             atomic_fetch_add_explicit(&a->afs_gen, 1, memory_order_relaxed);
                         a->acomp_exp_us = AV_NOPTS_VALUE;     /* deliberate, not a click risk */
                         av_log(NULL, AV_LOG_WARNING, "[PTV-AFMT] a%d(in%d) splice edit %+"PRId64"ms returned to the "
                                "labels at the switch (mosaic slot: the source's labels are its A/V truth)\n",
-                               a->dbg_k, a->dbg_in, (ea_now - ea_then) / 1000);
+                               a->dbg_k, a->dbg_in, own / 1000);
                     }
                 }
                 for (qi = 0; qi < qn; qi++) {
