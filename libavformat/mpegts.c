@@ -3035,8 +3035,12 @@ static void pat_cb(MpegTSFilter *filter, const uint8_t *section, int section_len
             prg = add_program(ts, sid);
             if (prg) {
                 unsigned prg_idx = prg - ts->prg;
-                if (prg->nb_pids && prg->pids[0] != pmt_pid)
+                if (!prg->nb_pids || prg->pids[0] != pmt_pid) {
                     clear_program(prg);
+                    /* (back) on a PMT PID used before: its PMT may be unchanged, but describes the program again */
+                    if (ts->pids[pmt_pid] && ts->pids[pmt_pid]->type == MPEGTS_SECTION)
+                        ts->pids[pmt_pid]->u.section_filter.last_ver = -1;
+                }
                 add_pid_to_program(prg, pmt_pid);
                 if (prg_idx > nb_prg)
                     FFSWAP(struct Program, ts->prg[nb_prg], ts->prg[prg_idx]);
