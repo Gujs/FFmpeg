@@ -2023,6 +2023,7 @@ static void slot_stand_ins(DemuxArgs *d)
     PtvBindRule r;
     int j, role;
     char l[8];
+    d->a_unsent = UINT32_MAX;
     for (j = 0; j < d->n_audio && j < 32; j++) {
         const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
         const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
@@ -3365,13 +3366,18 @@ static int decl_adopt(DemuxArgs *d, int si)
  * -map names it, as at a live start */
 static int standby_adopt(DemuxArgs *d, int si)
 {
+    uint32_t way;                                /* T-710: a slot's tracks whose stream is gone and only stood in, or sent */
     AVFormatContext *f = d->ifmt;
     uint64_t memb = 0, any = 0;
     int64_t now = av_gettime_relative();
     int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (!g_standby_start && d->single)   /* (a mosaic slot that joined late too: only its unbound tracks are looked at) */
         return 0;
-    for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !(d->aplan_fb >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
+    for (j = 0; j < d->n_audio && j < 32; j++)
+        if (d->astream[j] == si)
+            d->a_unsent &= ~(1u << j);
+    way = d->single ? 0 : d->a_orphan & (d->aplan_fb | d->a_unsent);     /* nothing since the reopen: the rule's next choice */
+    for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !((d->aplan_fb | way) >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
@@ -3391,10 +3397,10 @@ static int standby_adopt(DemuxArgs *d, int si)
         PtvBindRule r;
         PtvBindPick pk;
         int pp, fb = 0, was = d->astream[j];
-        if ((was >= 0 && !(d->aplan_fb >> j & 1)) || was == si || !d->abind[j][0])
+        if ((was >= 0 && !((d->aplan_fb | way) >> j & 1)) || was == si || !d->abind[j][0])
             continue;
         if ((pp = plan_pick(d, f, j, memb, any, 0)) != -2) {   /* T-554 */
-            if (pp == -1 && was < 0 && now - d->sb_first[si] >= 1000000)
+            if (pp == -1 && (was < 0 || (way >> j & 1)) && now - d->sb_first[si] >= 1000000)
                 pp = plan_pick(d, f, j, memb, any, 1), fb = 1;
             if (pp != si)
                 continue;
@@ -3404,7 +3410,7 @@ static int standby_adopt(DemuxArgs *d, int si)
             if (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
                 continue;
             if (!had || ptv_bind_audio_in(f, slot, &r, 1, memb, d->aid_lang[j], d->aid_role[j], &pk, 1, 0) != 1) {
-                if ((was >= 0 && (d->single || !(d->a_orphan >> j & 1))) ||      /* (one that stands in and is gone: the next) */
+                if ((was >= 0 && !(way >> j & 1)) ||
                     ptv_bind_audio_in(f, slot, &r, !d->single, memb, NULL, 0, &pk, 1, 0) != 1)
                     continue;
                 fb = had;
