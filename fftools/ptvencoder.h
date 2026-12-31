@@ -1539,7 +1539,7 @@ typedef struct PassStream {
                                        * d->ifmt (NULL while a LOST reopen closes the input: SIGSEGV, fixture 2026-10-14) */
     int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
     char       want_lang[256];        /* ... stream: type (0 = none planned), codec, language(s), role; then PID and channels decide */
-    int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's; 2 = only its PID */
+    int        want_any;              /* ... mapped by a classic -map or a number: from any programme, a rule's from the picture's; 2 = only its PID */
     int        want_sub;              /* ... picked by -map K:s:main: that rule again, in ... */
     char       want_sub_lang[8];      /* ... this language, else the first one after 3 s (since want_sub_wc) */
     int64_t    want_sub_wc;

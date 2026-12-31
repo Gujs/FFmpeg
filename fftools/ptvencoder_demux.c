@@ -1771,46 +1771,81 @@ static int slot_fits(const DemuxArgs *d, const AVFormatContext *nf, int vs, int 
     return 1;
 }
 
-/* ... nor anywhere else: what is on its PID now, else (a pinned number, a classic -map: slot_sound knows a rule's) one that is
- * named so or of its language, else, as many streams as before, what is at its place. Another language or none there: a rule's
- * track has it until its own comes (slot_stand_ins). Not for a rule: a sound of another programme, audio description or
- * commentary; nor for a pin: another PID / number. -1 = none */
-static int slot_stand_in(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, int vs, int i,
-                         const ReopenShape *old, const int *inv)
+/* ... of no rule: a pin's is the one it names; a classic -map's one of its language, at its place if that one is, else anywhere
+ * (no language says nothing). -1 = none */
+static int slot_named(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, int vs, int i,
+                      const ReopenShape *old, const int *inv)
 {
     ReopenShape now;
     PtvBindRule r;
     unsigned n;
-    int j, rule = 0, pin = 0;
+    int j, pin = 0;
     for (j = 0; j < d->n_audio; j++)
         if (d->astream[j] == i) {
-            rule |= track_rule(d, j, &r);
-            pin  |= ptv_bind_parse(d->abind[j], &r) > 0 && r.kind == PTV_BIND_INDEX;
+            if (track_rule(d, j, &r))
+                return -1;
+            pin |= ptv_bind_parse(d->abind[j], &r) > 0;
         }
-    for (n = 0; n < nb; n++)
-        if ((nf->streams[n]->id == old->id || nf->streams[n]->id == old->alias) && slot_fits(d, nf, vs, i, n, old, inv))
-            return n;
-    for (n = 0; n < nb && !rule; n++) {
+    if (nb == old_nb && !pin) {
+        reopen_shape_fill(&now, nf->streams[i]);
+        if (!strcmp(now.lang, old->lang) && slot_fits(d, nf, vs, i, i, old, inv))
+            return i;
+    }
+    for (n = 0; n < nb && (pin || *old->lang); n++) {
         reopen_shape_fill(&now, nf->streams[n]);
         if ((pin || !strcmp(now.lang, old->lang)) && slot_fits(d, nf, vs, i, n, old, inv))
             return n;
     }
+    return -1;
+}
+
+/* ... nor anywhere else: what is on its PID now, else, as many streams as before, what is at its place. Another language or none
+ * there: a rule's track has it until its own comes (slot_stand_ins). Not for a rule: a sound of another programme, audio
+ * description or commentary; nor for a pin: another PID / number. -1 = none */
+static int slot_stand_in(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, int vs, int i,
+                         const ReopenShape *old, const int *inv)
+{
+    unsigned n;
+    for (n = 0; n < nb; n++)
+        if ((nf->streams[n]->id == old->id || nf->streams[n]->id == old->alias) && slot_fits(d, nf, vs, i, n, old, inv))
+            return n;
     return nb == old_nb && slot_fits(d, nf, vs, i, i, old, inv) ? i : -1;
 }
 
-/* the picture of a slot in nf: its PID (whatever its codec: T-428), else its programme's, else the first of its codec,
- * else the only one */
+/* as many streams as before, sounds and pictures at the same places: taken by the order, as before 2.4.3 (nothing could bind a
+ * classic -map's sound later). 1 = done */
+static int slot_by_place(const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old, int *perm, int *inv)
+{
+    unsigned i;
+    if (nb != old_nb)
+        return 0;
+    for (i = 0; i < nb; i++) {
+        const int type = nf->streams[i]->codecpar->codec_type;
+        if (type != old[i].type && (type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO ||
+                                    old[i].type == AVMEDIA_TYPE_AUDIO || old[i].type == AVMEDIA_TYPE_VIDEO))
+            return 0;
+    }
+    for (i = 0; i < nb; i++)
+        perm[i] = inv[i] = nf->streams[i]->codecpar->codec_type == old[i].type ? (int)i : -1;
+    return 1;
+}
+
+/* the picture of a slot in nf (whatever its codec: T-428): in its programme its PID, else the first one there; no such programme:
+ * its PID, else the first of its codec, else the only one */
 static int slot_picture(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, const ReopenShape *was)
 {
     unsigned i, k, n;
     int only = 0, si = -1;
+    for (i = 0; i < nf->nb_programs; i++)
+        for (k = 0; nf->programs[i]->id == d->pmt_prog && k < nf->programs[i]->nb_stream_indexes; k++)
+            if ((n = nf->programs[i]->stream_index[k]) < nb && nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                (si < 0 || nf->streams[n]->id == was->id))
+                si = n;
+    if (si >= 0)
+        return si;
     for (n = 0; n < nb; n++)
         if (nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && nf->streams[n]->id == was->id)
             return n;
-    for (i = 0; i < nf->nb_programs; i++)
-        for (k = 0; nf->programs[i]->id == d->pmt_prog && k < nf->programs[i]->nb_stream_indexes; k++)
-            if ((n = nf->programs[i]->stream_index[k]) < nb && nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
-                return n;
     for (n = 0; n < nb; n++)
         if (nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && nf->streams[n]->codecpar->codec_id == was->codec_id)
             return n;
@@ -1830,9 +1865,10 @@ static int slot_match(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb
     unsigned i;
     int j, pi, si, vs, pass, miss = 0;
     if (d->vstream < 0 || d->vstream >= (int)old_nb || (vs = slot_picture(d, nf, nb, &old[d->vstream])) < 0)
-        return AVERROR(EINVAL);
-    for (i = 0; i < old_nb; i++)                 /* (not by the order alone) */
-        if (perm[i] >= 0 && (perm[i] == vs || (int)i == d->vstream || !slot_own(d, nf, vs, i, perm[i], &old[i])))
+        return slot_by_place(nf, nb, old_nb, old, perm, inv) ? 0 : AVERROR(EINVAL);
+    for (i = 0; i < old_nb; i++)                 /* (not by the order alone; a copy: copy_stays) */
+        if (perm[i] >= 0 && (perm[i] == vs || (int)i == d->vstream ||
+                             (reopen_decoded(d, i) && !slot_own(d, nf, vs, i, perm[i], &old[i]))))
             perm[i] = inv[perm[i]] = -1;
     perm[d->vstream] = vs;
     inv[vs] = d->vstream;
@@ -1840,11 +1876,12 @@ static int slot_match(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb
         for (i = 0; i < old_nb; i++) {
             if (perm[i] >= 0 || !reopen_decoded(d, i))
                 continue;
-            si = pass ? slot_stand_in(d, nf, nb, old_nb, vs, i, &old[i], inv) : slot_sound(d, nf, nb, vs, i, inv);
+            if ((si = pass ? slot_stand_in(d, nf, nb, old_nb, vs, i, &old[i], inv) : slot_sound(d, nf, nb, vs, i, inv)) < 0 && !pass)
+                si = slot_named(d, nf, nb, old_nb, vs, i, &old[i], inv);
             if (si < 0) {
                 for (j = 0; j < d->n_audio && pass; j++)
                     if (d->astream[j] == (int)i && !d->abind[j][0])
-                        return AVERROR(EINVAL);
+                        return slot_by_place(nf, nb, old_nb, old, perm, inv) ? 0 : AVERROR(EINVAL);
                 miss += pass;
                 continue;
             }
@@ -1870,7 +1907,7 @@ static void slot_stand_ins(DemuxArgs *d)
     for (j = 0; j < d->n_audio && j < 32; j++) {
         const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
         const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
-        if (d->astream[j] < 0 || !*no_und(own) || !(rule || (plan && ptv_bind_parse(d->abind[j], &r) <= 0)) ||
+        if (d->astream[j] < 0 || !*own || (!plan && !*no_und(own)) || !(rule || (plan && ptv_bind_parse(d->abind[j], &r) <= 0)) ||
             ptv_bind_ident(d->ifmt, FFMAX(d->rsync_slot, 0), d->astream[j], l, &role) < 0)
             continue;
         d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)(strcmp(l, own) || role != (plan ? d->aplan_role[j] : d->aid_role[j])) << j;

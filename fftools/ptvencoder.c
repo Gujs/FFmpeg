@@ -8615,7 +8615,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     if (s->n_copy < PTV_MAX_PASS) {
                         av_strlcpy(s->copy_olang[s->n_copy], pk[j].lang, sizeof s->copy_olang[0]);
                         av_strlcpy(s->copy_klang[s->n_copy], pk[j].key_lang, sizeof s->copy_klang[0]);
-                        s->copy_any[s->n_copy] = br->kind == PTV_BIND_PID ? 2 : 0;
+                        s->copy_any[s->n_copy] = br->kind == PTV_BIND_PID ? 2 : br->kind == PTV_BIND_INDEX;
                         s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = pk[j].stream;
                     }
                     continue;
