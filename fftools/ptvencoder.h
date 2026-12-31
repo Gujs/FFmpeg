@@ -1684,6 +1684,7 @@ typedef struct DemuxArgs {
                                             * (wrap_*, edit_us, ts_outl) were sized for at open */
     int                   late_stream_max; /* 1.2.2 T-064: highest late-born stream index logged */
     int64_t               short_wc;        /* 2.1 T-424: a reopen first came back with fewer streams (wall), 0 = no */
+    uint64_t              short_sig;       /* 2.4.3 T-710: ... a slot: with these streams */
     enum AVCodecID        vcodec;          /* 2.2 T-428: the codec the video decoder runs (a PMT change swaps it) */
     enum AVCodecID        acodec[PTV_MAX_AUDIO];   /* ... and each audio track's decoder */
     enum AVCodecID        a_dec_id[PTV_MAX_AUDIO];   /* T-506: the codec a_dec_none was asked for */
