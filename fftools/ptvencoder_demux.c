@@ -3324,7 +3324,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             if (!last && si == cur)
                 last = FFMAX(d->a_bind_wc[j], 1);
             if (pmt_lists(d, f->streams[si == cur ? feed : si]->id) && avcodec_find_decoder(f->streams[si]->codecpar->codec_id) &&
-                (si != cur || feed == cur || amove_codec(d, feed)) &&
+                (si != cur || feed == cur || amove_fits(f->streams[feed], f->streams[cur])) &&   /* (its codec, no new role) */
                 (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
                            : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
                 present |= 1ULL << si;   /* 2.3 T-543: a seeded stream's wall stamp is the video's, not an arrival */
@@ -3355,7 +3355,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         d->a_orphan &= ~(1u << j);
         if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
             !reopen_consumed(d, pk.stream) && d->amove_run[pk.stream] >= d->amove_last[feed] - PTV_AMOVE_LAP_US &&
-            (d->vmove_wc && now - d->vmove_wc < 5000000 ? d->vmove_wc : now) - d->amove_last[feed] < 5000000 &&
+            (uint64_t)((d->vmove_wc && now - d->vmove_wc < 5000000 ? d->vmove_wc : now) - d->amove_last[feed]) < 5000000 &&
             amove_fits(f->streams[pk.stream], f->streams[cur]))
             continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
