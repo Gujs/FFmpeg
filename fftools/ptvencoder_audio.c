@@ -2717,9 +2717,12 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                      * ledger change of the last ~4 s (the demux reads ahead of the decoder) to the labels. The PLL
                      * keeps running (measured: it does not re-track the step; a forced stale-mark instead locked in the
                      * moment's reading: +68 ms for good on a switch WITHOUT an edit, sync_aswitch_96).
-                     * 2.4.3 T-730: not what moved the picture too (a source back on another clock: the whole slot was
-                     * moved 79 s, taken back for the sound alone it was never heard again) */
+                     * 2.4.3 T-730: a splice's step is small. Not what moved the picture too (a source back on another clock:
+                     * the whole slot was moved 79 s, taken back for the sound alone it was never heard again); the
+                     * picture may also only catch up with what the sound did before. So the smaller of the two, and
+                     * nothing of the size of a clock's step */
                     int64_t nw = av_gettime_relative(), ea_now, ea_then = AV_NOPTS_VALUE, own = 0, best = INT64_MAX;
+                    int64_t dv;
                     int hi;
                     ea_now = atomic_load_explicit(&g_rsx.ea_us[a->dbg_k], memory_order_relaxed);
                     for (hi = 0; hi < PTV_EA_HIST; hi++) {
@@ -2727,11 +2730,13 @@ static int audio_feed(AudioState *a, AVFrame *frame)
                         if (a->ea_hist_wc[hi] && age >= 4000000 && age < best) {
                             best = age;
                             ea_then = a->ea_hist_v[hi];
-                            own = ea_now - ea_then - (atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) -
-                                                      a->ea_hist_p[hi]);
+                            own = ea_now - ea_then;
+                            dv  = atomic_load_explicit(&g_rsx.ev_us[a->dbg_in], memory_order_relaxed) - a->ea_hist_p[hi];
+                            if (llabs(own - dv) < llabs(own))
+                                own -= dv;
                         }
                     }
-                    if (ea_then != AV_NOPTS_VALUE && ea_now != ea_then && own) {
+                    if (ea_then != AV_NOPTS_VALUE && own && llabs(own) < 10000000) {
                         a->glue_off_us -= own;
                         if (a->afs)                           /* 2.4 T-643: a label edit — the reader's sensor re-seeds */
                             atomic_fetch_add_explicit(&a->afs_gen, 1, memory_order_relaxed);
