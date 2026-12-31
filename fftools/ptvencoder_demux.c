@@ -2051,6 +2051,8 @@ static void slot_stand_ins(DemuxArgs *d)
     for (j = 0; j < d->n_audio && j < 32; j++) {
         if ((fb = slot_stands_in(d, j)) < 0)
             continue;
+        if (!fb && (d->aplan_fb & d->aplan) >> j & 1)
+            d->aid_set &= ~(1u << j);            /* the planned one instead of what stood in */
         d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
         d->a_stood |= d->aplan_fb & 1u << j;
     }
@@ -3392,15 +3394,17 @@ static int standby_adopt(DemuxArgs *d, int si, int junk)
 {
     uint32_t way = 0;                            /* T-710: a slot's tracks whose stream is gone, free for another language */
     AVFormatContext *f = d->ifmt;
-    uint64_t memb = 0, any = 0;
+    uint64_t memb = 0, any = 0, flow = 0;
     int64_t now = av_gettime_relative(), dt;
     int j, cur, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
     if (d->single ? !g_standby_start : junk)     /* (a mosaic slot that joined late too: only its unbound tracks are looked at; */
         return 0;                                /* a packet that is thrown away is no sound) */
     dt = FFMIN(now - d->a_any_wc, 500000);       /* (a hole in the whole source is nobody's silence) */
-    if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
+    if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(f->streams[si]->codecpar->codec_id)) {
         d->a_any_wc = now;
-    else
+        if (!d->single && si < d->nb_streams_cap && si < 64)
+            d->sb_last[si] = now;                /* it flows, whoever plays it */
+    } else
         dt = 0;
     for (j = 0; j < d->n_audio && j < 32 && !d->single && d->a_any_wc == now; j++) {
         if ((cur = d->astream[j]) < 0)
@@ -3408,8 +3412,6 @@ static int standby_adopt(DemuxArgs *d, int si, int junk)
         if (cur == si) {
             d->a_miss_us[j] = 0;
             d->a_sent |= 1u << j;
-            if (si < d->nb_streams_cap && si < 64)
-                d->sb_last[si] = now;            /* it flows */
             if ((d->aplan_fb >> j & 1) && !slot_stands_in(d, j)) {
                 d->aplan_fb &= ~(1u << j);       /* its language came: it is the track's own again */
                 if (d->aplan >> j & 1)
@@ -3440,16 +3442,17 @@ static int standby_adopt(DemuxArgs *d, int si, int junk)
             memb |= (uint64_t)!!decl_member(d, j) << j;
             any  |= (uint64_t)!!want_member(d, 1, j) << j;
         }
+    for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)
+        flow |= (uint64_t)(now - d->sb_last[j] < 1000000) << j;
     for (j = 0; j < d->n_audio; j++) {
         PtvBindRule r;
         PtvBindPick pk;
         int pp, fb = 0, was = d->astream[j];
-        const int gone = was >= 0 && was < 64 && j < 32 && (way >> j & 1);
-        const uint64_t mm = memb & ~((uint64_t)gone << (gone ? was : 0)), aa = any & ~((uint64_t)gone << (gone ? was : 0));
+        const uint64_t some = j < 32 && (way >> j & 1) ? flow : UINT64_MAX, mm = memb & some, aa = any & some;
         if ((was >= 0 && !((d->aplan_fb | way) >> j & 1)) || was == si || !d->abind[j][0])
-            continue;                                /* (mm, aa: without the one that is lost, however good) */
+            continue;                                /* (its own is lost: mm, aa only what flows, however good the others) */
         if ((pp = plan_pick(d, f, j, mm, aa, 0)) != -2) {   /* T-554 */
-            if (pp == -1 && (was < 0 || (way >> j & 1)) && now - d->sb_first[si] >= 1000000)
+            if (pp == -1 && (was < 0 || (way >> j & 1)) && (some == flow || now - d->sb_first[si] >= 1000000))
                 pp = plan_pick(d, f, j, mm, aa, 1), fb = 1;
             if (pp != si)
                 continue;
