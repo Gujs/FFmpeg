@@ -1939,6 +1939,7 @@ accepted:
     memset(d->amove_seen, 0, sizeof(d->amove_seen));
     memset(d->amove_last, 0, sizeof(d->amove_last));
     memset(d->amove_run, 0, sizeof(d->amove_run));
+    memset(d->a_gone_wc, 0, sizeof(d->a_gone_wc));
     memset(d->sb_first, 0, sizeof(d->sb_first));
     memset(d->sb_last, 0, sizeof(d->sb_last));
     ptv_tl_reopened(d->tl);
@@ -3291,7 +3292,6 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         PtvBindPick pk;
         uint64_t present = 0;
         int cur = d->astream[j], feed, moving;
-        int64_t clast;
         if (cur < 0 || !d->abind[j][0] || ptv_bind_parse(d->abind[j], &r) <= 0 ||
             r.kind == PTV_BIND_PID || r.kind == PTV_BIND_INDEX)
             continue;
@@ -3318,6 +3318,7 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             if (!last && si == cur)
                 last = FFMAX(d->a_bind_wc[j], 1);
             if (pmt_lists(d, f->streams[si == cur ? feed : si]->id) && avcodec_find_decoder(f->streams[si]->codecpar->codec_id) &&
+                (si != cur || feed == cur || amove_fits(f->streams[feed], f->streams[cur])) &&   /* (still its codec) */
                 (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
                            : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
                 present |= 1ULL << si;   /* 2.3 T-543: a seeded stream's wall stamp is the video's, not an arrival */
@@ -3326,9 +3327,12 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             continue;                    /* the PMT not read yet (start, a reopen): nothing to judge against */
         /* 2.4.2 T-725: the picture is on its way to another PID too (an ad clip, the return from one): audio_move_check follows
          * the program with both, on this stream's program clock. A re-bind here came first, on the other stream's. Its two
-         * windows (the sound's stop to the video's move, that to its own) are over 10 s after this stream's last packet */
-        clast  = cur < 64 && d->wrap_wall_last ? d->wrap_wall_last[cur] : 0;
-        moving = clast && now - clast < 10000000 && !(present >> cur & 1) &&
+         * windows (the sound's stop to the video's move, that to its own) are over 10 s after this stream went */
+        if (cur < 64 && (present >> cur & 1))
+            d->a_gone_wc[j] = 0;
+        else if (!d->a_gone_wc[j])
+            d->a_gone_wc[j] = now;
+        moving = d->a_gone_wc[j] && now - d->a_gone_wc[j] < 10000000 && d->reopen && !decl_any(d) &&
                  (!pmt_lists(d, f->streams[d->vstream]->id) || (d->vmove_wc && now - d->vmove_wc < 5000000));
         /* Codex re-review (T-543) M4: present = 0 means "all" to the selector — here it means nothing qualifies; a pick
          * past the 64-stream window or (a declared track) one without a decoder is no pick either */
@@ -3343,7 +3347,8 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             continue;
         }
         d->a_orphan &= ~(1u << j);
-        if (moving && pk.stream != cur && amove_fits(f->streams[pk.stream], f->streams[cur]))
+        if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
+            amove_fits(f->streams[pk.stream], f->streams[cur]))
             continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
             continue;

@@ -1731,6 +1731,7 @@ typedef struct DemuxArgs {
     uint32_t              decl_lost;      /* 2.3 T-620 (Codex candidate review M2): declared tracks a reordered reopen unbound —
                                            * decl_reconcile reports what became of them */
     int64_t               late_wc[64];    /* 2.3 T-543: last packet of a stream past the open count (ignored) */
+    int64_t               a_gone_wc[32];   /* 2.4.2 T-725: when a rule's bound stream was first seen gone (wall; 0 = there) */
     int64_t               a_bind_wc[64];   /* 2.3 T-543 review: when track j was bound to its stream at run time (wall) */
     int64_t               cc_raw_dts;     /* 2.1 T-326: raw dts of the last video packet (corrupt or not) */
     /* 2.0.0-pre17 T-348: AAC labels inside a PES. lavf labels the 2nd.. frames of a PES as the previous label
