@@ -3318,7 +3318,6 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
             if (!last && si == cur)
                 last = FFMAX(d->a_bind_wc[j], 1);
             if (pmt_lists(d, f->streams[si == cur ? feed : si]->id) && avcodec_find_decoder(f->streams[si]->codecpar->codec_id) &&
-                (si != cur || feed == cur || amove_fits(f->streams[feed], f->streams[cur])) &&   /* (still its codec) */
                 (si == cur ? !last || now - FFMAX(last, d->v_flow_wc) < g_lost_after_us
                            : last && now - last < 1000000 && !(d->a_seeded >> si & 1)))
                 present |= 1ULL << si;   /* 2.3 T-543: a seeded stream's wall stamp is the video's, not an arrival */
@@ -3348,11 +3347,13 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         }
         d->a_orphan &= ~(1u << j);
         if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
+            !reopen_consumed(d, pk.stream) &&
             amove_fits(f->streams[pk.stream], f->streams[cur]))
             continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
             continue;
         d->a_silent &= ~(1u << j);       /* (the stream it left was) */
+        d->a_gone_wc[j] = 0;
         av_log(NULL, AV_LOG_WARNING, "[PTV-BIND] in%d a:%d %s re-bound: pid 0x%x → 0x%x %s %dch %s (%s)\n", slot, j,
                d->abind[j], f->streams[cur]->id, f->streams[pk.stream]->id,
                avcodec_get_name(f->streams[pk.stream]->codecpar->codec_id),
@@ -3703,7 +3704,8 @@ void *demux_thread(void *arg)
             int64_t awc = av_gettime_relative(), away = awc - d->amove_last[si];
             /* T-691: away for longer than the window in audio_move_check: a stream that ran across the bound one's stop is
              * never born anew */
-            if (!d->amove_run[si] || awc - d->amove_last[si] > 10000000)
+            /* (T-725: a clip's PID at the next clip, however soon) */
+            if (!d->amove_run[si] || awc - d->amove_last[si] > (d->amove_clip >> si & 1 ? 2000000 : 10000000))
                 d->amove_run[si] = awc;
             d->amove_last[si] = awc;
             if (d->amove_from[si]) {
@@ -3720,7 +3722,8 @@ void *demux_thread(void *arg)
                        "ends\n", d->url, d->ifmt->streams[si]->id, d->ifmt->streams[ni]->id);
             } else {
                 int tg = (d->amove_to[si] ? d->amove_to[si] : d->amove_alt[si]) - 1;
-                if (tg >= 0 && !reopen_consumed(d, tg))
+                if (tg >= 0 && (!reopen_consumed(d, tg) ||     /* (T-725: or it carries another codec now) */
+                                (d->amove_to[si] && d->ifmt->streams[si]->codecpar->codec_id != d->ifmt->streams[tg]->codecpar->codec_id)))
                     amove_drop(d, tg);
                 if (d->amove_alt[si] && !amove_fits(d->ifmt->streams[si], d->ifmt->streams[tg]))
                     d->amove_alt[si] = 0, d->amove_seen[si] = 0;     /* another sound on that PID now */
