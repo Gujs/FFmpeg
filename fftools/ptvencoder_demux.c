@@ -3358,9 +3358,9 @@ static void rule_rebind(DemuxArgs *d, int64_t now)
         d->a_orphan &= ~(1u << j);
         if (moving && pk.stream != cur && ((d->reopen_new | d->grow_new) >> pk.stream & 1) &&      /* one it looks at */
             !reopen_consumed(d, pk.stream) && d->amove_run[pk.stream] >= d->amove_last[feed] - PTV_AMOVE_LAP_US &&
-            /* the sound stopped for the picture's last move, or for the one to come (~3 s after its last packet): within 5 s of it */
+            /* the sound stopped for the picture's last move, or for the one to come (2.5-3 s after its last packet): within 5 s of it */
             (moved && d->amove_last[feed] <= d->vmove_wc ? d->vmove_wc - d->amove_last[feed] < 5000000 :
-             leaving && d->v_last_wc - d->amove_last[feed] < 2000000) &&
+             leaving && d->v_last_wc - d->amove_last[feed] < 3000000) &&
             amove_fits(f->streams[pk.stream], f->streams[cur]))
             continue;
         if (pk.stream == cur || audio_bind_send(d, d->ifmt, j, pk.stream) < 0)
