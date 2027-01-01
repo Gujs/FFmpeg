@@ -5193,7 +5193,8 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         /* packets flowing but never a decodable video for 300 s = the NOVIDEO class (today's startup
          * check): exit for a supervised respawn rather than wait silently forever (silent-zombie guard) */
         if (st == 1 && !probing_since) probing_since = now;
-        if (st == 0) probing_since = 0;
+        if (st == 0 || cut) probing_since = 0;   /* 2.4.3 T-746: a look ended by the clock = tables only, the source's time stood
+                                                  * still: an absent source, waited for as long as it takes */
         if (!mode && probing_since && now - probing_since >= PTV_PROBING_MAX_US) {
             av_log(NULL, AV_LOG_ERROR, "[PTV-SRC] in%d PROBING for %.0f s with packets flowing but no usable "
                    "video: %s on %s — exiting\n", idx, (now - probing_since) / 1e6, what, in->url);
