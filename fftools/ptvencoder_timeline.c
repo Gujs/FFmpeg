@@ -154,6 +154,7 @@ typedef struct TlStream {
     int64_t chk_v, chk_from;                  /* v_run at the last event; ... when its 20 s began */
     int64_t chk_open;                         /* T-686: when the question's first step came (wall) */
     int64_t chk_clk;                          /* clk_ref before it */
+    int64_t chk_ans;                          /* T-735: v_run when its place answered (0 = it stepped since): it is at chk_ref */
     int     chk_wall;                         /* T-686: the open question is read against the arrival, reference chk_wref ... */
     int     chk_rough;                        /* ... no longer: the pictures' reference, however rough, only for the answer at it */
     int64_t chk_wref, chk_k, chk_dev;         /* ... while the program offset is chk_k; chk_ref is this steady */
@@ -654,6 +655,7 @@ static int cmp_i64(const void *a, const void *b)
  * OPEN               a reading, the answer at the reference                    NONE, labels stay as sent
  * OPEN               the sound repeats across its step, the only one, the     NONE, labels stay as sent
  *                    reference right before it (T-663)
+ * OPEN               ... across the only one of its own, others in S (T-735)   OPEN, S without it
  * OPEN               ... across one of several, or a next step before the      OPEN, only the answer at the reference counts
  *                    last one was judged
  * OPEN               a reading, the answer at reference + S (2 s at most),     NONE, one repair by -S
@@ -910,7 +912,7 @@ static void chk_tick(const DemuxArgs *d, PtvTimeline *t)
             chk_unanswered(d, t, i, vmove ? "the video moved to another stream" : "no steady place against the pictures "
                            "in time");
         if (ro != t->reop_wc || vmove)
-            s->skew_n = s->chk_keep_ok = s->chk_moved = s->mnt_n = s->mnt_refs = s->mnt_run = 0;
+            s->skew_n = s->chk_keep_ok = s->chk_moved = s->chk_ans = s->mnt_n = s->mnt_refs = s->mnt_run = 0;
     }
     if (ro != t->reop_wc || vmove)
         t->v_us = AV_NOPTS_VALUE;              /* no reading against a picture from before */
@@ -931,13 +933,8 @@ static void chk_wall_off(TlStream *s)
 static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int64_t jv, int64_t end)
 {
     TlStream *s = &t->st[si];
-    if (s->chk == TL_CHK_OPEN && s->chk_wall && jv) {
-        if (s->chk_joint && s->chk_k - jv == t->k_us) { /* T-735: another joint step, erased: the reference moves with it */
-            s->chk_wref += jv;
-            s->chk_k     = t->k_us;
-        } else
-            chk_wall_off(s);                   /* also where the sound stepped with them (js 0) */
-    }
+    if (s->chk == TL_CHK_OPEN && s->chk_wall && jv && !s->chk_joint) /* (a joint step: chk_window) */
+        chk_wall_off(s);                       /* also where the sound stepped with them (js 0) */
     if (!js || (s->chk != TL_CHK_OPEN && llabs(js) < TL_CHK_MIN))
         return;
     /* T-668: the minutes from before are the reference from the first step of a question on; without a question its place is
@@ -961,6 +958,8 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         int back = s->chk_moved && (s->chk_moved > 0) != (js > 0);
         int same = back || !s->chk_moved;
         int64_t dev = chk_place(s, end, 0, &s->chk_ref), mref;
+        if (dev == INT64_MAX && s->chk_ans && end - s->chk_ans <= 2 * TL_BLK_US && s->skew_rep == s->rep_us)
+            dev = s->chk_dev;                  /* T-735: answered with fewer blocks than a reference has: still that place */
         if (dev != INT64_MAX && mnt_place(s, &mref) && llabs(s->chk_ref - mref) > TL_MIN_TOL + dev)
             s->mnt_refs = 0;                   /* T-668: it had left the place of its minutes already */
         s->chk_dev   = dev;
@@ -995,7 +994,8 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
             s->chk_moved   = 0;
         }
     }
-    s->skew_n = 0;
+    s->skew_n  = 0;
+    s->chk_ans = 0;
     s->chk_v = s->chk_from = t->v_run;
 }
 
@@ -1029,9 +1029,12 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
                    s->rep_us / 1e6);
             return 0;
         }
-        if (tw >= s->ask0)
-            s->chk_stay = 1;                   /* one of several steps: the sum is no proven relabel */
         judged = jd >= s->ask;
+        if (tw == s->ask && s->ask == s->ask0) {   /* T-735: that step moved nothing; the others are still to answer */
+            S = s->chk_s -= s->ask_us;
+            s->ask0 = 0;
+        } else if (tw >= s->ask0)
+            s->chk_stay = 1;                   /* one of several steps: the sum is no proven relabel */
     }
     if (t->v_run - TL_BLK_ANS * TL_BLK_US < s->chk_v + TL_CHK_FROM || !skew_blocks(s, t->v_run, TL_BLK_ANS, s->chk_wall, m))
         return 0;
@@ -1054,7 +1057,8 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
         if (stay ? llabs(a) >= llabs(a - S) : llabs(a - S) >= llabs(a))
             return 0;
     }
-    s->chk = TL_CHK_NONE;
+    s->chk     = TL_CHK_NONE;
+    s->chk_ans = t->v_run;
     t->ev_n++;
     av_log(NULL, AV_LOG_INFO, "[PTV-TL] in%d event #%"PRId64" (stream %d): its step %+.3f s was %s — labels %+.0f ms off "
            "their place against %s %.1f s after the last event (repair now %+.3f s)\n", d->rsync_slot, t->ev_n, si,
@@ -1111,7 +1115,11 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event, int64
             if (s->chk == TL_CHK_NONE)
                 s->chk_isret = s->chk_ret != 0;
             chk_step(d, t, i, (s->chk_ret ? s->chk_ret : chk_own(t, i)) - jv, jv, s->chk_new ? end : AV_NOPTS_VALUE);
-        } else if (s->chk_joint) {
+        } else if (s->chk == TL_CHK_OPEN && s->chk_wall && prog_event && s->res == 1 && s->chk_k - J == t->k_us) {
+            s->chk_wref += J;                  /* T-735: both stepped, all of it erased, whatever their difference: the */
+            s->chk_k     = t->k_us;            /* reference against the arrival goes with them */
+        }
+        if (s->chk_joint) {
             if (s->chk == TL_CHK_NONE)
                 s->chk_isret = 0;
             chk_step(d, t, i, s->chk_joint, J, end);
