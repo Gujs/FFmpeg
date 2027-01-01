@@ -5,6 +5,21 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.3-pre1 — the sound stays where it belongs (T-735), a mosaic cell comes back with other streams (T-710)
+
+- **T-735** A joint step back of picture and sound under 1 s, the sound by another amount than the picture: the difference was erased on
+  the sound at once (T-476, since 2.2.1). Where the source had LOST sound at that step its labels were true, and the sound was early
+  for good with `lipsync=+0ms` (AlrightTV 2026-12-31: 352 ms). From 60 ms the labels now go out as sent and the sound's place against
+  the pictures decides ("to be checked against the pictures"): "no relabel (sound lost or late)", or "a relabel, repaired on the
+  stream" after about 7 s, `lipsync=--` until then. Below 60 ms, and with `PTV_AFS=0`, as before.
+- **T-710, T-707** A mosaic cell whose source comes back from an outage with other streams (one more, one less, another order, other
+  PIDs or codecs) takes it again; it stayed on bars until a restart. Where the order of 2.4.2 fits it is taken as before.
+- **T-730** The sound of a cell no longer stays silent when its source comes back on another clock and changes its sound's format within
+  a few seconds.
+- **T-726** Packets from before an outage are no longer sent ahead of the returned source (they could hold picture and sound back for
+  10 to 28 s).
+- **T-702** One look at a source ends by the clock, also when it sends tables only and no picture or sound.
+
 ## 2.4.2 — release (= 2.4.2-pre4)
 
 Same running code as 2.4.2-pre4: only the version and these notes change. 2.4.1 was not released; what its pre-releases brought is

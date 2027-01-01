@@ -1170,7 +1170,7 @@ typedef struct AudioState {
     int64_t          bk_trim_us;           /* 2.0.0 T-356: backward graph-input step being trimmed (us so far) */
     /* 2.0.0-pre18 T-352: the ea ledger sampled every 0.5 s (mosaic slots) — the splice edit a format switch returns */
 #define PTV_EA_HIST 16
-    int64_t          ea_hist_v[PTV_EA_HIST], ea_hist_wc[PTV_EA_HIST];
+    int64_t          ea_hist_v[PTV_EA_HIST], ea_hist_p[PTV_EA_HIST], ea_hist_wc[PTV_EA_HIST];   /* (_p: its picture's) */
     int              ea_hist_i;
     /* memcap F1: AFMT rebuild-storm circuit-breaker (flapping origins — CORELINK 44.1<->48kHz —
      * fire rebuilds continuously; each graph free/rebuild cycle churns ~2MB of allocator
@@ -1539,7 +1539,7 @@ typedef struct PassStream {
                                        * d->ifmt (NULL while a LOST reopen closes the input: SIGSEGV, fixture 2026-10-14) */
     int        want_type, want_id, want_pid, want_disp;   /* 2.4.1 T-554: a copy planned from the saved layout waits for its */
     char       want_lang[256];        /* ... stream: type (0 = none planned), codec, language(s), role; then PID and channels decide */
-    int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's; 2 = only its PID */
+    int        want_any;              /* ... mapped by a classic -map: from any programme, a rule's from the picture's; 2 = only its PID, 3 = by its number */
     int        want_sub;              /* ... picked by -map K:s:main: that rule again, in ... */
     char       want_sub_lang[8];      /* ... this language, else the first one after 3 s (since want_sub_wc) */
     int64_t    want_sub_wc;
@@ -1684,11 +1684,13 @@ typedef struct DemuxArgs {
                                             * (wrap_*, edit_us, ts_outl) were sized for at open */
     int                   late_stream_max; /* 1.2.2 T-064: highest late-born stream index logged */
     int64_t               short_wc;        /* 2.1 T-424: a reopen first came back with fewer streams (wall), 0 = no */
+    uint64_t              short_sig;       /* 2.4.3 T-710: ... a slot: with these streams */
     enum AVCodecID        vcodec;          /* 2.2 T-428: the codec the video decoder runs (a PMT change swaps it) */
     enum AVCodecID        acodec[PTV_MAX_AUDIO];   /* ... and each audio track's decoder */
     enum AVCodecID        a_dec_id[PTV_MAX_AUDIO];   /* T-506: the codec a_dec_none was asked for */
     int                   a_dec_none[PTV_MAX_AUDIO]; /* ... it has no decoder here */
     int64_t               v_last_wc;      /* 2.0.2 T-387: wall time of the last packet of the bound video stream */
+    int64_t               v_wait_wc;      /* 2.4.3 T-710: a slot's last reopen, until the first one */
     int                   vmove_n;        /* ... video packets of a late-born video stream while the bound one is silent */
     int                   vmove_force;    /* ... the video moved to a new PID: reopen now (single input: -> exit 4) */
     /* 2.2.1 T-484: an AUDIO stream that moved to a new PID (renumbered source) is taken over in-process: the new stream's
@@ -1872,6 +1874,9 @@ typedef struct DemuxArgs {
     int              aplan_role[PTV_MAX_AUDIO];      /* ... the rule picked there (aplan bit j) — it waits for these */
     int              aplan_pid[PTV_MAX_AUDIO], aplan_map[PTV_MAX_AUDIO];   /* ... its PID; which -map made the track */
     unsigned         aplan, aplan_fb;             /* fb bit j: another sound plays there until the planned one comes */
+    unsigned         a_stood;                     /* 2.4.3 T-710: bit j: a slot's track may have a stand-in: had one, or its source came back changed */
+    unsigned         a_sent;                      /* ... its stream sent something playable since the reopen */
+    int64_t          a_miss_us[PTV_MAX_AUDIO], a_any_wc;   /* ... how long it has sent nothing while others did; the last sound of the slot */
     char             aid_lang[PTV_MAX_AUDIO][8];  /* 2.2 T-427: a rule track's identity (relabelled language + role), from */
     int              aid_role[PTV_MAX_AUDIO];     /* ... its first bind: a re-bind stays inside it (spec D36) */
     unsigned         aid_set, a_orphan;           /* ... identity taken (bit j); nothing in its group logged (bit j) */
@@ -1951,6 +1956,7 @@ typedef struct Input {
     AVRational            geom_sar;
     int                   acq_mode;          /* 2.4.1 T-506: PTV_ACQ_* while acquiring, for the read interrupt (0 = running) */
     int64_t               acq_t0;            /* ... when it began */
+    int64_t               look_end;          /* 2.4.3 T-702: ... when this look at the source is cut (wall; 0 = no look) */
     int                   acq_seen;          /* ... data arrived on this input (any attempt) */
     int                   idx;
     char                  vspec[64];         /* T-506: the first direct video -map of a standby start ("" = the best one) */

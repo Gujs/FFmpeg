@@ -1364,6 +1364,9 @@ static void *reg_reader(void *arg)
         }
         avio_closep(&pb);
         have = 0;
+        dl   = 0;                                   /* T-726: up to 6 packets from before the outage came out ahead of the
+                                                     * returned source. A PES of a PID it has no more is a stream lavf cannot
+                                                     * identify: it held picture and sound back for 5 MB (T-073) */
         r->by_last = 0;                             /* T-436: an outage is not a stall */
         r->rd_last  = 0;                            /* T-441: nor a sparse PCR */
         r->stop_max = INT64_MAX / 2;

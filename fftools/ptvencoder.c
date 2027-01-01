@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.4.2"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.3-pre1"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -4883,12 +4883,32 @@ static AVPacket *silent_copy_frame(const AVCodecParameters *par, AVRational tb, 
     return p;
 }
 
+/* 2.4.3 T-702: lavf counts a look at a source in the source's time. One that sends its tables but no picture and no sound
+ * (REDE_GOSPEL 2026-12-29) has none: the look never ended, nor did -wait_input / -bind_report, and nothing said why. So a
+ * look ends by the wall clock too, well after a healthy one */
+#define PTV_LOOK_US     20000000                 /* the longest look asked for (a source with a long GOP) */
+#define PTV_LOOK_ADD_US 10000000                 /* on top: the open, the wait for the tables */
+
 /* 2.0.2 T-386: a mosaic slot's open / probe stops when the coordinator gives up on it (or at -t / EOF). The URL
  * context keeps a copy of this callback for the whole run, so the opaque is the slot's own Input. */
+static int look_over(const Input *in)
+{
+    return in->look_end && av_gettime_relative() >= in->look_end;
+}
+
+/* waited: a single input's time spent (for -wait_input), -1 = not bounded by it */
+static int64_t look_limit(int64_t asked, int64_t waited)
+{
+    int64_t lim = FFMIN(FFMAX(asked, PTV_LOOK_US), INT64_C(3600000000)) + PTV_LOOK_ADD_US;
+    if (waited >= 0 && g_wait_input_us > 0)          /* past it only as long as a healthy look takes */
+        lim = FFMIN(lim, FFMAX(g_wait_input_us - waited, PTV_LOOK_ADD_US));
+    return lim + FFMAX(g_regulate_us, 0);
+}
+
 static int slot_interrupt(void *opaque)
 {
     Input *in = opaque;
-    return atomic_load_explicit(&in->acq_abort, memory_order_relaxed) ||
+    return look_over(in) || atomic_load_explicit(&in->acq_abort, memory_order_relaxed) ||
            atomic_load_explicit(&g_t_stop, memory_order_relaxed);
 }
 
@@ -4922,11 +4942,13 @@ static int sb_first_over(Input *in)
            (data ? PTV_SB_DATA_US + FFMAX(g_regulate_us, 0) : PTV_SB_NODATA_US);
 }
 
-/* the read interrupt of a -standby input, for its whole life (the URL context keeps a copy): the first look ends at its
- * deadline, any acquire at -t; once live it is the single input's own */
-static int standby_interrupt(void *opaque)
+/* the read interrupt of a single input, for its whole life (the URL context keeps a copy): a -standby's first look ends at
+ * its deadline, its acquire at -t; once live it is ptv_src_interrupt() alone */
+static int single_interrupt(void *opaque)
 {
     Input *in = opaque;
+    if (look_over(in))
+        return 1;
     if (in->acq_mode && atomic_load_explicit(&g_t_stop, memory_order_relaxed))
         return 1;
     if (in->acq_mode == PTV_ACQ_FIRST && sb_first_over(in))
@@ -5082,7 +5104,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
     for (;;) {
         AVDictionary *o = NULL;
         char what[192];
-        int ret, st, vs, wait_s;
+        int ret, st, vs, wait_s, cut;
         int64_t now, waited, at0 = av_gettime_relative(), psize;
 
         attempt++;
@@ -5098,12 +5120,19 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
             av_dict_set_int(&o, "analyzeduration", look, AV_DICT_DONT_OVERWRITE);
             av_dict_set(&o, "probesize", "20000000", AV_DICT_DONT_OVERWRITE);
         }
-        in->ifmt->interrupt_callback = sb ? (AVIOInterruptCB){ standby_interrupt, in } :
-                                       mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
-                                              : (AVIOInterruptCB){ ptv_src_interrupt, NULL };   /* 2.0.0-pre5 */
+        in->ifmt->interrupt_callback = mosaic ? (AVIOInterruptCB){ slot_interrupt, in }
+                                              : (AVIOInterruptCB){ single_interrupt, in };   /* 2.0.0-pre5 */
+        in->look_end = at0 + look_limit(PTV_LOOK_US, mode ? -1 : at0 - t0);
         ret = avformat_open_input(&in->ifmt, in->url, NULL, &o);
         av_dict_free(&o);
-        if (ret >= 0) ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        if (ret >= 0) {                           /* T-702: never shorter than the look asked for (-analyzeduration) */
+            in->look_end = at0 + look_limit(in->ifmt->max_analyze_duration, mode ? -1 : at0 - t0);
+            ret = ptv_find_stream_info(in->ifmt);   /* pre19.1: tolerant AUDIO probe */
+        }
+        cut = look_over(in);
+        in->look_end = 0;
+        if (ret >= 0 && in->ifmt->pb && in->ifmt->pb->error == AVERROR_EXIT)   /* a look cut by a deadline is no read error */
+            in->ifmt->pb->error = in->ifmt->pb->eof_reached = 0;
         if (mosaic && atomic_load_explicit(&in->acq_abort, memory_order_relaxed)) {   /* given up during the look: lavf may
                                                    * still call a cut look a success; the slot joins later like any other */
             if (in->ifmt) avformat_close_input(&in->ifmt);
@@ -5144,7 +5173,7 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
                 snprintf(what, sizeof what, "no video stream in the program yet");
             st = 1;
         } else {
-            snprintf(what, sizeof what, "no data (%s)", av_err2str(ret));
+            snprintf(what, sizeof what, "no data (%s)", cut ? "the look at it did not end" : av_err2str(ret));
             st = 0;
         }
         if (mode == PTV_ACQ_FIRST)
@@ -7631,11 +7660,14 @@ static int transcode(OptionGroupList *ins, OptionGroupList *outs, const char *fc
             d->mux_q[r] = rung[r].mux_q;
             d->gate[r]  = delivery_on ? &rung[r].gate : NULL;   /* §7.5a: dense copied audio rides the gate */
         }
-        d->n_audio = 0;
+        d->vcodec  = d->vstream >= 0 && inputs[kk].vdec ? inputs[kk].vdec->codec_id : 0;   /* 2.4.3 T-710: what the decoders run, */
+        d->n_audio = 0;                                 /* also when the source is gone before the first packet and back in another codec */
         d->aplan   = d->aplan_fb = 0;
         for (k = 0; k < n_audio; k++)
             if (asrc_in[k] == kk) {
                 d->audio_q[d->n_audio] = audio_q[k]; d->astream[d->n_audio] = asrc[k];
+                d->acodec[d->n_audio] = asrc[k] >= 0 && as[k].dec && avcodec_find_decoder(d->ifmt->streams[asrc[k]]->codecpar->codec_id) ?
+                                        as[k].dec->codec_id : 0;   /* (no decoder for it: a placeholder's) */
                 av_strlcpy(d->abind[d->n_audio], as[k].bind_spec, sizeof d->abind[0]);   /* 2.0.2 T-386 */
                 /* (a mosaic slot with one sound takes the one its -map picks, whatever its language: its label is the slot's) */
                 if (aplan[k] >= 0 && aplan_map[k] && (!multiview || plan_sibling(k, n_audio, asrc_in, aplan_map)) &&
@@ -8586,7 +8618,7 @@ static int resolve_plan(Input *inputs, int n_input, OptionGroup *outg, Sel *s, i
                     if (s->n_copy < PTV_MAX_PASS) {
                         av_strlcpy(s->copy_olang[s->n_copy], pk[j].lang, sizeof s->copy_olang[0]);
                         av_strlcpy(s->copy_klang[s->n_copy], pk[j].key_lang, sizeof s->copy_klang[0]);
-                        s->copy_any[s->n_copy] = br->kind == PTV_BIND_PID ? 2 : 0;
+                        s->copy_any[s->n_copy] = br->kind == PTV_BIND_PID ? 2 : br->kind == PTV_BIND_INDEX ? 3 : 0;
                         s->copy_input[s->n_copy] = fidx; s->copy[s->n_copy++] = pk[j].stream;
                     }
                     continue;

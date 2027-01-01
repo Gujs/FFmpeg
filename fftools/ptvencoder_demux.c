@@ -1250,7 +1250,9 @@ static void audio_seed(DemuxArgs *d, int si);
 static void track_waits(DemuxArgs *d, int j)
 {
     d->astream[j] = -1;
-    d->aid_set  &= ~(1u << j);
+    if (d->single || (d->aplan >> j & 1))        /* (a cell's keeps its own: another one only stands in, T-710; a planned
+                                                  * one's is the plan's) */
+        d->aid_set &= ~(1u << j);
     d->a_orphan &= ~(1u << j);
     d->a_silent &= ~(1u << j);
     d->aplan_fb &= ~(1u << j);
@@ -1410,7 +1412,7 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
             continue;
         }
         if (p < 0) {
-            if (reopen_pass_declared(d, i))
+            if (!d->single || reopen_pass_declared(d, i))   /* (T-710: slot_match has judged a cell's) */
                 (*waits)++;
             else if (!(dcl && reopen_decl_track(d, i)))   /* candidate review M2: re-assigned by language, reported there */
                 missing++;
@@ -1427,18 +1429,18 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
         /* Codex review (T-620) H1: a copied stream keeps its codec (its output's parameters and silence are that codec's);
          * M3: a declared channel's audio stays inside the language selection's 64 indices; candidate review H1: each PID
          * against its own language, H2: an audio keeps its role (a declared track: re-assigned by language below) */
-        if ((strcmp(now.lang, now.id == old[i].alias ? old[i].alias_lang : old[i].lang) &&
+        if ((d->single && strcmp(now.lang, now.id == old[i].alias ? old[i].alias_lang : old[i].lang) &&
              !(dcl && reopen_decl_track(d, i))) ||   /* Fable L-d */
-            (now.type == AVMEDIA_TYPE_AUDIO && now.id != old[i].id && now.id != old[i].alias &&   /* another PID only (Codex */
+            (d->single && now.type == AVMEDIA_TYPE_AUDIO && now.id != old[i].id && now.id != old[i].alias &&   /* another PID only (Codex */
              PTV_ROLE_GAINS(now.role, old[i].role) && !(dcl && reopen_decl_track(d, i))) ||   /* 3rd re-check M1) */
-            (now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb) ||
+            (d->single && now.type == AVMEDIA_TYPE_VIDEO && now.codec_id != old[i].codec_id) || av_cmp_q(now.tb, old[i].tb) ||
             (dcl && reopen_decl_track(d, i) && p >= 64))
             return PTV_REOPEN_RESHAPED;
         if (now.type == AVMEDIA_TYPE_VIDEO && now.w && old[i].w && (now.w != old[i].w || now.h != old[i].h))
             *resized = 1;
         *moved += p != (int)i;
     }
-    if (renum && unexpl)                         /* T-476: a renumber together with new streams could put a new one on a */
+    if (renum && unexpl && d->single)            /* T-476: a renumber together with new streams could put a new one on a */
         return PTV_REOPEN_RESHAPED;              /* mapped stream */
     if (missing) {
         int64_t now = av_gettime_relative();
@@ -1523,7 +1525,7 @@ static int reopen_by_pid(DemuxArgs *d, const AVFormatContext *nf, unsigned nb, u
     for (j = 0; j < (unsigned)d->n_audio; j++)
         if (d->astream[j] >= 0) {
             d->astream[j] = d->astream[j] < (int)old_nb ? perm[d->astream[j]] : -1;   /* -1: re-assigned by language */
-            if (d->astream[j] < 0 && g_standby_start && !decl_any(d))
+            if (d->astream[j] < 0 && (g_standby_start || !d->single) && !decl_any(d))
                 track_waits(d, j);
             if (d->astream[j] < 0 && j < 32)         /* candidate review M2: decl_reconcile reports the outcome */
                 d->decl_lost |= 1u << j;
@@ -1601,6 +1603,7 @@ static int mv_reopen_interrupt(void *opaque)
 
 static int want_score(const PassStream *ps, const AVStream *st);
 static int in_a_pmt(const AVFormatContext *f, int si);
+static int pmt_lists(const DemuxArgs *d, int id);
 
 /* copy ps is empty until its stream appears again (adopted as late-born); under the pass lock */
 static void pass_release(PassStream *ps)
@@ -1626,11 +1629,18 @@ static int picture_listed(const AVFormatContext *f, int vstream)
     return !f->nb_programs;
 }
 
+/* audio description or commentary now, and it was not: no rule takes it for what it was */
+static int now_ad(const ReopenShape *now, const ReopenShape *old)
+{
+    return PTV_ROLE_GAINS(now->role & (AV_DISPOSITION_VISUAL_IMPAIRED | AV_DISPOSITION_DESCRIPTIONS | AV_DISPOSITION_COMMENT),
+                          old->role);
+}
+
 /* a mosaic cell was opened again as nf: is the stream at the place of copy ps still the one it carries (was = what stood there)?
  * no = the copy waits, want_scan finds its stream, wherever it is now */
-static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassStream *ps, const ReopenShape *was)
+static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassStream *ps, int vs, int si,
+                      const ReopenShape *was)
 {
-    const int si = ps->in_index;
     ReopenShape now;
     int j, lang, same;
     reopen_shape_fill(&now, nf->streams[si]);
@@ -1642,19 +1652,410 @@ static int copy_stays(const DemuxArgs *d, const AVFormatContext *nf, const PassS
             return 0;
     if (ps->want_sub) {                          /* its rule; the same one stands in for the language asked for until that comes,
                                                   * a new one only after want_scan's 3 s */
-        if (!picture_listed(nf, d->vstream))
+        if (!picture_listed(nf, vs))
             return same;
-        j = ptv_sub_main(nf, d->vstream, ps->want_sub_lang, ps->want_id, &lang);
-        return ptv_prog_member(nf, d->vstream, si) &&
+        j = ptv_sub_main(nf, vs, ps->want_sub_lang, ps->want_id, &lang);
+        return ptv_prog_member(nf, vs, si) &&
                (lang >= 0 ? j == si : same || (j == si && !strcmp(no_und(now.lang), no_und(ps->want_lang))));
     }
     if (ps->want_any == 2)                       /* pinned to its PID */
         return now.id == ps->want_pid;
+    if (ps->want_any == 3 && si == ps->in_index)     /* by its number, at its place */
+        return 1;
+    if (ps->want_type == AVMEDIA_TYPE_AUDIO && ps->want_any != 1 &&
+        (!ptv_prog_member(nf, vs, si) || (!ps->want_any && now_ad(&now, was))))
+        return 0;                                /* a number's or a rule's: of the picture's programme; a rule's: no audio description */
     for (j = 0; j < (int)nf->nb_streams && !same; j++)
         if (want_score(ps, nf->streams[j]) > want_score(ps, nf->streams[si]) &&
-            (ps->want_any ? in_a_pmt(nf, j) : ptv_prog_member(nf, d->vstream, j)))
+            (ps->want_any == 1 ? in_a_pmt(nf, j) : ptv_prog_member(nf, vs, j)))
             return 0;                            /* its own is elsewhere */
     return 1;
+}
+
+static int slot_exact(const ReopenShape *now, const ReopenShape *old)
+{
+    return now->type == old->type && ((now->id == old->id && !strcmp(now->lang, old->lang)) ||
+                                      (now->id == old->alias && !strcmp(now->lang, old->alias_lang)));
+}
+
+/* does track j follow a rule (not a pinned PID / number, not a classic -map)? */
+static int track_rule(const DemuxArgs *d, int j, PtvBindRule *r)
+{
+    return ptv_bind_parse(d->abind[j], r) > 0 && r->kind != PTV_BIND_PID && r->kind != PTV_BIND_INDEX;
+}
+
+/* the stream the pin of a slot's track (its PID, its number) names; does it name stream k, any? */
+static int pin_stream(const DemuxArgs *d, const AVFormatContext *nf, const PtvBindRule *r)
+{
+    PtvBindPick pk;
+    return ptv_bind_audio_in(nf, FFMAX(d->rsync_slot, 0), r, 1, 0, NULL, 0, &pk, 1, 0) == 1 ? pk.stream : -1;
+}
+
+static int pin_names(const DemuxArgs *d, const AVFormatContext *nf, const PtvBindRule *r, int k)
+{
+    return pin_stream(d, nf, r) == k;
+}
+
+/* a slot's stream i: is new stream k what it was, for what plays it? A rule's sound: of the programme of the picture (vs); a
+ * rule's or a classic -map's: no audio description or commentary now; a pinned number: still that one */
+static int slot_own(const DemuxArgs *d, const AVFormatContext *nf, int vs, int i, int k, const ReopenShape *old)
+{
+    PtvBindRule r;
+    ReopenShape now;
+    int j;
+    reopen_shape_fill(&now, nf->streams[k]);
+    if (!slot_exact(&now, old) || (now.type == AVMEDIA_TYPE_AUDIO && !avcodec_find_decoder(now.codec_id)))
+        return 0;
+    for (j = 0; j < d->n_audio; j++) {
+        if (d->astream[j] != i)
+            continue;
+        if (track_rule(d, j, &r) ? !ptv_prog_member(nf, vs, k) || now_ad(&now, old) :
+            !d->abind[j][0] ? now_ad(&now, old) : !pin_names(d, nf, &r, k) &&
+                                                  (r.kind == PTV_BIND_INDEX || pin_stream(d, nf, &r) >= 0))
+            return 0;                            /* (a pinned PID's take-over goes on only while the PID itself is not there) */
+    }
+    return 1;
+}
+
+/* is stream n in the programme a slot follows? */
+static int slot_followed(const DemuxArgs *d, const AVFormatContext *nf, int n)
+{
+    unsigned i, k;
+    for (i = 0; i < nf->nb_programs; i++)
+        for (k = 0; nf->programs[i]->id == d->pmt_prog && k < nf->programs[i]->nb_stream_indexes; k++)
+            if ((int)nf->programs[i]->stream_index[k] == n)
+                return 1;
+    return 0;
+}
+
+/* is stream n on the PID of a picture that was there beside a slot's own? */
+static int slot_beside(const DemuxArgs *d, const AVFormatContext *nf, int n, unsigned old_nb, const ReopenShape *old)
+{
+    unsigned i;
+    for (i = 0; i < old_nb; i++)
+        if ((int)i != d->vstream && old[i].type == AVMEDIA_TYPE_VIDEO && old[i].id == nf->streams[n]->id)
+            return 1;
+    return 0;
+}
+
+/* the picture of a slot in nf (whatever its codec: T-428): in its programme, else of its codec, else the only one. Its PID first,
+ * then a new PID (at its place, else the first), a picture that was there beside it last; one nothing decodes after every other
+ * of the programme. -1 = none */
+static int slot_picture(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old)
+{
+    const ReopenShape *was = &old[d->vstream];
+    unsigned n;
+    int best = 0, si = -1, videos[2] = { 0 };    /* all, those a decoder is there for */
+    for (n = 0; n < nb; n++)
+        if (nf->streams[n]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            videos[0]++;
+            videos[1] += !!avcodec_find_decoder(nf->streams[n]->codecpar->codec_id);
+        }
+    for (n = 0; n < nb; n++) {
+        const AVStream *st = nf->streams[n];
+        const int fresh = !slot_beside(d, nf, n, old_nb, old), plays = !!avcodec_find_decoder(st->codecpar->codec_id);
+        int sc;
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+            continue;
+        sc = 64 * slot_followed(d, nf, n);
+        if (st->id == was->id)
+            sc += 16;
+        else if (sc || st->codecpar->codec_id == was->codec_id)
+            sc += 2 + 4 * fresh + (fresh && (int)n == d->vstream);
+        else if (videos[plays] == 1)
+            sc = 1;
+        if (sc && plays)
+            sc += 32;
+        if (sc > best) {
+            best = sc;
+            si = n;
+        }
+    }
+    return si;
+}
+
+/* a slot's streams past nb are missing now: does it do without them? */
+static int slot_tail_unused(const DemuxArgs *d, unsigned nb, unsigned old_nb)
+{
+    unsigned i;
+    int pi;
+    for (i = nb; i < old_nb; i++) {                    /* missing: a planned or declared copy waits for its stream (want_scan), what */
+        if (reopen_decoded(d, i))                /* nobody uses is not missed */
+            return 0;
+        for (pi = 0; pi < d->n_pass; pi++)
+            if (d->pass[pi].in_index == (int)i && !d->pass[pi].want_type && !d->pass[pi].declared)
+                return 0;
+    }
+    return 1;
+}
+
+/* a mosaic slot was opened again as nf: is all it uses exactly where it was? (its copies: copy_stays) */
+static int slot_in_place(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old)
+{
+    unsigned i;
+    if (d->vstream < 0 || d->vstream >= (int)old_nb || slot_picture(d, nf, nb, old_nb, old) != d->vstream)
+        return 0;                                /* (its PIDs can be another programme's now) */
+    for (i = 0; i < FFMIN(nb, old_nb); i++) {
+        const int type = nf->streams[i]->codecpar->codec_type;
+        if (reopen_decoded(d, i) ? !slot_own(d, nf, d->vstream, i, i, &old[i]) :
+            type != old[i].type &&               /* (its subtitles and data: copy_stays) */
+            (type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO ||
+             old[i].type == AVMEDIA_TYPE_AUDIO || old[i].type == AVMEDIA_TYPE_VIDEO))
+            return 0;
+    }
+    return slot_tail_unused(d, nb, old_nb);
+}
+
+/* 2.4.3 T-710: the sound of old stream i is not there as it was: another one of its language and role, by the rule of the track
+ * it feeds, that no other track has (inv = who has a stream). Several tracks on it: only one they all take. -1 = none */
+static int slot_sound(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, int vs, int i, const int *inv)
+{
+    uint64_t mask = ptv_prog_mask(nf, vs);
+    unsigned n;
+    int j, si = -1;
+    for (n = 0; n < 64; n++)
+        if (n >= nb || (inv[n] >= 0 && reopen_decoded(d, inv[n])) ||
+            !avcodec_find_decoder(nf->streams[n]->codecpar->codec_id))
+            mask &= ~(1ULL << n);
+    for (j = 0; j < d->n_audio; j++) {
+        PtvBindRule r;
+        PtvBindPick pk;
+        if (d->astream[j] != i)
+            continue;
+        if (!mask || j >= 32 || !(d->aid_set >> j & 1) || !track_rule(d, j, &r) ||
+            ptv_bind_audio_in(nf, FFMAX(d->rsync_slot, 0), &r, 1, mask, d->aid_lang[j], d->aid_role[j], &pk, 1, 0) != 1 ||
+            (si >= 0 && si != pk.stream))
+            return -1;
+        si = pk.stream;
+    }
+    return si;
+}
+
+/* may new stream n play for old stream i (its tracks: astream) of a slot? */
+static int slot_fits(const DemuxArgs *d, const AVFormatContext *nf, int vs, int i, int n, const ReopenShape *old, const int *inv)
+{
+    ReopenShape now;
+    int j;
+    if (nf->streams[n]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || (inv[n] >= 0 && reopen_decoded(d, inv[n])) ||
+        !avcodec_find_decoder(nf->streams[n]->codecpar->codec_id))
+        return 0;
+    reopen_shape_fill(&now, nf->streams[n]);
+    for (j = 0; j < d->n_audio; j++) {
+        PtvBindRule r;
+        if (d->astream[j] != i || ptv_bind_parse(d->abind[j], &r) <= 0)
+            continue;
+        if (track_rule(d, j, &r) ? !ptv_prog_member(nf, vs, n) || now_ad(&now, old) : !pin_names(d, nf, &r, n))
+            return 0;
+    }
+    return 1;
+}
+
+/* ... of no rule: a pin's is the one it names; a classic -map's one of its language, at its place if that one is, else anywhere
+ * (no language says nothing). -1 = none */
+static int slot_named(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, int vs, int i,
+                      const ReopenShape *old, const int *inv)
+{
+    ReopenShape now;
+    PtvBindRule r;
+    unsigned n;
+    int j, pin = 0;
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == i) {
+            if (track_rule(d, j, &r))
+                return -1;
+            pin |= ptv_bind_parse(d->abind[j], &r) > 0;
+        }
+    if (nb == old_nb && !pin) {
+        reopen_shape_fill(&now, nf->streams[i]);
+        if (!strcmp(now.lang, old->lang) && !now_ad(&now, old) && slot_fits(d, nf, vs, i, i, old, inv))
+            return i;
+    }
+    for (n = 0; n < nb && (pin || *old->lang); n++) {
+        reopen_shape_fill(&now, nf->streams[n]);
+        if ((pin || (!strcmp(now.lang, old->lang) && !now_ad(&now, old))) && slot_fits(d, nf, vs, i, n, old, inv))
+            return n;
+    }
+    return -1;
+}
+
+/* ... nor anywhere else: what is on its PID now, else, as many streams as before, what is at its place. Another language or none
+ * there: a rule's track has it until its own comes (slot_stand_ins). Not for a rule: a sound of another programme, audio
+ * description or commentary; nor for a pin: another PID / number. -1 = none */
+static int slot_stand_in(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, int vs, int i,
+                         const ReopenShape *old, const int *inv)
+{
+    unsigned n;
+    for (n = 0; n < nb; n++)
+        if ((nf->streams[n]->id == old->id || nf->streams[n]->id == old->alias) && slot_fits(d, nf, vs, i, n, old, inv))
+            return n;
+    return nb == old_nb && slot_fits(d, nf, vs, i, i, old, inv) ? i : -1;
+}
+
+/* taken by the order, as every slot before 2.4.3: sounds and pictures at the same places; more or fewer streams only with what is
+ * decoded on its own PIDs and nothing missed that is used. 1 = done, 0 = not so (perm, inv as they were) */
+static int slot_by_place(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old,
+                         int *perm, int *inv)
+{
+    unsigned i;
+    for (i = 0; i < FFMIN(nb, old_nb); i++) {
+        const int type = nf->streams[i]->codecpar->codec_type, id = nf->streams[i]->id;
+        if (type != old[i].type && (type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO ||
+                                    old[i].type == AVMEDIA_TYPE_AUDIO || old[i].type == AVMEDIA_TYPE_VIDEO))
+            return 0;
+        if (nb != old_nb && reopen_decoded(d, i) && id != old[i].id && id != old[i].alias)
+            return 0;
+    }
+    if (!slot_tail_unused(d, nb, old_nb))
+        return 0;
+    for (i = 0; i < nb; i++)
+        inv[i] = i < old_nb && nf->streams[i]->codecpar->codec_type == old[i].type ? (int)i : -1;
+    for (i = 0; i < old_nb; i++)
+        perm[i] = i < nb ? inv[i] : -1;
+    return 1;
+}
+
+/* the stream that is just what old stream i was, for its tracks; -1 = none */
+static int slot_same(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, int vs, int i, const ReopenShape *old)
+{
+    unsigned n;
+    for (n = 0; n < nb; n++)
+        if (slot_own(d, nf, vs, i, n, old))
+            return n;
+    return -1;
+}
+
+/* by the order: does a rule's sound stay at its place? In its language, of the programme, no audio description now, and its own
+ * stream is nowhere (another one of that language, better by the rule, may never send a packet: rule_rebind waits for that) */
+static int slot_stays(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, int vs, int i, const ReopenShape *old)
+{
+    ReopenShape now;
+    PtvBindRule r;
+    int j;
+    reopen_shape_fill(&now, nf->streams[i]);
+    for (j = 0; j < d->n_audio; j++)
+        if (d->astream[j] == i && !track_rule(d, j, &r))
+            return 0;
+    return now.type == AVMEDIA_TYPE_AUDIO && !strcmp(no_und(now.lang), no_und(old->lang)) && ptv_prog_member(nf, vs, i) &&
+           !now_ad(&now, old) && slot_same(d, nf, nb, vs, i, old) < 0;
+}
+
+/* does a slot use the sound of old stream i (-1 = any) by its number (a classic -map, a:index=)? */
+static int slot_by_number(const DemuxArgs *d, const ReopenShape *old, int i)
+{
+    PtvBindRule r;
+    int j, si;
+    for (j = 0; j < d->n_audio; j++)
+        if ((si = d->astream[j]) >= 0 && (i < 0 || si == i) &&
+            (ptv_bind_parse(d->abind[j], &r) <= 0 || r.kind == PTV_BIND_INDEX))
+            return 1;
+    for (j = 0; j < d->n_pass; j++)
+        if ((si = d->pass[j].in_index) >= 0 && (i < 0 || si == i) && old[si].type == AVMEDIA_TYPE_AUDIO &&
+            (d->pass[j].want_any == 1 || d->pass[j].want_any == 3))
+            return 1;
+    return 0;
+}
+
+/* 2.4.3 T-710: a mosaic slot is back and not all it uses is where it was (T-707: a stream ahead of it is enough): found by PID as
+ * a single input's (reopen_match), a sound also by its rule. Was: only the old layout, tried for good, the cell on bars.
+ * Where the order fits (what 2.4.2 took) it is taken: the picture and the copies stay at their places, nothing is waited for, only
+ * a rule's or a pinned PID's sound that is not at its place is looked for. Not so when the picture is elsewhere for certain (its PID; its
+ * programme, its place is in another; nothing decodes what is at its place; a new one, its place has one that was beside it), but for a sound used by its number: that means the place, whatever is there.
+ * (was = old with its streams as they were: old has a taken-over sound on its new PID)
+ * Returns how many of its sounds and unplanned copies are not there, <0 = its picture is not, or a sound nothing could bind
+ * again (a classic -map) */
+static int slot_match(const DemuxArgs *d, const AVFormatContext *nf, unsigned nb, unsigned old_nb, const ReopenShape *old,
+                      const ReopenShape *was, int *perm, int *inv)
+{
+    unsigned i;
+    int j, pi, si, vs, pass, order, miss = 0;
+    if (d->vstream < 0 || d->vstream >= (int)old_nb)
+        return AVERROR(EINVAL);
+    vs    = slot_picture(d, nf, nb, old_nb, old);
+    order = (vs < 0 || vs == d->vstream || slot_by_number(d, was, -1) ||
+             !(nf->streams[vs]->id == was[d->vstream].id ||
+               (d->vstream < (int)nb && avcodec_find_decoder(nf->streams[vs]->codecpar->codec_id) &&
+                !avcodec_find_decoder(nf->streams[d->vstream]->codecpar->codec_id)) || (slot_followed(d, nf, vs) && !slot_followed(d, nf, d->vstream)) ||
+               (d->vstream < (int)nb && slot_beside(d, nf, d->vstream, old_nb, was) && !slot_beside(d, nf, vs, old_nb, was)))) &&
+            slot_by_place(d, nf, nb, old_nb, was, perm, inv);
+    if (order)
+        vs = d->vstream;
+    if (vs < 0)
+        return AVERROR(EINVAL);
+    for (i = 0; i < old_nb; i++)                 /* (not by the order alone; a copy: copy_stays) */
+        if (perm[i] >= 0 && (perm[i] == vs || (int)i == d->vstream ||
+                             (reopen_decoded(d, i) && !(order && slot_by_number(d, was, i)) &&
+                              !slot_own(d, nf, vs, i, perm[i], &old[i]) && !(order && slot_stays(d, nf, nb, vs, i, &old[i])))))
+            perm[i] = inv[perm[i]] = -1;
+    perm[d->vstream] = vs;
+    inv[vs] = d->vstream;
+    for (pass = 0; pass < 2; pass++)             /* every sound's own first, then what stands in for it */
+        for (i = 0; i < old_nb; i++) {
+            if (perm[i] >= 0 || !reopen_decoded(d, i))
+                continue;
+            si = pass ? slot_stand_in(d, nf, nb, old_nb, vs, i, &old[i], inv) : slot_same(d, nf, nb, vs, i, &old[i]);
+            if (!pass && si >= 0 && inv[si] >= 0 && reopen_decoded(d, inv[si]))
+                si = -1;
+            if (!pass && si < 0 && (si = slot_sound(d, nf, nb, vs, i, inv)) < 0)
+                si = slot_named(d, nf, nb, old_nb, vs, i, &old[i], inv);
+            if (si >= 0 && order && inv[si] >= 0 && slot_by_number(d, was, inv[si]))
+                si = -1;                         /* a copy has that place by its number */
+            if (si < 0) {
+                for (j = 0; j < d->n_audio && pass; j++)
+                    if (d->astream[j] == (int)i && !d->abind[j][0])
+                        return AVERROR(EINVAL);
+                miss += pass;
+                continue;
+            }
+            if (inv[si] >= 0)
+                perm[inv[si]] = -1;              /* (no track plays that one; a copy of it waits) */
+            perm[i] = si;
+            inv[si] = i;
+        }
+    for (si = 0; si < (int)nb; si++)             /* a sound that is left over in the place of one nobody used: the open range */
+        for (i = 0; i < old_nb && inv[si] < 0 &&     /* reaches it, rule_rebind sees it if the one bound never sends */
+                    nf->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO; i++)
+            if (perm[i] < 0 && was[i].type == AVMEDIA_TYPE_AUDIO && !reopen_consumed(d, i)) {
+                perm[i] = si;
+                inv[si] = i;
+            }
+    for (pi = 0; pi < d->n_pass; pi++) {
+        si = d->pass[pi].in_index;
+        miss += si >= 0 && si < (int)old_nb && perm[si] < 0 && !reopen_decoded(d, si) && !d->pass[pi].want_type &&
+                !d->pass[pi].declared;
+    }
+    return order ? 0 : miss;
+}
+
+/* 2.4.3 T-710: is the sound of a slot's track of another language or role than the track had, or of none? -1 = nothing to say */
+static int slot_stands_in(const DemuxArgs *d, int j)
+{
+    PtvBindRule r;
+    int role;
+    char l[8];
+    const int plan = d->aplan >> j & 1, rule = track_rule(d, j, &r);
+    const char *own = plan ? d->aplan_lang[j] : d->aid_set >> j & 1 ? d->aid_lang[j] : "";
+    if (d->astream[j] < 0 || !*own || (!plan && !*no_und(own)) || !(rule || (plan && ptv_bind_parse(d->abind[j], &r) <= 0)) ||
+        ptv_bind_ident(d->ifmt, FFMAX(d->rsync_slot, 0), d->astream[j], l, &role) < 0)
+        return -1;
+    return strcmp(l, own) || role != (plan ? d->aplan_role[j] : d->aid_role[j]);
+}
+
+/* a slot was opened again: what stands in does so until its track's own sound comes (standby_adopt) */
+static void slot_stand_ins(DemuxArgs *d)
+{
+    int j, fb;
+    d->a_orphan = 0;                             /* (of the old source: judged anew) */
+    d->a_sent = 0;
+    for (j = 0; j < d->n_audio; j++)             /* a source that comes and goes adds up; its own sound has 1 s to come first */
+        d->a_miss_us[j] = av_clip64(d->a_miss_us[j], 0, FFMAX(g_lost_after_us - 1000000, 0));
+    for (j = 0; j < d->n_audio && j < 32; j++) {
+        if ((fb = slot_stands_in(d, j)) < 0)
+            continue;
+        if (!fb && (d->aplan_fb & d->aplan) >> j & 1)
+            d->aid_set &= ~(1u << j);            /* the planned one instead of what stood in */
+        d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
+        d->a_stood |= d->aplan_fb & 1u << j;
+    }
 }
 
 static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
@@ -1694,8 +2095,9 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
 
     /* 2.3 T-620: a single input finds its streams by PID; the same streams at the same indices (or a renumber in place, a
      * tail missing, streams added at the end) = the index checks below, exactly as before. PTV_NO_REOPEN_PIDMATCH=1 = off */
-    if (d->single && !getenv("PTV_NO_REOPEN_PIDMATCH")) {
-        int *perm = av_malloc_array(FFMAX(old_nb, 1) + FFMAX(nb, 1), sizeof(*perm)), *inv, ident = 1, moved = 0, waits = 0;
+    if (d->single ? !getenv("PTV_NO_REOPEN_PIDMATCH") : !slot_in_place(d, nf, nb, old_nb, old)) {
+        int *perm = av_malloc_array(FFMAX(old_nb, 1) + FFMAX(nb, 1), sizeof(*perm)), *inv, ident = d->single, moved = 0, waits = 0;
+        int miss = 0;
         if (!perm) {
             r = AVERROR(ENOMEM);
             goto bad;
@@ -1726,6 +2128,30 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
             memcpy(sh[i].alias_lang, old[i].lang, sizeof sh[i].alias_lang);
         }
         renum = reopen_match(nf, nb, old_nb, sh, perm, inv);
+        if (!d->single && (miss = slot_match(d, nf, nb, old_nb, sh, old, perm, inv))) {   /* T-710: 10 s of this layout, as T-424 */
+            uint64_t sig = 1;
+            int64_t now = av_gettime_relative();
+            for (i = 0; i < nb; i++) {
+                ReopenShape s;
+                reopen_shape_fill(&s, nf->streams[i]);
+                if (s.codec_id == AV_CODEC_ID_EPG)       /* (lavf's own, there or not) */
+                    continue;
+                sig = sig * 31 + s.id;
+                for (const char *l = s.lang; *l; l++)
+                    sig = sig * 31 + *l;
+            }
+            if (!d->short_wc || d->short_sig != sig) {
+                d->short_wc  = now;
+                d->short_sig = sig;
+            }
+            if (miss < 0 || now - d->short_wc < 10000000) {
+                av_free(sh);
+                av_free(perm);
+                goto bad;
+            }
+        }
+        for (i = 0; i < old_nb && !d->single; i++)
+            sh[i].type = old[i].type;             /* (a taken-over PID's own stream can have a track again) */
         for (i = 0; i < old_nb && ident; i++)
             ident = perm[i] == (int)i || (perm[i] < 0 && i >= nb);   /* (0 already with an active take-over) */
         if (!ident) {
@@ -1734,8 +2160,19 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                 if (perm[i] >= 0 && perm[i] < 64 && old[i].type == AVMEDIA_TYPE_AUDIO && !reopen_consumed(d, i) &&
                     nf->streams[perm[i]]->id != sh[i].id)
                     rn_pair |= 1ULL << perm[i];
+            for (int pi = 0; pi < d->n_pass && !d->single; pi++) {
+                const int si = d->pass[pi].in_index;
+                if (si < 0 || si >= (int)old_nb || perm[si] < 0 ||
+                    copy_stays(d, nf, &d->pass[pi], perm[d->vstream], perm[si], &old[si]))
+                    continue;                    /* (not found: below) */
+                pthread_mutex_lock(&d->pass_lock);
+                pass_release(&d->pass[pi]);
+                pthread_mutex_unlock(&d->pass_lock);
+            }
             r = reopen_by_pid(d, nf, nb, old_nb, sh, perm, inv, &renum, dcl, &resized, &moved, &waits);
             if (r < 0) {
+                if (!d->single)
+                    r = AVERROR(EINVAL);
                 av_free(sh);
                 av_free(perm);
                 goto bad;
@@ -1747,10 +2184,16 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
                     inv[perm[i]] = -2;
             av_free(sh);
             d->short_wc = 0;
-            for (i = 0; i < nb; i++)
+            if (!d->single)
+                d->a_stood = UINT32_MAX;          /* a sound chosen anew can stop again: then what flows, as before its choice */
+            for (i = 0; i < nb && d->single; i++)
                 extra += inv[i] == -1 && nf->streams[i]->codecpar->codec_id != AV_CODEC_ID_EPG;   /* Fable L-f; -2 = a
                                                                      * replacement past the masks, no extra stream */
-            if (moved)
+            if (!d->single)
+                av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d came back with another stream layout (%u streams, was %u) — what the "
+                       "cell uses found by PID, language and rule%s\n", d->rsync_slot, nb, old_nb,
+                       miss ? "; what is not there after 10 s is chosen again as it comes" : "");
+            else if (moved)
                 av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back with its streams in another order (%d mapped stream%s "
                        "on a new index%s%s) — matched by PID, resumed in-process\n", moved, moved == 1 ? "" : "s",
                        renum ? ", renumbered" : "", waits ? ", declared tracks waiting for their source" : "");
@@ -1792,18 +2235,13 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
      * languages, the same video codec and size — is the same source (the video moved to a new PID, a provider's mux
      * renumbered): resumed like an outage, the -map indices still point at the same content (the output PIDs are
      * content-keyed). A reordered or changed layout stays RESHAPED (exit 4 for a re-probe). Was: any PID change = exit 4 */
-    for (i = 0; i < nb; i++) {
+    for (i = 0; i < nb && d->single; i++) {      /* (a slot: slot_in_place) */
         ReopenShape now;
         reopen_shape_fill(&now, nf->streams[i]);
-        if (now.type != old[i].type &&           /* (a cell's subtitles and data: copy_stays) */
-            (d->single || reopen_decoded(d, i) || now.type == AVMEDIA_TYPE_AUDIO || now.type == AVMEDIA_TYPE_VIDEO ||
-             old[i].type == AVMEDIA_TYPE_AUDIO || old[i].type == AVMEDIA_TYPE_VIDEO))
+        if (now.type != old[i].type)
             goto bad;
-        if (d->single && now.id != old[i].id)
+        if (now.id != old[i].id)
             renum++;
-        if (!d->single && (extra || nb < old_nb) && now.id != old[i].id && now.id != old[i].alias && reopen_decoded(d, i))
-            goto bad;                        /* T-554: a slot back with more or fewer streams (its copies: below): by type alone only when what
-                                              * it uses is on its own PIDs (else a missing sound lets the next one in) */
         if (d->single && reopen_is_copy(d, i) && now.codec_id != old[i].codec_id) {   /* Codex fix re-check L1 */
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 copied pid 0x%x came back as pid 0x%x %s (was %s)\n", old[i].id,
                    now.id, avcodec_get_name(now.codec_id), avcodec_get_name(old[i].codec_id));
@@ -1830,21 +2268,11 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     if (nb < old_nb) {   /* 2.2 D37: only declared tracks (-map d:scte35) missing = the source as configured, not incomplete */
         unsigned m;
         int pi, decl = 1;
-        for (m = nb; m < old_nb && decl; m++) {
+        for (m = nb; m < old_nb && decl && d->single; m++) {   /* (a slot: slot_in_place has judged them) */
             for (pi = 0, decl = 0; pi < d->n_pass && !decl; pi++)
                 decl = d->pass[pi].declared && (d->pass[pi].in_index == (int)m ||
                        (d->pass[pi].want_sub &&      /* T-554: one it let go before */
                         old[m].type == AVMEDIA_TYPE_SUBTITLE && !reopen_consumed(d, (int)m)));
-            if (!d->single) {                  /* T-554: a slot's planned subtitle waits for its stream (want_scan), one nobody
-                                                * uses is not missed; anything else = retried, as before */
-                if (old[m].type == AVMEDIA_TYPE_AUDIO || old[m].type == AVMEDIA_TYPE_VIDEO) {
-                    decl = !reopen_consumed(d, (int)m);      /* (what it uses is on its own PIDs: above) */
-                    continue;
-                }
-                for (pi = 0, decl = !reopen_consumed(d, (int)m); pi < d->n_pass && !decl; pi++)
-                    decl = (d->pass[pi].want_type || d->pass[pi].declared) && d->pass[pi].in_index == (int)m;
-                continue;
-            }
             if (!decl && dcl)                  /* 2.3 T-543: missing audio of a declared channel — re-assigned below */
                 decl = old[m].type == AVMEDIA_TYPE_AUDIO;
             for (pi = 0; pi < d->n_audio && decl; pi++)   /* T-554: a sound that is transcoded too: that track must be able to wait */
@@ -1884,8 +2312,6 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     }
     if (nb < old_nb) {
         int64_t now = av_gettime_relative();
-        if (!d->single)
-            goto bad;
         if (!d->short_wc) {
             d->short_wc = now;
             av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in0 came back incomplete (%u of %u streams, the ones there as "
@@ -1902,7 +2328,7 @@ static int demux_reopen_once(DemuxArgs *d, unsigned old_nb, ReopenShape *old)
     for (i = 0; i < d->n_pass && !d->single; i++) {   /* T-554: a cell's copies are found by what they carry, not by their place */
         const int si = d->pass[i].in_index;
         ReopenShape now;
-        if (si < 0 || si >= (int)nb || copy_stays(d, nf, &d->pass[i], &old[si]))
+        if (si < 0 || si >= (int)nb || copy_stays(d, nf, &d->pass[i], d->vstream, si, &old[si]))
             continue;
         reopen_shape_fill(&now, nf->streams[si]);
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] in%d copied pid 0x%x came back as pid 0x%x %s %s (was %s %s) — its output waits "
@@ -1971,7 +2397,12 @@ accepted:
     }
     if (dcl)
         decl_reconcile(d);                     /* 2.3 T-543 (design step 7): before any packet of the new open */
-    for (i = 0; i < nb && !d->single; i++)     /* a cell's declared SCTE-35 PID that waits */
+    if (!d->single) {
+        slot_stand_ins(d);
+        d->v_wait_wc = av_gettime_relative();    /* its picture's PID may be listed and never sent: video_take_over */
+    }
+    for (i = 0; i < FFMIN(nb, d->nb_streams_open) && !d->single; i++)   /* a cell's declared SCTE-35 PID that waits (a stream past
+                                                * these: with its first packet) */
         if (nf->streams[i]->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && in_a_pmt(nf, i))
             open_seed(d, i);
     d->decl_lost = 0;
@@ -2062,12 +2493,13 @@ static void video_follow(DemuxArgs *d, int was, int ni)
  * taken over, 0 when not (yet); no decoder to bind = the reopen, as before */
 static int video_take_over(DemuxArgs *d, int si)
 {
-    int64_t now = av_gettime_relative();
+    int64_t now = av_gettime_relative(), last = d->v_last_wc ? d->v_last_wc : d->v_wait_wc;
     int was = d->vstream;
     if (!d->reopen || d->vmove_force || was < 0 || si == was ||
         d->ifmt->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
         return 0;
-    if (!d->v_last_wc || now - d->v_last_wc < 2000000) {
+    if (!last || now - last < 2000000 ||
+        (!d->v_last_wc && !ptv_prog_member(d->ifmt, was, si))) {     /* T-710: its picture is only late, this is another's */
         d->vmove_n = 0;
         return 0;
     }
@@ -2076,7 +2508,7 @@ static int video_take_over(DemuxArgs *d, int si)
     if (si < d->nb_streams_cap && video_bind_send(d, d->ifmt, si) >= 0) {
         av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': video moved to pid 0x%x (pid 0x%x silent %.1f s) — "
                "taken over in-process, the picture resumes at its next keyframe\n", d->url, d->ifmt->streams[si]->id,
-               d->ifmt->streams[was]->id, (now - d->v_last_wc) / 1e6);
+               d->ifmt->streams[was]->id, (now - last) / 1e6);
         ptv_tl_grow(d->tl, si + 1);
         video_follow(d, was, si);
         d->vstream = si;
@@ -2089,7 +2521,7 @@ static int video_take_over(DemuxArgs *d, int si)
     }
     d->vmove_force = 1;
     av_log(NULL, AV_LOG_WARNING, "[PTV-SRC] input '%s': video moved to pid 0x%x (pid 0x%x silent %.1f s) — reopening\n",
-           d->url, d->ifmt->streams[si]->id, d->ifmt->streams[was]->id, (now - d->v_last_wc) / 1e6);
+           d->url, d->ifmt->streams[si]->id, d->ifmt->streams[was]->id, (now - last) / 1e6);
     return 0;
 }
 
@@ -2186,7 +2618,7 @@ static int in_a_pmt(const AVFormatContext *f, int si)
 
 static int want_member(const DemuxArgs *d, int any, int si)
 {
-    return any ? in_a_pmt(d->ifmt, si) : decl_member(d, si);
+    return any && any != 3 ? in_a_pmt(d->ifmt, si) : decl_member(d, si);
 }
 
 /* one stream, at its first packet: the waiting copy it suits best takes it. Another PID with other (or unknown) channels
@@ -2958,15 +3390,43 @@ static int decl_adopt(DemuxArgs *d, int si)
 /* 2.4.1 T-506: a planned track of a standby start whose sound was not there when the source was bound (the picture came
  * first, the sound with a later PMT) takes the first stream its -map names — was: silent for the run. Every track whose
  * -map names it, as at a live start */
-static int standby_adopt(DemuxArgs *d, int si)
+static int standby_adopt(DemuxArgs *d, int si, int junk)
 {
+    uint32_t way = 0;                            /* T-710: a slot's tracks whose stream is gone, free for another language */
     AVFormatContext *f = d->ifmt;
-    uint64_t memb = 0, any = 0;
-    int64_t now = av_gettime_relative();
-    int j, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
-    if (!g_standby_start && d->single)   /* (a mosaic slot that joined late too: only its unbound tracks are looked at) */
-        return 0;
-    for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !(d->aplan_fb >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
+    uint64_t memb = 0, any = 0, flow = 0;
+    int64_t now = av_gettime_relative(), dt;
+    int j, cur, n = 0, slot = d->rsync_slot > 0 ? d->rsync_slot : 0;
+    if (d->single ? !g_standby_start : junk)     /* (a mosaic slot that joined late too: only its unbound tracks are looked at; */
+        return 0;                                /* a packet that is thrown away is no sound) */
+    dt = FFMIN(now - d->a_any_wc, 500000);       /* (a hole in the whole source is nobody's silence) */
+    if (f->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && avcodec_find_decoder(f->streams[si]->codecpar->codec_id)) {
+        d->a_any_wc = now;
+        if (!d->single && si < d->nb_streams_cap && si < 64)
+            d->sb_last[si] = now;                /* it flows, whoever plays it */
+    } else
+        dt = 0;
+    for (j = 0; j < d->n_audio && j < 32 && !d->single && d->a_any_wc == now; j++) {
+        if ((cur = d->astream[j]) < 0)
+            continue;
+        if (cur == si) {
+            d->a_miss_us[j] = 0;
+            d->a_sent |= 1u << j;
+            if ((d->aplan_fb >> j & 1) && !slot_stands_in(d, j)) {
+                d->aplan_fb &= ~(1u << j);       /* its language came: it is the track's own again */
+                if (d->aplan >> j & 1)
+                    d->aid_set &= ~(1u << j);
+            }
+            continue;
+        }
+        d->a_miss_us[j] += dt;                   /* lost: as long as -lost_after; no more in the PMT (rule_rebind): 1 s */
+        if ((((d->aplan_fb | d->a_stood) >> j & 1) || !(d->a_sent >> j & 1)) &&
+            (d->a_miss_us[j] >= g_lost_after_us ||
+             (d->a_miss_us[j] >= 1000000 && (d->a_orphan >> j & 1) &&
+              !pmt_lists(d, f->streams[cur < PTV_AMOVE_MAX && d->amove_from[cur] ? d->amove_from[cur] - 1 : cur]->id))))
+            way |= 1u << j;
+    }
+    for (j = 0; j < d->n_audio && ((d->astream[j] >= 0 && !((d->aplan_fb | way) >> j & 1)) || !d->abind[j][0] || d->astream[j] == si); j++) ;
     if (j == d->n_audio || si >= d->nb_streams_cap || si >= 64 || decl_any(d) ||
         f->streams[si]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         !avcodec_find_decoder(f->streams[si]->codecpar->codec_id))
@@ -2982,20 +3442,34 @@ static int standby_adopt(DemuxArgs *d, int si)
             memb |= (uint64_t)!!decl_member(d, j) << j;
             any  |= (uint64_t)!!want_member(d, 1, j) << j;
         }
+    for (j = 0; j < FFMIN((int)f->nb_streams, 64); j++)
+        flow |= (uint64_t)(now - d->sb_last[j] < 1000000) << j;
     for (j = 0; j < d->n_audio; j++) {
         PtvBindRule r;
         PtvBindPick pk;
         int pp, fb = 0, was = d->astream[j];
-        if ((was >= 0 && !(d->aplan_fb >> j & 1)) || was == si || !d->abind[j][0])
-            continue;
-        if ((pp = plan_pick(d, f, j, memb, any, 0)) != -2) {   /* T-554 */
-            if (pp == -1 && was < 0 && now - d->sb_first[si] >= 1000000)
-                pp = plan_pick(d, f, j, memb, any, 1), fb = 1;
+        const uint64_t some = j < 32 && (way >> j & 1) ? flow : UINT64_MAX, mm = memb & some, aa = any & some;
+        if ((was >= 0 && !((d->aplan_fb | way) >> j & 1)) || was == si || !d->abind[j][0])
+            continue;                                /* (its own is lost: mm, aa only what flows, however good the others) */
+        if ((pp = plan_pick(d, f, j, mm, aa, 0)) != -2) {   /* T-554 */
+            if (pp == -1 && (was < 0 || (way >> j & 1)) && (some == flow || now - d->sb_first[si] >= 1000000))
+                pp = plan_pick(d, f, j, mm, aa, 1), fb = 1;
             if (pp != si)
                 continue;
-        } else if (ptv_bind_parse(d->abind[j], &r) > 0 ? (!memb && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX) ||
-                                                  ptv_bind_audio_in(f, slot, &r, !d->single, memb, NULL, 0, &pk, 1, 0) != 1 || pk.stream != si
-                                                : !in_a_pmt(f, si) || avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
+        } else if (ptv_bind_parse(d->abind[j], &r) > 0) {
+            /* T-710: a cell's track that had a sound: that language and role; the rule's choice only stands in for it */
+            const int had = !d->single && d->aid_lang[j][0];
+            if (!mm && r.kind != PTV_BIND_PID && r.kind != PTV_BIND_INDEX)
+                continue;
+            if (!had || ptv_bind_audio_in(f, slot, &r, 1, mm, d->aid_lang[j], d->aid_role[j], &pk, 1, 0) != 1) {
+                if ((was >= 0 && !(way >> j & 1)) ||
+                    ptv_bind_audio_in(f, slot, &r, !d->single, mm, NULL, 0, &pk, 1, 0) != 1)
+                    continue;
+                fb = had;
+            }
+            if (pk.stream != si)
+                continue;
+        } else if (!in_a_pmt(f, si) || avformat_match_stream_specifier(f, f->streams[si], d->abind[j]) <= 0)
             continue;
         ptv_tl_grow(d->tl, si + 1);
         if (d->wrap_last[si] == AV_NOPTS_VALUE)
@@ -3004,8 +3478,12 @@ static int standby_adopt(DemuxArgs *d, int si)
             continue;
         n++;
         d->aplan_fb = (d->aplan_fb & ~(1u << j)) | (unsigned)fb << j;
+        d->a_stood |= (unsigned)fb << j;
+        d->a_sent |= 1u << j;
+        d->a_miss_us[j] = 0;
         if (was >= 0) {                              /* the planned one is there: its own identity again (T-427) */
-            d->aid_set  &= ~(1u << j);
+            if (!fb)
+                d->aid_set &= ~(1u << j);
             d->a_orphan &= ~(1u << j);
             d->a_silent &= ~(1u << j);
         }
@@ -3628,6 +4106,8 @@ void *demux_thread(void *arg)
                     attempt++;
                     at0 = av_gettime_relative();
                     rr = demux_reopen_once(d, old_nb, old_shape);
+                    if (!d->single && rr != AVERROR(EINVAL))
+                        d->short_wc = 0;               /* T-710: the 10 s are of a source that is there */
                     if (rr >= 0)
                         break;
                     if (rr == PTV_REOPEN_RESHAPED) {
@@ -3794,7 +4274,8 @@ void *demux_thread(void *arg)
             /* 2.3 T-543: a declared track still waiting for its language adopts the first audio stream that appears in it
              * (a PMT update, a new PID): followed from here on, on the program clock, its decoder opened ahead of its
              * next packet — the same track and output PID, no restart */
-            if (!adopt && (decl_adopt(d, pkt->stream_index) || standby_adopt(d, pkt->stream_index)))
+            if (!adopt && (decl_adopt(d, pkt->stream_index) ||
+                           standby_adopt(d, pkt->stream_index, (pkt->flags & AV_PKT_FLAG_CORRUPT) && g_discardcorrupt)))
                 adopt = 1;
             /* 2.2.1 T-484: the source renumbered its audio (renumber_return: 0x101 -> 0x201 with the video's move; the
              * video was taken over above, the sound stayed dark for good — "audio track 0 silent for 10 s"). A late-born
@@ -3835,7 +4316,7 @@ void *demux_thread(void *arg)
         }
         /* T-506: a sound born later than one adopted before it, or one the open count holds, still waited for by its track */
         if (pkt->stream_index != d->vstream)
-            standby_adopt(d, pkt->stream_index);
+            standby_adopt(d, pkt->stream_index, (pkt->flags & AV_PKT_FLAG_CORRUPT) && g_discardcorrupt);
         /* 2.3 T-620 (Fable M1): an audio a reopen found new inside the kept range is still a T-484 take-over candidate */
         if (pkt->stream_index < 64 && ((d->reopen_new | d->grow_new) >> pkt->stream_index & 1) && d->reopen && !decl_any(d) &&
             !d->amove_to[pkt->stream_index] && !reopen_consumed(d, pkt->stream_index))   /* re-check H1: not bound */
