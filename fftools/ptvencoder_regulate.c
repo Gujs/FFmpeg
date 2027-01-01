@@ -346,13 +346,13 @@ int ptv_reg_hole_overlaps(int64_t s, int64_t e)
     return hit;
 }
 
-/* T-746: a packet of a scrambled stream, or the start of a PES */
+/* T-746: a packet of a scrambled stream, or the start of a PES (also one split after its first bytes) */
 static int ts_media(const uint8_t *p)
 {
     int o = 4 + (p[3] & 0x20 ? p[4] + 1 : 0);
     if ((p[1] & 0x1f) == 0x1f && p[2] == 0xff || !(p[3] & 0x10))
         return 0;
-    return p[3] & 0xc0 || p[1] & 0x40 && o <= 185 && !p[o] && !p[o + 1] && p[o + 2] == 1;
+    return p[3] & 0xc0 || p[1] & 0x40 && (o > 185 || !p[o] && !p[o + 1] && p[o + 2] == 1);
 }
 
 static int64_t ts_pcr(Regulator *r, const uint8_t *p, int64_t now)
