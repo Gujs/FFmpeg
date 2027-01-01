@@ -931,8 +931,13 @@ static void chk_wall_off(TlStream *s)
 static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int64_t jv, int64_t end)
 {
     TlStream *s = &t->st[si];
-    if (s->chk == TL_CHK_OPEN && s->chk_wall && jv)
-        chk_wall_off(s);                       /* also where the sound stepped with them (js 0) */
+    if (s->chk == TL_CHK_OPEN && s->chk_wall && jv) {
+        if (s->chk_joint && s->chk_k - jv == t->k_us) { /* T-735: another joint step, erased: the reference moves with it */
+            s->chk_wref += jv;
+            s->chk_k     = t->k_us;
+        } else
+            chk_wall_off(s);                   /* also where the sound stepped with them (js 0) */
+    }
     if (!js || (s->chk != TL_CHK_OPEN && llabs(js) < TL_CHK_MIN))
         return;
     /* T-668: the minutes from before are the reference from the first step of a question on; without a question its place is
@@ -1056,7 +1061,8 @@ static int64_t chk_answer(const DemuxArgs *d, PtvTimeline *t, int si)
            S / 1e6, !stay ? "a relabel, repaired on the stream" : s->chk_stay ?
            "back to its place from before the last event, labels stay as sent" : llabs(S) < TL_CHK_MIN ?
            "taken back, labels stay as sent" : s->chk_isret ?
-           "a repair taken back, its labels had returned" : "sound sent twice, labels stay as sent", (m[0] - ref) / 1e3, s->chk_wall ? "their arrival" : "the pictures",
+           "a repair taken back, its labels had returned" : S > 0 ? "no relabel (sound lost or late), labels stay as sent" :
+           "sound sent twice, labels stay as sent", (m[0] - ref) / 1e3, s->chk_wall ? "their arrival" : "the pictures",
            (t->v_run - s->chk_v) / 1e6, (s->rep_us - (stay ? 0 : S)) / 1e6);
     return stay ? 0 : -S;
 }
@@ -1082,8 +1088,8 @@ static int64_t chk_own(const PtvTimeline *t, int si)
     return s->chk_lost || (js > 0 && js <= stream_silence(t, s, si) + s->chk_gone + tol_us(s)) ? 0 : js;
 }
 
-/* a window decided, before its packets go out (a program event moves the pictures and the sound together) */
-static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
+/* a window decided, before its packets go out (a program event moves the pictures and the sound together, the pictures by J) */
+static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event, int64_t J)
 {
     int i, j, vs = d->vstream;
     int64_t jv = vs >= 0 && vs < t->nst ? chk_own(t, vs) : 0;
@@ -1108,21 +1114,21 @@ static void chk_window(const DemuxArgs *d, PtvTimeline *t, int prog_event)
         } else if (s->chk_joint) {
             if (s->chk == TL_CHK_NONE)
                 s->chk_isret = 0;
-            chk_step(d, t, i, s->chk_joint, tl_js(&t->st[vs]), end);
+            chk_step(d, t, i, s->chk_joint, J, end);
         }
         s->ask_mark = NULL;
         if (s->chk_new && !s->chk_ret && s->chk == TL_CHK_OPEN && g_rlcheck) {
             static _Atomic int64_t ids;        /* never the same twice: a late verdict answers no later question */
-            if (s->ask0 && ask_last(d, i, g_rl_judged) < s->ask)
-                s->chk_stay = 1;
             if (!s->chk_joint) {               /* T-735: the sound at a joint step may be dropped with the erased span: its place decides */
+                if (s->ask0 && ask_last(d, i, g_rl_judged) < s->ask)
+                    s->chk_stay = 1;
                 s->ask_us   = chk_own(t, i);   /* its own step, whatever the pictures did */
                 s->ask      = atomic_fetch_add_explicit(&ids, 1, memory_order_relaxed) + 1;
                 s->ask0     = s->ask0 ? s->ask0 : s->ask;
                 s->ask_mark = PTV_ASK(s->ask, av_clip64(-s->ask_us, 0, 0xffffff));
             }
         }
-        s->chk_new = s->chk_ret = s->chk_lost = s->chk_joint = 0;
+        s->chk_new = s->chk_ret = s->chk_lost = 0;
     }
 }
 
@@ -1644,9 +1650,12 @@ static int release(DemuxArgs *d, PtvTimeline *t, int64_t k_old, int64_t k_new, i
             }
             if (prog_event && h->path != 3 && !t->st[h->si].await_new &&
                 d->ifmt->streams[h->si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-                int64_t end = h->s_us + pkt_dur_us(d, p);
+                int64_t end = h->s_us + pkt_dur_us(d, p), lim = vb_us;
+                const TlStream *s = &t->st[h->si];
+                if (s->chk_joint)             /* T-735: ... not after a hole of its own: only what its old sound covers */
+                    lim = FFMIN(lim, s->old_end_us + s->step_us + k_old - k_new);
                 /* the sound after the last old picture / before the first new one belongs to the erased span */
-                if ((k == k_old && h->s_us >= va_us) || (k == k_new && end <= vb_us)) {
+                if ((k == k_old && h->s_us >= va_us) || (k == k_new && end <= lim)) {
                     t->drop_n++;
                     av_packet_free(&p);
                     continue;
@@ -2188,13 +2197,14 @@ static int close_window(DemuxArgs *d, PtvTimeline *t)
         if (t->st[t->held[si].si].await_new && t->held[si].wc > t->st[t->held[si].si].last_wc)
             t->st[t->held[si].si].last_wc = t->held[si].wc;
     if (g_afs)
-        chk_window(d, t, prog_event);
+        chk_window(d, t, prog_event, J);
     ret = release(d, t, k_old, k_new, prog_event, va, vb);
     if (vs >= 0 && vs < t->nst)               /* T-464: the video's path end now (an awaited audio's paths follow it) */
         vref = t->st[vs].new_last_us;
     /* the paths go on where each stream ended */
     for (si = 0; si < t->nst; si++) {
         TlStream *s = &t->st[si];
+        s->chk_joint = 0;
         if (!s->dense)
             continue;
         if (s->res == 1 && s->rep_new) {
