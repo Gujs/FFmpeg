@@ -960,6 +960,9 @@ static void chk_step(const DemuxArgs *d, PtvTimeline *t, int si, int64_t js, int
         int64_t dev = chk_place(s, end, 0, &s->chk_ref), mref;
         if (dev == INT64_MAX && s->chk_ans && end - s->chk_ans <= 2 * TL_BLK_US && s->skew_rep == s->rep_us)
             dev = s->chk_dev;                  /* T-735: answered with fewer blocks than a reference has: still that place */
+        /* T-735: that earlier step left it where it was (sound lost, its labels true): nothing to come back from */
+        if (back && dev <= chk_tol(js) && s->chk_keep_ok && s->chk_keep_rep == s->rep_us && llabs(s->chk_ref - s->chk_keep) <= chk_tol(js))
+            back = 0;
         if (dev != INT64_MAX && mnt_place(s, &mref) && llabs(s->chk_ref - mref) > TL_MIN_TOL + dev)
             s->mnt_refs = 0;                   /* T-668: it had left the place of its minutes already */
         s->chk_dev   = dev;
