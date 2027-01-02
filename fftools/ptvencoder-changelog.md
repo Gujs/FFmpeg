@@ -5,6 +5,12 @@ Per-release notes, extracted verbatim from the `ptvencoder.c` header on 2026-07-
 keep only the current `PTVENCODER_VERSION` define in the source. This file is part of
 the v2 `0001` patch (additive, travels with the source to the build box).
 
+## 2.4.3-pre2 — a source that sends only its tables is waited for (T-746)
+
+- **T-746** (side effect of T-702, 2.4.3-pre1 only) A start on a source that sends its tables but no picture and no sound exited after
+  300 s ("packets flowing but no usable video"), again and again until the picture came (REDE_GOSPEL 2027-01-01). Such a source counts
+  as absent now, as in 2.4.2: the start waits. Picture packets that cannot be used (scrambled, damaged) still end it after 300 s.
+
 ## 2.4.3-pre1 — the sound stays where it belongs (T-735), a mosaic cell comes back with other streams (T-710)
 
 - **T-735** A joint step back of picture and sound under 1 s, the sound by another amount than the picture: the difference was erased on
