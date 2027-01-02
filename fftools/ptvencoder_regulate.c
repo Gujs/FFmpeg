@@ -175,6 +175,7 @@ typedef struct Regulator {
     int64_t         fe_x[REG_FE_NB], fe_o[REG_FE_NB];
     int             fe_on, fe_bin_has, fe_n, fe_head, fe_ok;
     _Atomic int     seen;                           /* 2.4.1 T-506: data has arrived */
+    _Atomic int64_t media_wc;                       /* 2.4.3 T-746: when the newest start of a PES / scrambled packet arrived */
     _Atomic int64_t fe_ppm_pub;                     /* + = the source's clock runs fast */
     _Atomic int     fe_ok_pub;
     _Atomic int64_t fe_se_pub, fe_pub_wc;           /* rc8: the slope's standard error (ppm); when last published */
@@ -345,6 +346,15 @@ int ptv_reg_hole_overlaps(int64_t s, int64_t e)
     return hit;
 }
 
+/* T-746: a packet of a scrambled stream, or the start of a PES (also one split after its first bytes) */
+static int ts_media(const uint8_t *p)
+{
+    int o = 4 + (p[3] & 0x20 ? p[4] + 1 : 0);
+    if ((p[1] & 0x1f) == 0x1f && p[2] == 0xff || !(p[3] & 0x10))
+        return 0;
+    return p[3] & 0xc0 || p[1] & 0x40 && (o > 185 || !p[o] && !p[o + 1] && p[o + 2] == 1);
+}
+
 static int64_t ts_pcr(Regulator *r, const uint8_t *p, int64_t now)
 {
     int pid = ((p[1] & 0x1f) << 8) | p[2];
@@ -440,6 +450,14 @@ int ptv_regulate_seen(int k)
 {
     Regulator *r = k >= 0 && k < PTV_MAX_INPUT ? regs[k] : NULL;
     return r && atomic_load_explicit(&r->seen, memory_order_relaxed);
+}
+
+/* 2.4.3 T-746: has picture, sound or any other PES arrived since `since`? 1 without a regulator: not known. Scrambled packets
+ * count: their headers cannot be read. What else a source sends are its tables */
+int ptv_regulate_media(int k, int64_t since)
+{
+    Regulator *r = k >= 0 && k < PTV_MAX_INPUT ? regs[k] : NULL;
+    return !r || atomic_load_explicit(&r->media_wc, memory_order_relaxed) >= since;
 }
 
 int ptv_regulated(int k)
@@ -1293,6 +1311,8 @@ static void *reg_reader(void *arg)
                     i++;
                     continue;
                 }
+                if (ts_media(p))
+                    atomic_store_explicit(&r->media_wc, now, memory_order_relaxed);
                 if ((pcr = ts_pcr(r, p, now)) >= 0) {
                     if (dl) {                       /* a PCR'd packet starts a new datagram at its own time */
                         reg_push(r, dg, dl, due, r->cc_fx);

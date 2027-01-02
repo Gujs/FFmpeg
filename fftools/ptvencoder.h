@@ -2266,6 +2266,7 @@ void  ptv_layout_frame(int k, const AVFrame *f, int cc);   /* a decoded picture;
 int   ptv_regulate_on(int k);           /* 2.3 T-552: input k is read through a regulator */
 int   ptv_regulate_unregulated(void);   /* 2.2 T-444: inputs passing unregulated now (no clock), for the status line */
 int   ptv_regulate_seen(int k);           /* 2.4.1 T-506: input k's regulator has received data */
+int   ptv_regulate_media(int k, int64_t since);   /* 2.4.3 T-746: ... more than its tables since then (1 = not regulated) */
 int   ptv_regulated(int k);               /* 2.2.6 T-562: input k runs through a regulator (its clock follow = PCR only) */
 int   ptv_regulate_rate(int k, int64_t *ppm, int64_t *se);   /* 2.2.1 T-471: input k's source clock rate measured on its PCR (1 = a measure) */
 /* 2.2: audio track rules on -map (ptvencoder_bind.c, spec §7): a:main | a:langs | a:lang=xxx | a:multich | a:pid=0x.. |

@@ -47,7 +47,7 @@
 const char program_name[] = "ptvencoder";
 const int  program_birth_year = 2026;
 
-#define PTVENCODER_VERSION "2.4.3-pre1"   /* bump per release; notes go in ptvencoder-changelog.md */
+#define PTVENCODER_VERSION "2.4.3-pre2"   /* bump per release; notes go in ptvencoder-changelog.md */
 #define PTV_FRAME_QDEPTH 48    /* decode->output jitter buffer (frames); holds the pre-roll cushion */
 int     g_diag;
 /* multiview coarse re-anchor: clear a slot's accumulated dup skew when it returns from a
@@ -5193,7 +5193,8 @@ static int input_acquire_loop(Input *in, int idx, const AVDictionary *opts, int 
         /* packets flowing but never a decodable video for 300 s = the NOVIDEO class (today's startup
          * check): exit for a supervised respawn rather than wait silently forever (silent-zombie guard) */
         if (st == 1 && !probing_since) probing_since = now;
-        if (st == 0) probing_since = 0;
+        if (st == 0 || !ptv_regulate_media(idx, FFMIN(at0, now - 60000000)))
+            probing_since = 0;                   /* 2.4.3 T-746: its tables only = an absent source, waited for as long as it takes */
         if (!mode && probing_since && now - probing_since >= PTV_PROBING_MAX_US) {
             av_log(NULL, AV_LOG_ERROR, "[PTV-SRC] in%d PROBING for %.0f s with packets flowing but no usable "
                    "video: %s on %s — exiting\n", idx, (now - probing_since) / 1e6, what, in->url);
